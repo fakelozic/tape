@@ -1,0 +1,516 @@
+//! Drawing with OpenGL ES 3: every shape is one instance of a quad, drawn by one shader that
+//! knows a few kinds: rounded boxes (squircle or round corners, with an optional border), soft
+//! shadows, images clipped to a rounded box, and alpha masks (glyphs and icons) in a colour.
+//!
+//! Callers give logical pixels; the painter multiplies by the scale. Instances are drawn in the
+//! order they were added, in as few draw calls as the textures allow.
+
+const std = @import("std");
+const gl = @import("gl.zig");
+const why = @import("../why.zig");
+
+pub const Color = struct {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32 = 1,
+
+    pub fn hex(h: u24) Color {
+        return .{
+            .r = @as(f32, @floatFromInt(h >> 16)) / 255.0,
+            .g = @as(f32, @floatFromInt((h >> 8) & 0xff)) / 255.0,
+            .b = @as(f32, @floatFromInt(h & 0xff)) / 255.0,
+        };
+    }
+
+    pub fn rgba(h: u24, a: f32) Color {
+        var c = hex(h);
+        c.a = a;
+        return c;
+    }
+
+    pub fn white(a: f32) Color {
+        return .{ .r = 1, .g = 1, .b = 1, .a = a };
+    }
+
+    pub fn alpha(c: Color, k: f32) Color {
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a * k };
+    }
+
+    /// Straight from `a` to `b`.
+    pub fn mix(a: Color, b: Color, t: f32) Color {
+        return .{ .r = a.r + (b.r - a.r) * t, .g = a.g + (b.g - a.g) * t, .b = a.b + (b.b - a.b) * t, .a = a.a + (b.a - a.a) * t };
+    }
+
+    fn premultiplied(c: Color) [4]f32 {
+        return .{ c.r * c.a, c.g * c.a, c.b * c.a, c.a };
+    }
+};
+
+pub const clear: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+pub const Rect = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+
+    pub fn contains(r: Rect, px: f32, py: f32) bool {
+        return px >= r.x and py >= r.y and px < r.x + r.w and py < r.y + r.h;
+    }
+
+    pub fn inset(r: Rect, d: f32) Rect {
+        return .{ .x = r.x + d, .y = r.y + d, .w = @max(0, r.w - 2 * d), .h = @max(0, r.h - 2 * d) };
+    }
+
+    pub fn intersect(a: Rect, b: Rect) Rect {
+        const x0 = @max(a.x, b.x);
+        const y0 = @max(a.y, b.y);
+        const x1 = @min(a.x + a.w, b.x + b.w);
+        const y1 = @min(a.y + a.h, b.y + b.h);
+        return .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
+    }
+
+    pub fn right(r: Rect) f32 {
+        return r.x + r.w;
+    }
+
+    pub fn bottom(r: Rect) f32 {
+        return r.y + r.h;
+    }
+};
+
+/// How a corner curves: Apple's continuous squircle (a superellipse, as CSS `corner-shape:
+/// squircle`), or a circle's arc (for things that are circles).
+pub const Corner = enum { squircle, round };
+
+const Kind = enum(u8) { shape = 0, shadow = 1, image = 2, mask = 3, blur = 4 };
+
+/// One quad, as the shader reads it. Everything in physical pixels.
+const Instance = extern struct {
+    rect: [4]f32,
+    clip: [4]f32,
+    color: [4]f32,
+    border: [4]f32,
+    uv: [4]f32,
+    /// radius, kind, border width (or shadow softness), corner exponent.
+    params: [4]f32,
+};
+
+const Batch = struct { texture: gl.Uint, start: usize, count: usize };
+
+const vertex_source =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location = 0) in vec4 a_rect;
+    \\layout(location = 1) in vec4 a_clip;
+    \\layout(location = 2) in vec4 a_color;
+    \\layout(location = 3) in vec4 a_border;
+    \\layout(location = 4) in vec4 a_uv;
+    \\layout(location = 5) in vec4 a_params;
+    \\uniform vec2 u_size;
+    \\out vec2 v_local;
+    \\out vec2 v_uv;
+    \\out vec2 v_pos;
+    \\flat out vec4 v_clip;
+    \\flat out vec4 v_color;
+    \\flat out vec4 v_border;
+    \\flat out vec4 v_params;
+    \\flat out vec2 v_half;
+    \\void main() {
+    \\    vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    \\    // Room around the box for its soft edge: a pixel, or the shadow's spread.
+    \\    float pad = a_params.y == 1.0 ? a_params.z * 2.0 + 1.0 : 1.0;
+    \\    vec2 pos = a_rect.xy - pad + corner * (a_rect.zw + 2.0 * pad);
+    \\    v_half = a_rect.zw * 0.5;
+    \\    v_local = pos - (a_rect.xy + v_half);
+    \\    vec2 t = (pos - a_rect.xy) / max(a_rect.zw, vec2(1e-3));
+    \\    v_uv = mix(a_uv.xy, a_uv.zw, t);
+    \\    v_pos = pos;
+    \\    v_clip = a_clip;
+    \\    v_color = a_color;
+    \\    v_border = a_border;
+    \\    v_params = a_params;
+    \\    gl_Position = vec4(pos / u_size * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    \\}
+;
+
+const fragment_source =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_local;
+    \\in vec2 v_uv;
+    \\in vec2 v_pos;
+    \\flat in vec4 v_clip;
+    \\flat in vec4 v_color;
+    \\flat in vec4 v_border;
+    \\flat in vec4 v_params;
+    \\flat in vec2 v_half;
+    \\uniform sampler2D u_tex;
+    \\out vec4 frag;
+    \\// Distance to the edge of a box with corners of radius r: round (e = 2) or squircle (e = 4).
+    \\float box(vec2 p, vec2 b, float r, float e) {
+    \\    r = min(r, min(b.x, b.y));
+    \\    vec2 q = abs(p) - b + r;
+    \\    vec2 m = max(q, 0.0) / max(r, 1e-3);
+    \\    float n = e > 3.0 ? pow(pow(m.x, 4.0) + pow(m.y, 4.0), 0.25) : length(m);
+    \\    return n * r + min(max(q.x, q.y), 0.0) - r;
+    \\}
+    \\void main() {
+    \\    if (v_pos.x < v_clip.x || v_pos.y < v_clip.y || v_pos.x >= v_clip.z || v_pos.y >= v_clip.w) discard;
+    \\    float kind = v_params.y;
+    \\    if (kind == 3.0) {
+    \\        frag = v_color * texture(u_tex, v_uv).r;
+    \\        return;
+    \\    }
+    \\    float d = box(v_local, v_half, v_params.x, v_params.w);
+    \\    if (kind == 1.0) {
+    \\        float s = max(v_params.z, 0.5);
+    \\        frag = v_color * (1.0 - smoothstep(-s, s, d));
+    \\        return;
+    \\    }
+    \\    float aa = max(fwidth(d), 1e-3);
+    \\    float inside = clamp(0.5 - d / aa, 0.0, 1.0);
+    \\    if (kind == 2.0) {
+    \\        frag = texture(u_tex, v_uv) * v_color.a * inside;
+    \\        return;
+    \\    }
+    \\    if (kind == 4.0) {
+    \\        // Frosted glass: a 5x5 box of samples from a small mipmap level, so the blur is
+    \\        // strong and even; then a little more colour, like backdrop-filter's saturate().
+    \\        float lod = v_params.z;
+    \\        vec2 step = exp2(lod) / vec2(textureSize(u_tex, 0));
+    \\        vec3 c = vec3(0.0);
+    \\        for (int i = -2; i <= 2; i++)
+    \\            for (int j = -2; j <= 2; j++)
+    \\                c += textureLod(u_tex, v_uv + vec2(float(i), float(j)) * step, lod).rgb;
+    \\        c /= 25.0;
+    \\        float grey = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    \\        c = max(mix(vec3(grey), c, 1.25), 0.0);
+    \\        frag = vec4(c, 1.0) * v_color.a * inside;
+    \\        return;
+    \\    }
+    \\    float bw = v_params.z;
+    \\    if (bw > 0.0) {
+    \\        float inner = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
+    \\        frag = (v_color * inner + v_border * (1.0 - inner)) * inside;
+    \\    } else {
+    \\        frag = v_color * inside;
+    \\    }
+    \\}
+;
+
+pub const Renderer = struct {
+    api: *const gl.Api,
+    program: gl.Uint,
+    vao: gl.Uint,
+    vbo: gl.Uint,
+    vbo_bytes: usize = 0,
+    u_size: gl.Int,
+    u_tex: gl.Int,
+    /// A 1×1 white texture, bound when a batch needs none.
+    blank: gl.Uint,
+
+    pub fn init() why.Error!Renderer {
+        const api = try gl.Lib.get();
+        const vs = try compile(api, gl.VERTEX_SHADER, vertex_source);
+        const fs = try compile(api, gl.FRAGMENT_SHADER, fragment_source);
+        const program = api.glCreateProgram();
+        api.glAttachShader(program, vs);
+        api.glAttachShader(program, fs);
+        api.glLinkProgram(program);
+        api.glDeleteShader(vs);
+        api.glDeleteShader(fs);
+        var ok: gl.Int = 0;
+        api.glGetProgramiv(program, gl.LINK_STATUS, &ok);
+        if (ok == 0) {
+            var log: [1024]u8 = undefined;
+            var len: gl.Sizei = 0;
+            api.glGetProgramInfoLog(program, log.len, &len, &log);
+            return why.fail(.library, "the drawing program didn't link: {s}", .{log[0..@intCast(len)]});
+        }
+        var r: Renderer = .{
+            .api = api,
+            .program = program,
+            .vao = 0,
+            .vbo = 0,
+            .u_size = api.glGetUniformLocation(program, "u_size"),
+            .u_tex = api.glGetUniformLocation(program, "u_tex"),
+            .blank = 0,
+        };
+        api.glGenVertexArrays(1, @ptrCast(&r.vao));
+        api.glGenBuffers(1, @ptrCast(&r.vbo));
+        api.glBindVertexArray(r.vao);
+        api.glBindBuffer(gl.ARRAY_BUFFER, r.vbo);
+        for (0..6) |i| {
+            const index: gl.Uint = @intCast(i);
+            api.glEnableVertexAttribArray(index);
+            api.glVertexAttribPointer(index, 4, gl.FLOAT, 0, @sizeOf(Instance), @ptrFromInt(i * 16));
+            api.glVertexAttribDivisor(index, 1);
+        }
+        api.glBindVertexArray(0);
+        r.blank = r.texture(1, 1, .rgba, &[_]u8{ 255, 255, 255, 255 });
+        return r;
+    }
+
+    fn compile(api: *const gl.Api, kind: gl.Enum, source: [:0]const u8) why.Error!gl.Uint {
+        const shader = api.glCreateShader(kind);
+        const sources = [_][*:0]const u8{source.ptr};
+        api.glShaderSource(shader, 1, &sources, null);
+        api.glCompileShader(shader);
+        var ok: gl.Int = 0;
+        api.glGetShaderiv(shader, gl.COMPILE_STATUS, &ok);
+        if (ok == 0) {
+            var log: [1024]u8 = undefined;
+            var len: gl.Sizei = 0;
+            api.glGetShaderInfoLog(shader, log.len, &len, &log);
+            return why.fail(.library, "a shader didn't compile: {s}", .{log[0..@intCast(len)]});
+        }
+        return shader;
+    }
+
+    pub const Format = enum { rgba, alpha };
+
+    /// A texture with linear filtering, from tightly packed rows (or empty, if `pixels` is null).
+    pub fn texture(self: *const Renderer, w: u32, h: u32, format: Format, pixels: ?[]const u8) gl.Uint {
+        const api = self.api;
+        var id: gl.Uint = 0;
+        api.glGenTextures(1, @ptrCast(&id));
+        api.glBindTexture(gl.TEXTURE_2D, id);
+        api.glPixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        const internal: gl.Enum = if (format == .rgba) gl.RGBA8 else gl.R8;
+        const fmt: gl.Enum = if (format == .rgba) gl.RGBA else gl.RED;
+        api.glTexImage2D(gl.TEXTURE_2D, 0, @intCast(internal), @intCast(w), @intCast(h), 0, fmt, gl.UNSIGNED_BYTE, if (pixels) |px| px.ptr else null);
+        api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        return id;
+    }
+
+    pub fn update(self: *const Renderer, id: gl.Uint, x: u32, y: u32, w: u32, h: u32, format: Format, pixels: []const u8) void {
+        const api = self.api;
+        api.glBindTexture(gl.TEXTURE_2D, id);
+        api.glPixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        const fmt: gl.Enum = if (format == .rgba) gl.RGBA else gl.RED;
+        api.glTexSubImage2D(gl.TEXTURE_2D, 0, @intCast(x), @intCast(y), @intCast(w), @intCast(h), fmt, gl.UNSIGNED_BYTE, pixels.ptr);
+    }
+
+    pub fn deleteTexture(self: *const Renderer, id: gl.Uint) void {
+        self.api.glDeleteTextures(1, @ptrCast(&id));
+    }
+
+    /// Draws what `painter` collected into the bound framebuffer of `w`×`h` pixels, after clearing
+    /// it to `background`.
+    pub fn draw(self: *Renderer, painter: *const Painter, w: u32, h: u32, background: Color) void {
+        const api = self.api;
+        api.glViewport(0, 0, @intCast(w), @intCast(h));
+        const bg = background.premultiplied();
+        api.glClearColor(bg[0], bg[1], bg[2], bg[3]);
+        api.glClear(gl.COLOR_BUFFER_BIT);
+        if (painter.instances.items.len == 0) return;
+        api.glEnable(gl.BLEND);
+        api.glBlendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        api.glUseProgram(self.program);
+        api.glUniform2f(self.u_size, @floatFromInt(w), @floatFromInt(h));
+        api.glUniform1i(self.u_tex, 0);
+        api.glActiveTexture(gl.TEXTURE0);
+        api.glBindVertexArray(self.vao);
+        api.glBindBuffer(gl.ARRAY_BUFFER, self.vbo);
+        const bytes = painter.instances.items.len * @sizeOf(Instance);
+        if (bytes > self.vbo_bytes) {
+            self.vbo_bytes = std.math.ceilPowerOfTwoAssert(usize, bytes);
+            api.glBufferData(gl.ARRAY_BUFFER, @intCast(self.vbo_bytes), null, gl.STREAM_DRAW);
+        }
+        api.glBufferSubData(gl.ARRAY_BUFFER, 0, @intCast(bytes), painter.instances.items.ptr);
+        for (painter.batches.items) |b| {
+            api.glBindTexture(gl.TEXTURE_2D, if (b.texture != 0) b.texture else self.blank);
+            // Instances start at b.start: point the attributes there.
+            for (0..6) |i| api.glVertexAttribPointer(@intCast(i), 4, gl.FLOAT, 0, @sizeOf(Instance), @ptrFromInt(b.start * @sizeOf(Instance) + i * 16));
+            api.glDrawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, @intCast(b.count));
+        }
+        api.glBindVertexArray(0);
+    }
+};
+
+/// Collects one frame's shapes.
+pub const Painter = struct {
+    gpa: std.mem.Allocator,
+    instances: std.ArrayList(Instance) = .empty,
+    batches: std.ArrayList(Batch) = .empty,
+    scale: f32 = 1,
+    /// In physical pixels.
+    clip: [4]f32 = .{ 0, 0, 1e9, 1e9 },
+    clips: [16][4]f32 = undefined,
+    depth: usize = 0,
+    /// Everything drawn is multiplied by this (a dimmed row, a fading panel).
+    opacity: f32 = 1,
+    /// Where logical (0, 0) is, in logical pixels: the window inside its shadow margin.
+    dx: f32 = 0,
+    dy: f32 = 0,
+
+    pub fn reset(self: *Painter, scale: f32) void {
+        self.instances.clearRetainingCapacity();
+        self.batches.clearRetainingCapacity();
+        self.dx = 0;
+        self.dy = 0;
+        self.scale = scale;
+        self.clip = .{ 0, 0, 1e9, 1e9 };
+        self.depth = 0;
+        self.opacity = 1;
+    }
+
+    pub fn deinit(self: *Painter) void {
+        self.instances.deinit(self.gpa);
+        self.batches.deinit(self.gpa);
+    }
+
+    /// Only draws inside `r` (logical pixels) until `popClip`. Nested clips intersect.
+    pub fn pushClip(self: *Painter, r: Rect) void {
+        if (self.depth < self.clips.len) self.clips[self.depth] = self.clip;
+        self.depth += 1;
+        const s = self.scale;
+        const x = r.x + self.dx;
+        const y = r.y + self.dy;
+        self.clip = .{
+            @max(self.clip[0], @round(x * s)),
+            @max(self.clip[1], @round(y * s)),
+            @min(self.clip[2], @round((x + r.w) * s)),
+            @min(self.clip[3], @round((y + r.h) * s)),
+        };
+    }
+
+    pub fn popClip(self: *Painter) void {
+        self.depth -= 1;
+        if (self.depth < self.clips.len) self.clip = self.clips[self.depth];
+    }
+
+    /// The clip in logical pixels, for skipping what can't show.
+    pub fn visible(self: *const Painter, r: Rect) bool {
+        const s = self.scale;
+        const x = r.x + self.dx;
+        const y = r.y + self.dy;
+        return x * s < self.clip[2] and y * s < self.clip[3] and (x + r.w) * s > self.clip[0] and (y + r.h) * s > self.clip[1];
+    }
+
+    /// A logical point in physical pixels.
+    pub fn toPhys(self: *const Painter, x: f32, y: f32) [2]f32 {
+        return .{ (x + self.dx) * self.scale, (y + self.dy) * self.scale };
+    }
+
+    fn add(self: *Painter, texture: gl.Uint, inst: Instance) void {
+        // Shapes and shadows read no texture, so they can join any batch.
+        const needs = texture != 0;
+        if (self.batches.items.len > 0) {
+            const last = &self.batches.items[self.batches.items.len - 1];
+            if (!needs or last.texture == texture or last.texture == 0) {
+                if (needs) last.texture = texture;
+                last.count += 1;
+                self.instances.append(self.gpa, inst) catch return;
+                return;
+            }
+        }
+        self.batches.append(self.gpa, .{ .texture = texture, .start = self.instances.items.len, .count = 1 }) catch return;
+        self.instances.append(self.gpa, inst) catch {
+            self.batches.items[self.batches.items.len - 1].count -= 1;
+        };
+    }
+
+    fn phys(self: *const Painter, r: Rect) [4]f32 {
+        const s = self.scale;
+        return .{ (r.x + self.dx) * s, (r.y + self.dy) * s, r.w * s, r.h * s };
+    }
+
+    fn exponent(corner: Corner) f32 {
+        return if (corner == .squircle) 4 else 2;
+    }
+
+    /// A filled box with rounded corners.
+    pub fn box(self: *Painter, r: Rect, radius: f32, corner: Corner, fill: Color) void {
+        self.boxBorder(r, radius, corner, fill, clear, 0);
+    }
+
+    /// A filled box with a border of `width` logical pixels inside its edge.
+    pub fn boxBorder(self: *Painter, r: Rect, radius: f32, corner: Corner, fill: Color, border: Color, width: f32) void {
+        if (r.w <= 0 or r.h <= 0) return;
+        self.add(0, .{
+            .rect = self.phys(r),
+            .clip = self.clip,
+            .color = fill.alpha(self.opacity).premultiplied(),
+            .border = border.alpha(self.opacity).premultiplied(),
+            .uv = .{ 0, 0, 1, 1 },
+            .params = .{ radius * self.scale, @backingInt(Kind.shape), width * self.scale, exponent(corner) },
+        });
+    }
+
+    pub fn circle(self: *Painter, cx: f32, cy: f32, radius: f32, fill: Color) void {
+        self.box(.{ .x = cx - radius, .y = cy - radius, .w = radius * 2, .h = radius * 2 }, radius, .round, fill);
+    }
+
+    pub fn circleBorder(self: *Painter, cx: f32, cy: f32, radius: f32, fill: Color, border: Color, width: f32) void {
+        self.boxBorder(.{ .x = cx - radius, .y = cy - radius, .w = radius * 2, .h = radius * 2 }, radius, .round, fill, border, width);
+    }
+
+    /// A soft shadow under a box: `soft` is how far it fades, `dy` how far down it falls.
+    pub fn shadow(self: *Painter, r: Rect, radius: f32, corner: Corner, soft: f32, dy: f32, color: Color) void {
+        var moved = r;
+        moved.y += dy;
+        self.add(0, .{
+            .rect = self.phys(moved),
+            .clip = self.clip,
+            .color = color.alpha(self.opacity).premultiplied(),
+            .border = .{ 0, 0, 0, 0 },
+            .uv = .{ 0, 0, 1, 1 },
+            .params = .{ radius * self.scale, @backingInt(Kind.shadow), soft * self.scale, exponent(corner) },
+        });
+    }
+
+    /// A premultiplied RGBA texture in a rounded box. `uv` picks the part of the texture.
+    pub fn image(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, uv: [4]f32, opacity: f32) void {
+        self.add(texture, .{
+            .rect = self.phys(r),
+            .clip = self.clip,
+            .color = .{ 1, 1, 1, opacity * self.opacity },
+            .border = .{ 0, 0, 0, 0 },
+            .uv = uv,
+            .params = .{ radius * self.scale, @backingInt(Kind.image), 0, 4 },
+        });
+    }
+
+    /// The part `uv` of `texture` (which has mipmaps), blurred, in `r`: frosted glass over video.
+    pub fn blur(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, uv: [4]f32, lod: f32) void {
+        self.add(texture, .{
+            .rect = self.phys(r),
+            .clip = self.clip,
+            .color = .{ 1, 1, 1, self.opacity },
+            .border = .{ 0, 0, 0, 0 },
+            .uv = uv,
+            .params = .{ radius * self.scale, @backingInt(Kind.blur), lod, 4 },
+        });
+    }
+
+    /// An image placed in physical pixels (a colour glyph).
+    pub fn imagePhysical(self: *Painter, texture: gl.Uint, x: f32, y: f32, w: f32, h: f32, uv: [4]f32, opacity: f32) void {
+        self.add(texture, .{
+            .rect = .{ x, y, w, h },
+            .clip = self.clip,
+            .color = .{ 1, 1, 1, opacity * self.opacity },
+            .border = .{ 0, 0, 0, 0 },
+            .uv = uv,
+            .params = .{ 0, @backingInt(Kind.image), 0, 4 },
+        });
+    }
+
+    /// An alpha mask in `color`, placed in physical pixels (glyphs and icons are drawn at the
+    /// size they will show, so they land on whole pixels).
+    pub fn mask(self: *Painter, texture: gl.Uint, x: f32, y: f32, w: f32, h: f32, uv: [4]f32, color: Color) void {
+        self.add(texture, .{
+            .rect = .{ x, y, w, h },
+            .clip = self.clip,
+            .color = color.alpha(self.opacity).premultiplied(),
+            .border = .{ 0, 0, 0, 0 },
+            .uv = uv,
+            .params = .{ 0, @backingInt(Kind.mask), 0, 4 },
+        });
+    }
+};

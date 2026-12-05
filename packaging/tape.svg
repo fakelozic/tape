@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- tape: a cassette on the accent disc. A full disc, so it stands out on a dark panel. -->
+  <circle cx="64" cy="66.67" r="53.33" opacity="0.2"/>
+  <circle cx="64" cy="64" r="53.33" fill="#8fb26a"/>
+  <rect x="26" y="38" width="76" height="52" rx="10" fill="#17191a"/>
+  <circle cx="47" cy="60" r="10" fill="#8fb26a"/>
+  <circle cx="81" cy="60" r="10" fill="#8fb26a"/>
+  <circle cx="47" cy="60" r="4" fill="#17191a"/>
+  <circle cx="81" cy="60" r="4" fill="#17191a"/>
+  <rect x="47" y="56" width="34" height="8" fill="#8fb26a"/>
+  <path d="M40 90L45 79H83L88 90Z" fill="#8fb26a" opacity="0.35"/>
+</svg>

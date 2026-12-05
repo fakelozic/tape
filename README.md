@@ -1,0 +1,136 @@
+# tape
+
+YouTube videos to watch later, downloaded, without a browser.
+
+Keep the links in one file instead of dozens of open tabs. Download the ones you want to watch,
+with a progress bar and the time left, and watch them offline. A browser can use 2 GB to play four
+videos; a downloaded file in a player uses a small part of that.
+
+**Status: all four steps built.** The window shows the list with thumbnails and plays videos
+inside it, carrying on where you stopped. The commands in a terminal do everything the window
+does. The design came first, as [`design/prototype.html`](design/prototype.html), which you can
+open in a browser and click through.
+
+## What it does
+
+- Reads your links from `~/.config/tape/links.jsonc`: a list, comments and notes allowed.
+  `tape add LINK` appends to it and keeps your comments and layout.
+- Asks YouTube (through [yt-dlp](https://github.com/yt-dlp/yt-dlp)) for each video's title,
+  channel, length and size.
+- Downloads at most 1080p, preferring AV1, then VP9, then H.264 (the smallest file at that size),
+  into `~/Videos/tape/<channel>/<title> [<id>].mkv`. Sponsor segments are marked as chapters
+  (SponsorBlock); nothing is cut.
+- Ctrl-C stops a download at once and keeps what is there; running it again carries on.
+- Full speed, or half (half the speed tape measured on a full-speed download), so a download can
+  run without taking the whole connection.
+- Newest first, optionally grouped by channel or by the day you added each video.
+- Watched videos move to **Watched**. Their files are deleted 14 days later; the entry stays. A
+  link removed from the file disappears at once, and its download is deleted 14 days later.
+- tape only ever deletes files in its own folder whose names carry that video's id.
+
+## The window
+
+`tape window` (or tape in the app menu) opens the list:
+
+- Each row has a thumbnail, the title, channel, length and size, and one round button:
+  Download, Stop (with the progress bar and time left), or Play. A right click, or `···`, has
+  the rest: mark as watched, delete the file now, open the YouTube page, remove from the list.
+- The dock at the bottom right: paste a link (or Ctrl+V anywhere), To watch / Watched, the
+  speed (F full, H half), and the options (grouping, where the videos are, the links file).
+- Removing a row or marking it watched shows an Undo for a few seconds.
+- Editing `links.jsonc` in another program updates the window at once.
+
+Play opens the player in the same window: a frosted `‹ List` and the title at the top; at the
+bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, volume, time, the
+chapter's name, subtitles and fullscreen. The controls fade after 2.5 s. Space pauses, ← →
+skip 5 s, j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, Esc goes back. It says
+where it carries on from, with Start over. At the end the video moves to Watched (with Undo)
+and the list comes back.
+
+What it costs, measured with a 1080p AV1 video (hardware decoding, RTX 3060):
+
+| | CPU | Memory (RSS) |
+|---|---|---|
+| The list | 0 % | 173 MB, of which tape's own about 35 MB; the rest is shared GPU driver code |
+| Playing | 4 % of one core | about 470 MB, including the picture buffers |
+| Back at the list | 0.1 % | 294 MB |
+
+## Use
+
+```
+tape                  the list (same as tape list)
+tape window           the list in a window, with the player
+tape add LINK...      add YouTube links
+tape download N       download video N; Ctrl-C stops it, running it again carries on
+                      (--half or --full for this download only)
+tape speed [full|half]
+tape group [none|channel|date]
+tape watched N        move N to Watched; its file is deleted 14 days later
+tape unwatched N      move N back to To watch
+tape path N           where N's file is: mpv "$(tape path N)"
+tape fetch            ask YouTube again for details that are missing
+tape clean            delete what the 14-day rule says is due
+```
+
+N is the number `tape list` shows, or a link, or a video id.
+
+## Needs
+
+- Linux.
+- [Zig](https://ziglang.org) 0.17.1 to build.
+- yt-dlp, recent (YouTube changes often): `uv tool install 'yt-dlp[default]'`. tape looks for it
+  in `$TAPE_YTDLP`, then `~/.local/bin/yt-dlp`, then `PATH`.
+- Node.js, which yt-dlp uses for YouTube's JavaScript check: `$TAPE_NODE`, `PATH`, or mise's
+  `node/latest`.
+- ffmpeg, which yt-dlp uses to join picture and sound.
+- For the window: Wayland, and a GPU with EGL and GLES 3. To play videos in it, libmpv:
+  `sudo dnf install mpv-libs` (Fedora). Without it the window still works and says what to
+  install when you press Play. Everything graphical is loaded when the window opens, so the
+  commands need none of it.
+
+## Build and test
+
+```
+zig build -Doptimize=ReleaseSafe     # zig-out/bin/tape
+scripts/check.sh                     # formatting, unit tests, release build, program tests
+scripts/check.sh --slow              # also the 3-minute stalled-download test
+scripts/real.sh                      # one real download from YouTube (network, under 1 MB)
+scripts/window-e2e.sh                # the window and the player, on invisible private servers
+scripts/install.sh                   # build, then install for this user (--uninstall removes)
+```
+
+`scripts/install.sh` puts the program in `~/.local/bin/tape`, the app-menu entry in
+`~/.local/share/applications/tape.desktop` and the icon in `~/.local/share/icons`. No sudo.
+
+The window tests (`tests/window/`) run `tape window` in a sandbox (bubblewrap) with its own
+headless Mutter, D-Bus and PipeWire, so nothing shows on your screen and nothing reaches your
+files. They click and type through Mutter's remote-desktop interface and check what is drawn:
+the list (57 checks: downloading, stopping, paste, undo, menus, grouping, scrolling, a links file
+edited outside) and the player (43 checks, on a generated 30-second clip with chapters, a sponsor
+part and subtitles: resume, seek, pause, volume, subtitles, fullscreen, the end moving it to
+Watched, closing while playing).
+
+Two more checks need the GPU and a real downloaded video, so they are run by hand
+(`TAPE_GPU=1 TAPE_MEDIA=~/Videos/tape scripts/window-sandbox.sh OUT /usr/bin/python3 ...`):
+`tests/window/measure.py VIDEO_ID` measures CPU and memory, and
+`tests/window/decoders.py VIDEO_ID SECONDS` plays the video with each of mpv's decoders and
+compares the picture with ffmpeg's own (it found the damaged picture fixed by `fbo-format`).
+For looking into playback problems, `tape window` also reads `TAPE_HWDEC` (mpv's `--hwdec`),
+`TAPE_MPV_OPTS` (more mpv options, `name=value` separated by spaces) and `TAPE_MPV_LOG` (how
+much of mpv's own messages go into tape's log, e.g. `v`).
+
+The program tests (`tests/program.py`) run the binary against a fake yt-dlp
+(`tests/fake_ytdlp.py`) in private home folders: adding links in every form, a broken links
+file, progress in a terminal and in a pipe, Ctrl-C and carrying on, one download at a time,
+refusals (unavailable, live, no space), a full disk, yt-dlp missing, the network down, the
+14-day rules, damaged records, titles that try to drive the terminal, Hindi and Chinese titles
+at different terminal widths, ordering and grouping, and more.
+
+## Files
+
+| What | Where |
+|---|---|
+| Your links | `~/.config/tape/links.jsonc` |
+| What tape knows about each video | `~/.local/state/tape/state.json` |
+| Logs (7 days) | `~/.local/state/tape/logs/` |
+| Downloads | `~/Videos/tape/` (or your Videos folder from `user-dirs.dirs`) |

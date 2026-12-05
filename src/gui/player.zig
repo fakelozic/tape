@@ -1,0 +1,1126 @@
+//! The player, inside the window: libmpv decodes and draws each frame into a texture of ours
+//! (its render API, on the window's OpenGL context), and the controls are drawn over it the way
+//! the approved prototype shows: a frosted "‹ List" pill and the title at the top, and a frosted
+//! panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
+//! volume, the time, the chapter's name, subtitles and fullscreen. The controls fade after 2.5 s
+//! without the pointer moving, while playing.
+//!
+//! libmpv is loaded when the first video plays, so the list works without it.
+
+const std = @import("std");
+const sys = @import("../sys.zig");
+const why = @import("../why.zig");
+const log = @import("../log.zig");
+const progress = @import("../progress.zig");
+const load = @import("load.zig");
+const gl = @import("gl.zig");
+const egl = @import("egl.zig");
+const gfx = @import("gfx.zig");
+const fonts_mod = @import("fonts.zig");
+const icons = @import("icons.zig");
+const window_mod = @import("window.zig");
+const theme = @import("ui.zig").theme;
+
+const Rect = gfx.Rect;
+const Color = gfx.Color;
+const Style = fonts_mod.Style;
+const Window = window_mod.Window;
+
+// ---------------------------------------------------------------------------------------------
+// libmpv (client.h, render.h, render_gl.h of mpv 0.41).
+
+const Handle = opaque {};
+const RenderContext = opaque {};
+const Param = extern struct { kind: c_int, data: ?*const anyopaque };
+const GlInit = extern struct {
+    get_proc_address: *const fn (?*anyopaque, [*:0]const u8) callconv(.c) ?*anyopaque,
+    ctx: ?*anyopaque,
+};
+const GlFbo = extern struct { fbo: c_int, w: c_int, h: c_int, internal_format: c_int };
+const Event = extern struct { event_id: c_int, err: c_int, reply_userdata: u64, data: ?*anyopaque };
+const EventProperty = extern struct { name: [*:0]const u8, format: c_int, data: ?*anyopaque };
+const EventEndFile = extern struct { reason: c_int, err: c_int };
+const LogMessage = extern struct { prefix: [*:0]const u8, level: [*:0]const u8, text: [*:0]const u8, log_level: c_int };
+
+const param_api_type = 1;
+const param_opengl_init = 2;
+const param_opengl_fbo = 3;
+const param_flip_y = 4;
+
+const format_none = 0;
+const format_string = 1;
+const format_flag = 3;
+const format_int64 = 4;
+const format_double = 5;
+
+const event_none = 0;
+const event_shutdown = 1;
+const event_log = 2;
+const event_end_file = 7;
+const event_file_loaded = 8;
+const event_property = 22;
+
+const end_error = 4;
+const pixel_unpack_buffer: gl.Enum = 0x88EC;
+const unpack_row_length: gl.Enum = 0x0CF2;
+const update_frame: u64 = 1;
+
+const Api = struct {
+    mpv_create: *const fn () callconv(.c) ?*Handle,
+    mpv_initialize: *const fn (h: *Handle) callconv(.c) c_int,
+    mpv_terminate_destroy: *const fn (h: *Handle) callconv(.c) void,
+    mpv_set_option_string: *const fn (h: *Handle, name: [*:0]const u8, value: [*:0]const u8) callconv(.c) c_int,
+    mpv_set_property: *const fn (h: *Handle, name: [*:0]const u8, format: c_int, data: *const anyopaque) callconv(.c) c_int,
+    mpv_get_property: *const fn (h: *Handle, name: [*:0]const u8, format: c_int, data: *anyopaque) callconv(.c) c_int,
+    mpv_get_property_string: *const fn (h: *Handle, name: [*:0]const u8) callconv(.c) ?[*:0]u8,
+    mpv_observe_property: *const fn (h: *Handle, id: u64, name: [*:0]const u8, format: c_int) callconv(.c) c_int,
+    mpv_command: *const fn (h: *Handle, args: [*]const ?[*:0]const u8) callconv(.c) c_int,
+    mpv_wait_event: *const fn (h: *Handle, timeout: f64) callconv(.c) *Event,
+    mpv_set_wakeup_callback: *const fn (h: *Handle, cb: ?*const fn (?*anyopaque) callconv(.c) void, ctx: ?*anyopaque) callconv(.c) void,
+    mpv_request_log_messages: *const fn (h: *Handle, level: [*:0]const u8) callconv(.c) c_int,
+    mpv_free: *const fn (data: ?*anyopaque) callconv(.c) void,
+    mpv_error_string: *const fn (err: c_int) callconv(.c) [*:0]const u8,
+    mpv_render_context_create: *const fn (out: *?*RenderContext, h: *Handle, params: [*]const Param) callconv(.c) c_int,
+    mpv_render_context_set_update_callback: *const fn (ctx: *RenderContext, cb: ?*const fn (?*anyopaque) callconv(.c) void, data: ?*anyopaque) callconv(.c) void,
+    mpv_render_context_update: *const fn (ctx: *RenderContext) callconv(.c) u64,
+    mpv_render_context_render: *const fn (ctx: *RenderContext, params: [*]const Param) callconv(.c) c_int,
+    mpv_render_context_report_swap: *const fn (ctx: *RenderContext) callconv(.c) void,
+    mpv_render_context_free: *const fn (ctx: *RenderContext) callconv(.c) void,
+};
+
+const Mpv = load.Library(Api, "libmpv.so.2");
+
+// Property ids for `mpv_observe_property`.
+const Watch = enum(u64) { time = 1, duration, pause, eof, volume, mute, chapter, sid, chapters, tracks };
+
+// ---------------------------------------------------------------------------------------------
+// The look (from the prototype).
+
+const pill_h: f32 = 34;
+const edge: f32 = 14;
+const panel_h: f32 = 80;
+const panel_radius: f32 = 20;
+const button: f32 = 34;
+const fade_after_ns: u64 = 2500 * std.time.ns_per_ms;
+const fade_ns: f32 = 250 * std.time.ns_per_ms;
+const flash_ns: u64 = 350 * std.time.ns_per_ms;
+const resume_ns: u64 = 4 * std.time.ns_per_s;
+const narrow_below: f32 = 520;
+const glass_tint = Color.rgba(0x17191a, 0.5);
+const glass_border = Color.white(0.09);
+const sponsor = Color.rgba(0xd68c6e, 0.45);
+const track_bg = Color.white(0.22);
+
+const title_style: Style = .{ .size = 13, .weight = .semibold };
+const time_style: Style = .{ .size = 14, .tabular = true };
+const time_dim_style: Style = .{ .size = 14, .weight = .medium, .tabular = true };
+const chip_style: Style = .{ .size = 12, .weight = .semibold };
+const tip_style: Style = .{ .size = 11.5, .tabular = true };
+const message_style: Style = .{ .size = 13 };
+
+fn baseline(top: f32, size: f32) f32 {
+    return top + size * 0.97;
+}
+
+pub const Reply = enum { none, redraw, close, fullscreen, move };
+
+pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, subtitles, fullscreen, panel, top };
+
+pub const Hit = struct { rect: Rect, what: What };
+
+const Chapter = struct { time: f64, name: []const u8, sponsor: bool };
+
+pub const Player = struct {
+    gpa: std.mem.Allocator,
+    api: *const Api,
+    mpv: *Handle,
+    render_ctx: ?*RenderContext = null,
+    window: *Window,
+    renderer: *gfx.Renderer,
+    fonts: *fonts_mod.Fonts,
+    /// Readable when libmpv has news (events, a new frame).
+    wake_fd: sys.fd_t,
+    frame_ready: std.atomic.Value(bool) = .init(false),
+    must_render: bool = true,
+    /// Whether the decoder in use has been logged (once, after the first frames).
+    decoder_logged: bool = false,
+
+    // The video's texture (with mipmaps, for the frosted glass), and its framebuffer.
+    texture: gl.Uint = 0,
+    fbo: gl.Uint = 0,
+    tex_w: u32 = 0,
+    tex_h: u32 = 0,
+
+    // What mpv says.
+    title: []const u8,
+    time: f64 = 0,
+    duration: f64 = 0,
+    paused: bool = false,
+    eof: bool = false,
+    volume: f64 = 100,
+    muted: bool = false,
+    chapter: i64 = -1,
+    chapters: std.ArrayList(Chapter) = .empty,
+    sub_tracks: usize = 0,
+    /// The track the subtitles button shows.
+    sub_track: ?i64 = null,
+    subs_on: bool = false,
+    loaded: bool = false,
+    /// Why it can't play, if it can't.
+    failed: ?[]const u8 = null,
+    /// The end was reached: the app closes the player and moves the video to Watched.
+    ended: bool = false,
+    /// Where it started (seconds), for "Continuing from".
+    started_at: f64,
+
+    // The controls.
+    w: f32 = 0,
+    h: f32 = 0,
+    hits: std.ArrayList(Hit) = .empty,
+    pointer: ?[2]f32 = null,
+    last_motion: u64,
+    shown: f32 = 1,
+    last_frame: u64 = 0,
+    drag: enum { none, seek, volume, video } = .none,
+    pressed: ?What = null,
+    press_at: [2]f32 = .{ 0, 0 },
+    last_click: u64 = 0,
+    flash_since: u64 = 0,
+    flash_icon: icons.Icon = .play,
+    resume_until: u64 = 0,
+    animating: bool = false,
+    wants_frame: bool = false,
+    cursor_hidden: bool = false,
+    subs_lifted: bool = false,
+
+    // -----------------------------------------------------------------------------------------
+
+    /// Starts playing `file` from `start` seconds. The window's GL context must be current
+    /// (it is, between `begin` and `present`, and the app calls this from input handling after
+    /// a `begin` below).
+    pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool) why.Error!*Player {
+        const api = Mpv.get() catch {
+            log.warnf("player.no_libmpv", "{f}", .{&why.last});
+            return why.fail(.library, "libmpv isn't installed, so videos can't play here. Install it with: sudo dnf install mpv-libs", .{});
+        };
+        const mpv = api.mpv_create() orelse return why.fail(.library, "libmpv couldn't start", .{});
+        errdefer api.mpv_terminate_destroy(mpv);
+        const wake_fd = sys.eventFd() catch return why.fail(.library, "no eventfd for the player", .{});
+        errdefer sys.close(wake_fd);
+
+        var start_buf: [32]u8 = undefined;
+        const start_z = std.fmt.bufPrintSentinel(&start_buf, "{d:.3}", .{@max(start, 0)}, 0) catch unreachable;
+        const options = [_][2][*:0]const u8{
+            .{ "vo", "libmpv" },
+            // Not the person's mpv.conf or scripts: they would draw their own controls.
+            .{ "config", "no" },
+            .{ "load-scripts", "no" },
+            .{ "ytdl", "no" },
+            .{ "terminal", "no" },
+            .{ "input-default-bindings", "no" },
+            .{ "input-vo-keyboard", "no" },
+            .{ "osc", "no" },
+            .{ "osd-level", "0" },
+            .{ "hwdec", "auto-safe" },
+            // mpv's own choice for its in-between pictures, half floats (rgba16f), comes out with
+            // rows of other parts of the picture mixed in when drawn in tape's GLES context on
+            // NVIDIA (tested with 620.73: every NV12 video, hardware or software decoded, windowed
+            // or fullscreen). 16-bit integers keep the same precision and draw correctly
+            // (tests/window/decoders.py checks it against ffmpeg's own picture).
+            .{ "fbo-format", "rgba16" },
+            .{ "keep-open", "yes" },
+            .{ "audio-client-name", "tape" },
+            .{ "start", start_z.ptr },
+            .{ "sid", "no" },
+            .{ "sub-font", "Inter" },
+            .{ "sub-font-size", "40" },
+            .{ "sub-border-size", "2.5" },
+            .{ "sub-shadow-offset", "1" },
+            .{ "sub-shadow-color", "0.0/0.0/0.0/0.5" },
+            // A local file needs little read-ahead; keep the memory small.
+            .{ "demuxer-max-bytes", "48MiB" },
+            .{ "demuxer-max-back-bytes", "16MiB" },
+        };
+        for (options) |o| {
+            const rc = api.mpv_set_option_string(mpv, o[0], o[1]);
+            if (rc < 0) log.warnf("player.option", "{s}={s}: {s}", .{ o[0], o[1], api.mpv_error_string(rc) });
+        }
+        // For diagnosing the person's GPU: TAPE_HWDEC picks the decoder (as mpv's --hwdec).
+        if (std.c.getenv("TAPE_HWDEC")) |v| _ = api.mpv_set_option_string(mpv, "hwdec", v);
+        // TAPE_MPV_OPTS: more mpv options, "name=value" separated by spaces, for diagnosis.
+        if (std.c.getenv("TAPE_MPV_OPTS")) |all| {
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(all), ' ');
+            while (it.next()) |pair| {
+                const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+                var nb: [64]u8 = undefined;
+                var vb: [128]u8 = undefined;
+                const name = std.fmt.bufPrintSentinel(&nb, "{s}", .{pair[0..eq]}, 0) catch continue;
+                const value = std.fmt.bufPrintSentinel(&vb, "{s}", .{pair[eq + 1 ..]}, 0) catch continue;
+                const rc = api.mpv_set_option_string(mpv, name.ptr, value.ptr);
+                log.notef("player.option", "{s}={s}: {s}", .{ name, value, api.mpv_error_string(rc) });
+            }
+        }
+        // TAPE_MPV_LOG raises what mpv says in tape's log (as mpv's --msg-level, e.g. v), for diagnosis.
+        _ = api.mpv_request_log_messages(mpv, std.c.getenv("TAPE_MPV_LOG") orelse "warn");
+        if (api.mpv_initialize(mpv) < 0) return why.fail(.library, "libmpv couldn't start", .{});
+
+        const self = gpa.create(Player) catch return why.fail(.state, "out of memory", .{});
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .api = api,
+            .mpv = mpv,
+            .window = window,
+            .renderer = renderer,
+            .fonts = fonts,
+            .wake_fd = wake_fd,
+            .title = gpa.dupe(u8, title) catch "",
+            .started_at = start,
+            .subs_on = subs_on,
+            .last_motion = sys.monoNs(),
+        };
+        if (start > 5) self.resume_until = sys.monoNs() + resume_ns;
+
+        _ = window.begin();
+        const init_params: GlInit = .{ .get_proc_address = procAddress, .ctx = @ptrCast(&window.gpu) };
+        const params = [_]Param{
+            .{ .kind = param_api_type, .data = "opengl" },
+            .{ .kind = param_opengl_init, .data = &init_params },
+            .{ .kind = 0, .data = null },
+        };
+        var ctx: ?*RenderContext = null;
+        const rc = api.mpv_render_context_create(&ctx, mpv, &params);
+        if (rc < 0 or ctx == null) {
+            gpa.free(self.title);
+            return why.fail(.library, "libmpv can't draw here: {s}", .{api.mpv_error_string(rc)});
+        }
+        self.render_ctx = ctx;
+        api.mpv_render_context_set_update_callback(ctx.?, onUpdate, self);
+        api.mpv_set_wakeup_callback(mpv, onWakeup, self);
+
+        const watched = [_]struct { Watch, [*:0]const u8, c_int }{
+            .{ .time, "time-pos", format_double },
+            .{ .duration, "duration", format_double },
+            .{ .pause, "pause", format_flag },
+            .{ .eof, "eof-reached", format_flag },
+            .{ .volume, "volume", format_double },
+            .{ .mute, "mute", format_flag },
+            .{ .chapter, "chapter", format_int64 },
+            .{ .sid, "sid", format_string },
+            .{ .chapters, "chapter-list/count", format_int64 },
+            .{ .tracks, "track-list/count", format_int64 },
+        };
+        for (watched) |wch| _ = api.mpv_observe_property(mpv, @backingInt(wch[0]), wch[1], wch[2]);
+
+        var path_buf: [4200]u8 = undefined;
+        const path_z = std.fmt.bufPrintSentinel(&path_buf, "{s}", .{file}, 0) catch {
+            self.close();
+            return why.fail(.state, "the file's name is too long", .{});
+        };
+        self.command(&.{ "loadfile", path_z.ptr });
+        log.eventf("player.open", "start={d:.1}", .{start});
+        return self;
+    }
+
+    fn procAddress(ctx: ?*anyopaque, name: [*:0]const u8) callconv(.c) ?*anyopaque {
+        const gpu: *const egl.Gpu = @ptrCast(@alignCast(ctx.?));
+        return gpu.procAddress(name);
+    }
+
+    /// From libmpv's threads: there are events to read.
+    fn onWakeup(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *Player = @ptrCast(@alignCast(ctx.?));
+        sys.wake(self.wake_fd);
+    }
+
+    /// From libmpv's threads: a new frame may be ready.
+    fn onUpdate(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *Player = @ptrCast(@alignCast(ctx.?));
+        self.frame_ready.store(true, .release);
+        sys.wake(self.wake_fd);
+    }
+
+    pub fn close(self: *Player) void {
+        const api = self.api;
+        _ = self.window.begin();
+        if (self.render_ctx) |ctx| {
+            api.mpv_render_context_set_update_callback(ctx, null, null);
+            api.mpv_render_context_free(ctx);
+        }
+        api.mpv_set_wakeup_callback(self.mpv, null, null);
+        api.mpv_terminate_destroy(self.mpv);
+        const g = self.renderer.api;
+        if (self.fbo != 0) g.glDeleteFramebuffers(1, @ptrCast(&self.fbo));
+        if (self.texture != 0) self.renderer.deleteTexture(self.texture);
+        if (self.cursor_hidden) self.window.setAppCursor(.default);
+        for (self.chapters.items) |c| self.gpa.free(c.name);
+        self.chapters.deinit(self.gpa);
+        self.hits.deinit(self.gpa);
+        if (self.failed) |f| self.gpa.free(f);
+        self.gpa.free(self.title);
+        sys.close(self.wake_fd);
+        log.event("player.closed", "");
+        self.gpa.destroy(self);
+    }
+
+    /// Where watching got to, in seconds.
+    pub fn position(self: *const Player) f64 {
+        return self.time;
+    }
+
+    /// Watched to the end (or to within the last 3 seconds, like the prototype).
+    pub fn finished(self: *const Player) bool {
+        if (self.eof) return true;
+        return self.loaded and self.duration > 0 and self.time >= self.duration - 3;
+    }
+
+    pub fn subtitlesOn(self: *const Player) bool {
+        return self.subs_on;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Talking to mpv.
+
+    fn command(self: *Player, args: []const [*:0]const u8) void {
+        var list: [8]?[*:0]const u8 = @splat(null);
+        for (args, 0..) |a, i| list[i] = a;
+        const rc = self.api.mpv_command(self.mpv, &list);
+        if (rc < 0) log.warnf("player.command", "{s}: {s}", .{ args[0], self.api.mpv_error_string(rc) });
+    }
+
+    fn setFlag(self: *Player, name: [*:0]const u8, on: bool) void {
+        var v: c_int = @intFromBool(on);
+        _ = self.api.mpv_set_property(self.mpv, name, format_flag, &v);
+    }
+
+    fn setDouble(self: *Player, name: [*:0]const u8, v: f64) void {
+        var x = v;
+        _ = self.api.mpv_set_property(self.mpv, name, format_double, &x);
+    }
+
+    fn seekTo(self: *Player, seconds: f64, exact: bool) void {
+        var buf: [32]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{d:.3}", .{std.math.clamp(seconds, 0, @max(self.duration - 0.5, 0))}, 0) catch return;
+        self.command(&.{ "seek", z.ptr, if (exact) "absolute+exact" else "absolute+keyframes" });
+        self.time = seconds;
+    }
+
+    fn seekBy(self: *Player, seconds: f64) void {
+        var buf: [32]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{d}", .{seconds}, 0) catch return;
+        self.command(&.{ "seek", z.ptr, "relative+exact" });
+    }
+
+    fn togglePause(self: *Player) void {
+        if (self.eof and self.paused) {
+            // At the end: play again from the start.
+            self.seekTo(0, true);
+            self.eof = false;
+        }
+        self.paused = !self.paused;
+        self.setFlag("pause", self.paused);
+        self.flash_icon = if (self.paused) .pause else .play;
+        self.flash_since = sys.monoNs();
+    }
+
+    fn setVolume(self: *Player, v: f64) void {
+        self.volume = std.math.clamp(v, 0, 100);
+        self.setDouble("volume", self.volume);
+        if (self.muted and self.volume > 0) {
+            self.muted = false;
+            self.setFlag("mute", false);
+        }
+    }
+
+    fn toggleSubtitles(self: *Player) void {
+        if (self.sub_tracks == 0) return;
+        self.showSubtitles(!self.subs_on);
+    }
+
+    /// Shows the best subtitle track (English, then Hindi, then the first), or none.
+    fn showSubtitles(self: *Player, on: bool) void {
+        self.subs_on = on and self.sub_track != null;
+        if (!self.subs_on) {
+            self.command(&.{ "set", "sid", "no" });
+            return;
+        }
+        var buf: [24]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{d}", .{self.sub_track.?}, 0) catch return;
+        self.command(&.{ "set", "sid", z.ptr });
+    }
+
+    /// Reads what libmpv sent. True if the picture or the controls changed.
+    pub fn wake(self: *Player) bool {
+        sys.drain(self.wake_fd);
+        var changed = false;
+        while (true) {
+            const ev = self.api.mpv_wait_event(self.mpv, 0);
+            switch (ev.event_id) {
+                event_none => break,
+                event_property => {
+                    const prop: *const EventProperty = @ptrCast(@alignCast(ev.data.?));
+                    self.property(@fromBackingInt(@intCast(ev.reply_userdata)), prop);
+                    changed = true;
+                },
+                event_file_loaded => {
+                    self.loaded = true;
+                    self.loadChapters();
+                    self.countTracks();
+                    // Subtitles were on for the last video: on for this one too, if it has any.
+                    if (self.subs_on) self.showSubtitles(true);
+                    log.eventf("player.loaded", "duration={d:.1} chapters={d} subs={d}", .{ self.duration, self.chapters.items.len, self.sub_tracks });
+                    changed = true;
+                },
+                event_end_file => {
+                    const end: *const EventEndFile = @ptrCast(@alignCast(ev.data.?));
+                    if (end.reason == end_error) {
+                        const words = std.fmt.allocPrint(self.gpa, "This video can't be played: {s}.", .{self.api.mpv_error_string(end.err)}) catch null;
+                        if (self.failed) |f| self.gpa.free(f);
+                        self.failed = words;
+                        log.warnf("player.failed", "{s}", .{self.api.mpv_error_string(end.err)});
+                        changed = true;
+                    }
+                },
+                event_log => {
+                    const m: *const LogMessage = @ptrCast(@alignCast(ev.data.?));
+                    const text = std.mem.trimEnd(u8, std.mem.span(m.text), "\n");
+                    log.notef("player.mpv", "{s}: {s}", .{ std.mem.span(m.prefix), text });
+                },
+                event_shutdown => break,
+                else => {},
+            }
+        }
+        if (self.frame_ready.swap(false, .acquire)) {
+            if (self.render_ctx) |ctx| {
+                if (self.api.mpv_render_context_update(ctx) & update_frame != 0) {
+                    self.must_render = true;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) self.wants_frame = true;
+        return changed;
+    }
+
+    fn property(self: *Player, which: Watch, prop: *const EventProperty) void {
+        const data = prop.data orelse {
+            // Unavailable (no file yet, or none): back to defaults.
+            switch (which) {
+                .time => {},
+                .chapter => self.chapter = -1,
+                else => {},
+            }
+            return;
+        };
+        switch (which) {
+            .time => self.time = @as(*const f64, @ptrCast(@alignCast(data))).*,
+            .duration => self.duration = @as(*const f64, @ptrCast(@alignCast(data))).*,
+            .volume => self.volume = @as(*const f64, @ptrCast(@alignCast(data))).*,
+            .pause => self.paused = @as(*const c_int, @ptrCast(@alignCast(data))).* != 0,
+            .mute => self.muted = @as(*const c_int, @ptrCast(@alignCast(data))).* != 0,
+            .eof => {
+                const at_end = @as(*const c_int, @ptrCast(@alignCast(data))).* != 0;
+                if (at_end and !self.eof and self.loaded) {
+                    self.eof = true;
+                    self.ended = true;
+                    log.event("player.end", "");
+                }
+                if (!at_end) self.eof = false;
+            },
+            .chapter => self.chapter = @as(*const i64, @ptrCast(@alignCast(data))).*,
+            // Before the file is in, "no" is only the starting value, not a choice.
+            .sid => if (self.loaded) {
+                const s: *const [*:0]const u8 = @ptrCast(@alignCast(data));
+                self.subs_on = !std.mem.eql(u8, std.mem.span(s.*), "no");
+            },
+            .chapters => if (self.loaded) self.loadChapters(),
+            .tracks => if (self.loaded) self.countTracks(),
+        }
+    }
+
+    fn getDouble(self: *Player, name: [*:0]const u8) ?f64 {
+        var v: f64 = 0;
+        if (self.api.mpv_get_property(self.mpv, name, format_double, &v) < 0) return null;
+        return v;
+    }
+
+    fn getInt(self: *Player, name: [*:0]const u8) ?i64 {
+        var v: i64 = 0;
+        if (self.api.mpv_get_property(self.mpv, name, format_int64, &v) < 0) return null;
+        return v;
+    }
+
+    fn loadChapters(self: *Player) void {
+        for (self.chapters.items) |c| self.gpa.free(c.name);
+        self.chapters.clearRetainingCapacity();
+        const count: usize = @intCast(@max(0, @min(self.getInt("chapter-list/count") orelse 0, 500)));
+        for (0..count) |i| {
+            var nb: [64]u8 = undefined;
+            const tn = std.fmt.bufPrintSentinel(&nb, "chapter-list/{d}/time", .{i}, 0) catch continue;
+            const t = self.getDouble(tn.ptr) orelse continue;
+            var tb: [64]u8 = undefined;
+            const title_name = std.fmt.bufPrintSentinel(&tb, "chapter-list/{d}/title", .{i}, 0) catch continue;
+            var name: []const u8 = "";
+            var is_sponsor = false;
+            if (self.api.mpv_get_property_string(self.mpv, title_name.ptr)) |s| {
+                defer self.api.mpv_free(s);
+                const parsed = chapterName(std.mem.span(s));
+                name = self.gpa.dupe(u8, parsed.name) catch "";
+                is_sponsor = parsed.sponsor;
+            }
+            self.chapters.append(self.gpa, .{ .time = t, .name = name, .sponsor = is_sponsor }) catch {};
+        }
+    }
+
+    fn countTracks(self: *Player) void {
+        const count: usize = @intCast(@max(0, @min(self.getInt("track-list/count") orelse 0, 200)));
+        var subs: usize = 0;
+        var best: ?i64 = null;
+        var best_rank: u8 = 0;
+        for (0..count) |i| {
+            var nb: [64]u8 = undefined;
+            const name = std.fmt.bufPrintSentinel(&nb, "track-list/{d}/type", .{i}, 0) catch continue;
+            const s = self.api.mpv_get_property_string(self.mpv, name.ptr) orelse continue;
+            defer self.api.mpv_free(s);
+            if (!std.mem.eql(u8, std.mem.span(s), "sub")) continue;
+            subs += 1;
+            var ib: [64]u8 = undefined;
+            const id_name = std.fmt.bufPrintSentinel(&ib, "track-list/{d}/id", .{i}, 0) catch continue;
+            const id = self.getInt(id_name.ptr) orelse continue;
+            var lb: [64]u8 = undefined;
+            const lang_name = std.fmt.bufPrintSentinel(&lb, "track-list/{d}/lang", .{i}, 0) catch continue;
+            var rank: u8 = 1;
+            if (self.api.mpv_get_property_string(self.mpv, lang_name.ptr)) |l| {
+                defer self.api.mpv_free(l);
+                const lang = std.mem.span(l);
+                if (std.mem.startsWith(u8, lang, "en")) rank = 3 else if (std.mem.startsWith(u8, lang, "hi")) rank = 2;
+            }
+            if (rank > best_rank) {
+                best_rank = rank;
+                best = id;
+            }
+        }
+        self.sub_tracks = subs;
+        self.sub_track = best;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Drawing.
+
+    /// When the app should wake to draw again with nothing else happening (controls fading).
+    pub fn deadline(self: *const Player) ?u64 {
+        if (self.shown > 0 and self.canHide()) return self.last_motion + fade_after_ns;
+        if (self.resume_until != 0) return self.resume_until;
+        return null;
+    }
+
+    fn canHide(self: *const Player) bool {
+        if (self.paused or !self.loaded or self.failed != null or self.drag != .none) return false;
+        if (self.pointer) |pt| for (self.hits.items) |h| {
+            if ((h.what == .panel or h.what == .top or h.what == .back) and h.rect.contains(pt[0], pt[1])) return false;
+        };
+        return true;
+    }
+
+    /// Draws into the video texture: call after `draw` (which sizes it), before the renderer
+    /// draws the frame.
+    pub fn render(self: *Player, fw: u32, fh: u32) void {
+        _ = fw;
+        _ = fh;
+        const ctx = self.render_ctx orelse return;
+        if (self.texture == 0 or !self.must_render) return;
+        self.must_render = false;
+        const g = self.renderer.api;
+        const fbo: GlFbo = .{ .fbo = @intCast(self.fbo), .w = @intCast(self.tex_w), .h = @intCast(self.tex_h), .internal_format = 0 };
+        var flip: c_int = 0;
+        const params = [_]Param{
+            .{ .kind = param_opengl_fbo, .data = &fbo },
+            .{ .kind = param_flip_y, .data = &flip },
+            .{ .kind = 0, .data = null },
+        };
+        _ = self.api.mpv_render_context_render(ctx, &params);
+        if (!self.decoder_logged and self.loaded and self.time > 0) {
+            self.decoder_logged = true;
+            const hw = self.api.mpv_get_property_string(self.mpv, "hwdec-current");
+            defer if (hw) |s| self.api.mpv_free(s);
+            const codec = self.api.mpv_get_property_string(self.mpv, "video-codec");
+            defer if (codec) |s| self.api.mpv_free(s);
+            log.eventf("player.decoder", "hwdec={s} codec={s}", .{ if (hw) |s| std.mem.span(s) else "no", if (codec) |s| std.mem.span(s) else "?" });
+        }
+        // mpv leaves its own state behind: put back what the renderer counts on.
+        g.glBindFramebuffer(gl.FRAMEBUFFER, 0);
+        g.glDisable(gl.SCISSOR_TEST);
+        // Software decoding uploads through pixel buffers: unbind, so glyph uploads read memory.
+        g.glBindBuffer(pixel_unpack_buffer, 0);
+        g.glPixelStorei(unpack_row_length, 0);
+        g.glActiveTexture(gl.TEXTURE0);
+        g.glBindTexture(gl.TEXTURE_2D, self.texture);
+        g.glGenerateMipmap(gl.TEXTURE_2D);
+    }
+
+    /// After the frame is on screen: lets mpv time the next one.
+    pub fn presented(self: *Player) void {
+        if (self.render_ctx) |ctx| self.api.mpv_render_context_report_swap(ctx);
+    }
+
+    fn ensureTexture(self: *Player, w: u32, h: u32) void {
+        if (w == 0 or h == 0) return;
+        if (self.texture != 0 and w == self.tex_w and h == self.tex_h) return;
+        const g = self.renderer.api;
+        if (self.texture != 0) self.renderer.deleteTexture(self.texture);
+        if (self.fbo == 0) g.glGenFramebuffers(1, @ptrCast(&self.fbo));
+        self.texture = self.renderer.texture(w, h, .rgba, null);
+        g.glBindTexture(gl.TEXTURE_2D, self.texture);
+        g.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        g.glGenerateMipmap(gl.TEXTURE_2D);
+        g.glBindFramebuffer(gl.FRAMEBUFFER, self.fbo);
+        g.glFramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, self.texture, 0);
+        g.glClearColor(0, 0, 0, 1);
+        g.glClear(gl.COLOR_BUFFER_BIT);
+        g.glBindFramebuffer(gl.FRAMEBUFFER, 0);
+        self.tex_w = w;
+        self.tex_h = h;
+        self.must_render = true;
+    }
+
+    fn hit(self: *Player, r: Rect, what: What) void {
+        self.hits.append(self.gpa, .{ .rect = r, .what = what }) catch {};
+    }
+
+    fn hitAt(self: *const Player, x: f32, y: f32) ?What {
+        var i = self.hits.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.hits.items[i].rect.contains(x, y)) return self.hits.items[i].what;
+        }
+        return null;
+    }
+
+    fn hoverOn(self: *const Player, what: What) bool {
+        const pt = self.pointer orelse return false;
+        return self.hitAt(pt[0], pt[1]) == what;
+    }
+
+    /// Frosted glass over the video in `r`.
+    fn glass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32) void {
+        if (self.texture != 0 and self.w > 0 and self.h > 0) {
+            const uv = [4]f32{ r.x / self.w, r.y / self.h, (r.x + r.w) / self.w, (r.y + r.h) / self.h };
+            p.blur(self.texture, r, radius, uv, 4 + std.math.log2(@max(p.scale, 1)));
+        }
+        p.boxBorder(r, radius, .squircle, if (self.texture != 0) glass_tint else theme.glass_solid, glass_border, 1);
+    }
+
+    pub fn draw(self: *Player, p: *gfx.Painter, ic: *icons.Cache, w: f32, h: f32, now: u64, floating: bool) void {
+        const dt: f32 = @floatFromInt(@min(now -| self.last_frame, 100 * std.time.ns_per_ms));
+        self.last_frame = now;
+        self.w = w;
+        self.h = h;
+        self.hits.clearRetainingCapacity();
+        self.animating = false;
+        self.wants_frame = false;
+        const full: Rect = .{ .x = 0, .y = 0, .w = w, .h = h };
+        const radius: f32 = if (floating) theme.window_radius else 0;
+        self.ensureTexture(@intFromFloat(@round(w * p.scale)), @intFromFloat(@round(h * p.scale)));
+
+        p.box(full, radius, .squircle, Color.hex(0x000000));
+        if (self.texture != 0) p.image(self.texture, full, radius, .{ 0, 0, 1, 1 }, 1);
+        if (self.failed) |words| {
+            const tw = @min(self.fonts.width(words, message_style, p.scale), w - 48);
+            _ = self.fonts.drawText(p, words, message_style, (w - tw) / 2, baseline(h * 0.42, 13), theme.dim, w - 48);
+        } else if (!self.loaded) {
+            const words = "Opening…";
+            const tw = self.fonts.width(words, message_style, p.scale);
+            _ = self.fonts.drawText(p, words, message_style, (w - tw) / 2, baseline(h * 0.42, 13), theme.faint, null);
+        }
+
+        // Show or fade the controls.
+        const want: f32 = if (!self.canHide() or now -| self.last_motion < fade_after_ns) 1 else 0;
+        if (self.shown != want) {
+            const step = dt / fade_ns;
+            self.shown = if (want > self.shown) @min(want, self.shown + step) else @max(want, self.shown - step);
+            if (self.shown != want) self.animating = true;
+        }
+        // Subtitles move up above the panel while it shows (mpv counts in 720ths of the height).
+        const lift = want == 1 and self.subs_on;
+        if (lift != self.subs_lifted and self.loaded and h > 0) {
+            self.subs_lifted = lift;
+            var mb: [16]u8 = undefined;
+            const margin: f32 = if (lift) (panel_h + edge + 10) / h * 720 else 34;
+            const z = std.fmt.bufPrintSentinel(&mb, "{d}", .{@as(u32, @intFromFloat(@round(margin)))}, 0) catch "34";
+            self.command(&.{ "set", "sub-margin-y", z.ptr });
+        }
+        const hide_cursor = self.shown == 0 and self.pointer != null;
+        if (hide_cursor != self.cursor_hidden) {
+            self.cursor_hidden = hide_cursor;
+            self.window.setAppCursor(if (hide_cursor) .hidden else .default);
+        }
+
+        // The play/pause flash in the middle.
+        if (self.flash_since != 0 and now -| self.flash_since < flash_ns) {
+            const k = 1 - @as(f32, @floatFromInt(now - self.flash_since)) / @as(f32, @floatFromInt(flash_ns));
+            p.opacity = k;
+            const cx = w / 2;
+            const cy = h * 0.45;
+            const r: Rect = .{ .x = cx - 37, .y = cy - 37, .w = 74, .h = 74 };
+            self.glass(p, r, 37);
+            ic.draw(&self.fonts.alpha, p, self.flash_icon, cx, cy, 30, theme.text);
+            p.opacity = 1;
+            self.animating = true;
+        }
+
+        const narrow = w < narrow_below;
+        // "Continuing from 4:12 · Start over", for 4 s after opening.
+        if (self.resume_until != 0) {
+            if (now >= self.resume_until) {
+                self.resume_until = 0;
+            } else {
+                var buf: [64]u8 = undefined;
+                var cb: [16]u8 = undefined;
+                const words = std.fmt.bufPrint(&buf, "Continuing from {s}", .{progress.clock(&cb, @intFromFloat(self.started_at))}) catch "";
+                const st: Style = .{ .size = if (narrow) 12 else 13, .weight = .semibold };
+                const a = self.fonts.width(words, st, p.scale);
+                const b = self.fonts.width("Start over", st, p.scale);
+                const pw = 14 + a + 12 + b + 14;
+                const r: Rect = .{ .x = (w - pw) / 2, .y = if (narrow) 58 else 60, .w = pw, .h = pill_h };
+                self.glass(p, r, pill_h / 2);
+                _ = self.fonts.drawText(p, words, st, r.x + 14, baseline(r.y + (pill_h - st.size) / 2, st.size), theme.text, null);
+                const over: Rect = .{ .x = r.x + 14 + a + 6, .y = r.y, .w = b + 14, .h = pill_h };
+                _ = self.fonts.drawText(p, "Start over", st, over.x + 6, baseline(r.y + (pill_h - st.size) / 2, st.size), if (self.hoverOn(.start_over)) theme.text else theme.accent, null);
+                self.hit(over, .start_over);
+            }
+        }
+
+        if (self.shown <= 0) return;
+        p.opacity = self.shown;
+        defer p.opacity = 1;
+
+        // Top: "‹ List" and the title.
+        const back_words = "List";
+        const bw = 14 + 18 + 6 + self.fonts.width(back_words, title_style, p.scale) + 16;
+        const back: Rect = .{ .x = edge, .y = edge, .w = bw, .h = pill_h };
+        self.glass(p, back, pill_h / 2);
+        if (self.hoverOn(.back)) p.box(back, pill_h / 2, .squircle, Color.white(0.08));
+        ic.draw(&self.fonts.alpha, p, .back, back.x + 14 + 9, back.y + pill_h / 2, 18, theme.text);
+        _ = self.fonts.drawText(p, back_words, title_style, back.x + 14 + 18 + 6, baseline(back.y + (pill_h - 13) / 2, 13), theme.text, null);
+        self.hit(back, .back);
+        if (self.title.len > 0) {
+            const max_w = @min(if (narrow) @as(f32, 220) else 420, w - back.x - back.w - 8 - edge);
+            if (max_w > 60) {
+                const tw = @min(self.fonts.width(self.title, title_style, p.scale), max_w - 28);
+                const tr: Rect = .{ .x = back.x + back.w + 8, .y = edge, .w = tw + 28, .h = pill_h };
+                self.glass(p, tr, pill_h / 2);
+                _ = self.fonts.drawText(p, self.title, title_style, tr.x + 14, baseline(tr.y + (pill_h - 13) / 2, 13), theme.text, tw);
+                self.hit(tr, .top);
+            }
+        }
+
+        // The panel.
+        const panel: Rect = .{ .x = edge, .y = h - edge - panel_h, .w = w - 2 * edge, .h = panel_h };
+        self.glass(p, panel, panel_radius);
+        self.hit(panel, .panel);
+        const inner_x = panel.x + 16;
+        const inner_w = panel.w - 32;
+
+        // Seek bar, in chapters.
+        const seek_row: Rect = .{ .x = inner_x - 6, .y = panel.y + 8, .w = inner_w + 12, .h = 24 };
+        self.hit(seek_row, .seek);
+        const hot_seek = self.hoverOn(.seek) or self.drag == .seek;
+        const th: f32 = if (hot_seek) 7 else 5;
+        const track: Rect = .{ .x = inner_x, .y = panel.y + 12 + 8 - th / 2, .w = inner_w, .h = th };
+        const total = if (self.duration > 0) self.duration else 1;
+        const xOf = struct {
+            fn f(t: Rect, d: f64, s: f64) f32 {
+                return t.x + @as(f32, @floatCast(std.math.clamp(s / d, 0, 1))) * t.w;
+            }
+        }.f;
+        const now_x = xOf(track, total, self.time);
+        const gap: f32 = 3;
+        if (self.chapters.items.len > 1) {
+            for (self.chapters.items, 0..) |c, i| {
+                const end = if (i + 1 < self.chapters.items.len) self.chapters.items[i + 1].time else total;
+                var x0 = xOf(track, total, c.time);
+                var x1 = xOf(track, total, end);
+                if (i > 0) x0 += gap / 2;
+                if (i + 1 < self.chapters.items.len) x1 -= gap / 2;
+                if (x1 - x0 < 1) continue;
+                const seg: Rect = .{ .x = x0, .y = track.y, .w = x1 - x0, .h = th };
+                p.box(seg, th / 2, .round, if (c.sponsor) sponsor else track_bg);
+                if (now_x > x0) {
+                    p.pushClip(.{ .x = x0, .y = track.y - 1, .w = @min(now_x, x1) - x0, .h = th + 2 });
+                    p.box(seg, th / 2, .round, theme.accent);
+                    p.popClip();
+                }
+            }
+        } else {
+            p.box(track, th / 2, .round, track_bg);
+            if (now_x > track.x) {
+                p.pushClip(.{ .x = track.x, .y = track.y - 1, .w = now_x - track.x, .h = th + 2 });
+                p.box(track, th / 2, .round, theme.accent);
+                p.popClip();
+            }
+        }
+        const knob_y = track.y + th / 2;
+        p.shadow(.{ .x = now_x - 6.5, .y = knob_y - 6.5, .w = 13, .h = 13 }, 6.5, .round, 2, 1, Color.rgba(0x000000, 0.4));
+        p.circle(now_x, knob_y, 6.5, Color.hex(0xffffff));
+
+        // Controls.
+        var x = inner_x - 6;
+        const cy = panel.y + 36 + button / 2;
+        x = self.controlButton(p, ic, x, cy, if (self.paused) .play else .pause, .play);
+        if (!narrow) {
+            x = self.controlButton(p, ic, x, cy, .back10, .back10);
+            x = self.controlButton(p, ic, x, cy, .forward10, .forward10);
+        }
+        x = self.controlButton(p, ic, x, cy, if (self.muted or self.volume == 0) .muted else .volume, .mute);
+        if (!narrow) {
+            const vol: Rect = .{ .x = x + 6, .y = cy - 2, .w = 70, .h = 4 };
+            self.hit(.{ .x = vol.x - 4, .y = cy - 12, .w = vol.w + 8, .h = 24 }, .volume);
+            p.box(vol, 2, .round, Color.white(0.22));
+            const level: f32 = if (self.muted) 0 else @floatCast(self.volume / 100);
+            if (level > 0) p.box(.{ .x = vol.x, .y = vol.y, .w = vol.w * level, .h = vol.h }, 2, .round, theme.text);
+            if (self.hoverOn(.volume) or self.drag == .volume) p.circle(vol.x + vol.w * level, cy, 5.5, theme.text);
+            x = vol.x + vol.w + 6;
+        }
+        // The time.
+        var ab: [16]u8 = undefined;
+        var bb: [16]u8 = undefined;
+        var cb2: [24]u8 = undefined;
+        const now_text = progress.clock(&ab, @intFromFloat(@max(self.time, 0)));
+        const total_words = std.fmt.bufPrint(&cb2, " / {s}", .{progress.clock(&bb, @intFromFloat(@max(self.duration, 0)))}) catch "";
+        const tx = x + 6;
+        const tb = baseline(cy - 14 / 2 - 1, 14);
+        const nw = self.fonts.drawText(p, now_text, time_style, tx, tb, theme.text, null);
+        const dw = self.fonts.drawText(p, total_words, time_dim_style, tx + nw, tb, theme.dim, null);
+        const time_end = tx + nw + dw;
+
+        // From the right: fullscreen, subtitles, then the chapter's name in what is left.
+        var rx = panel.x + panel.w - 16 + 6;
+        rx = self.controlButtonLeft(p, ic, rx, cy, if (self.window.states.fullscreen) .unfullscreen else .fullscreen, .fullscreen, false);
+        if (self.sub_tracks > 0) rx = self.controlButtonLeft(p, ic, rx, cy, .subtitles, .subtitles, self.subs_on);
+        if (!narrow and self.chapter >= 0 and self.chapter < self.chapters.items.len) {
+            const name = self.chapters.items[@intCast(self.chapter)].name;
+            const room = rx - 8 - (time_end + 16);
+            if (name.len > 0 and room > 40) {
+                const cw = @min(self.fonts.width(name, chip_style, p.scale), room);
+                _ = self.fonts.drawText(p, name, chip_style, rx - 8 - cw, baseline(cy - 12 / 2 - 1, 12), theme.dim, room);
+            }
+        }
+
+        // What the pointer is over on the seek bar: the time and chapter there.
+        if (hot_seek) if (self.pointer) |pt| {
+            const f = std.math.clamp((pt[0] - track.x) / track.w, 0, 1);
+            const at = f * @as(f32, @floatCast(total));
+            var tbuf: [16]u8 = undefined;
+            var lbuf: [120]u8 = undefined;
+            const name = self.chapterAt(at);
+            const words = if (name.len > 0)
+                std.fmt.bufPrint(&lbuf, "{s} · {s}", .{ progress.clock(&tbuf, @intFromFloat(at)), name[0..@min(name.len, 90)] }) catch ""
+            else
+                progress.clock(&tbuf, @intFromFloat(at));
+            const ww = self.fonts.width(words, tip_style, p.scale) + 16;
+            const bx = std.math.clamp(pt[0] - ww / 2, 8, w - ww - 8);
+            const box: Rect = .{ .x = bx, .y = panel.y - 30, .w = ww, .h = 24 };
+            self.glass(p, box, 9);
+            _ = self.fonts.drawText(p, words, tip_style, box.x + 8, baseline(box.y + 6, 11.5), theme.text, null);
+        };
+    }
+
+    fn chapterAt(self: *const Player, at: f32) []const u8 {
+        var name: []const u8 = "";
+        for (self.chapters.items) |c| {
+            if (c.time <= at + 0.01) name = c.name else break;
+        }
+        return name;
+    }
+
+    /// A 34 px control button with its left edge at `x`; returns where the next one starts.
+    fn controlButton(self: *Player, p: *gfx.Painter, ic: *icons.Cache, x: f32, cy: f32, icon: icons.Icon, what: What) f32 {
+        const r: Rect = .{ .x = x, .y = cy - button / 2, .w = button, .h = button };
+        self.drawButton(p, ic, r, icon, what, false);
+        return x + button + 6;
+    }
+
+    /// The same, with its right edge at `right`; returns the next right edge.
+    fn controlButtonLeft(self: *Player, p: *gfx.Painter, ic: *icons.Cache, right: f32, cy: f32, icon: icons.Icon, what: What, on: bool) f32 {
+        const r: Rect = .{ .x = right - button, .y = cy - button / 2, .w = button, .h = button };
+        self.drawButton(p, ic, r, icon, what, on);
+        return r.x - 6;
+    }
+
+    fn drawButton(self: *Player, p: *gfx.Painter, ic: *icons.Cache, r: Rect, icon: icons.Icon, what: What, on: bool) void {
+        if (self.hoverOn(what)) p.box(r, 11, .squircle, Color.white(if (self.pressed == what) 0.16 else 0.1));
+        ic.draw(&self.fonts.alpha, p, icon, r.x + r.w / 2, r.y + r.h / 2, 20, if (on) theme.accent else theme.text);
+        self.hit(r, what);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Input.
+
+    fn seekFraction(self: *const Player, x: f32) f64 {
+        const left = edge + 16;
+        const width = self.w - 2 * edge - 32;
+        return std.math.clamp((x - left) / @max(width, 1), 0, 1);
+    }
+
+    fn volumeAt(self: *const Player, x: f32) f64 {
+        for (self.hits.items) |h| if (h.what == .volume) {
+            return std.math.clamp((x - (h.rect.x + 4)) / (h.rect.w - 8), 0, 1) * 100;
+        };
+        return self.volume;
+    }
+
+    fn woke(self: *Player) void {
+        self.last_motion = sys.monoNs();
+        if (self.cursor_hidden) {
+            self.cursor_hidden = false;
+            self.window.setAppCursor(.default);
+        }
+    }
+
+    pub fn handle(self: *Player, input: window_mod.Input, window: *Window) Reply {
+        switch (input) {
+            .motion => |m| {
+                self.pointer = .{ m.x, m.y };
+                self.woke();
+                switch (self.drag) {
+                    .seek => self.seekTo(self.seekFraction(m.x) * self.duration, false),
+                    .volume => self.setVolume(self.volumeAt(m.x)),
+                    .video => if (@abs(m.x - self.press_at[0]) + @abs(m.y - self.press_at[1]) > 5) {
+                        self.drag = .none;
+                        return .move;
+                    },
+                    .none => {},
+                }
+                return .redraw;
+            },
+            .leave => {
+                self.pointer = null;
+                return .redraw;
+            },
+            .button => |b| {
+                self.pointer = .{ b.x, b.y };
+                self.woke();
+                if (b.button == window_mod.button_back and b.pressed) return .close;
+                if (b.button != window_mod.button_left) return .redraw;
+                if (b.pressed) {
+                    const what = self.hitAt(b.x, b.y);
+                    self.pressed = what;
+                    self.press_at = .{ b.x, b.y };
+                    if (what) |wh| switch (wh) {
+                        .seek => {
+                            self.drag = .seek;
+                            self.seekTo(self.seekFraction(b.x) * self.duration, false);
+                        },
+                        .volume => {
+                            self.drag = .volume;
+                            self.setVolume(self.volumeAt(b.x));
+                        },
+                        else => {},
+                    } else self.drag = .video;
+                    return .redraw;
+                }
+                // Release.
+                const was = self.pressed;
+                const drag = self.drag;
+                self.pressed = null;
+                self.drag = .none;
+                if (drag == .seek) {
+                    self.seekTo(self.seekFraction(b.x) * self.duration, true);
+                    return .redraw;
+                }
+                if (drag == .volume) return .redraw;
+                if (drag == .video) {
+                    const now = sys.monoNs();
+                    const double = now - self.last_click < 350 * std.time.ns_per_ms;
+                    self.last_click = if (double) 0 else now;
+                    // A click pauses or plays; a double click goes fullscreen (and undoes the
+                    // first click's pause).
+                    self.togglePause();
+                    if (double) {
+                        self.flash_since = 0;
+                        return .fullscreen;
+                    }
+                    return .redraw;
+                }
+                const now_on = self.hitAt(b.x, b.y);
+                if (was == null or now_on != was) return .redraw;
+                switch (was.?) {
+                    .back => return .close,
+                    .start_over => {
+                        self.seekTo(0, true);
+                        self.resume_until = 0;
+                    },
+                    .play => self.togglePause(),
+                    .back10 => self.seekBy(-10),
+                    .forward10 => self.seekBy(10),
+                    .mute => {
+                        self.muted = !self.muted;
+                        self.setFlag("mute", self.muted);
+                    },
+                    .subtitles => self.toggleSubtitles(),
+                    .fullscreen => return .fullscreen,
+                    else => {},
+                }
+                return .redraw;
+            },
+            .scroll => |s| {
+                self.woke();
+                const step: f64 = if (s.wheel) -s.dy / 15 * 5 else -s.dy / 3;
+                self.setVolume(self.volume + step);
+                return .redraw;
+            },
+            .key => |k| {
+                if (!k.pressed) return .none;
+                self.woke();
+                const ks = @import("app.zig").keysyms;
+                switch (k.sym) {
+                    ' ', 'k' => if (!k.repeat) self.togglePause(),
+                    ks.Escape => return if (window.states.fullscreen) .fullscreen else .close,
+                    ks.Left => self.seekBy(-5),
+                    ks.Right => self.seekBy(5),
+                    'j' => self.seekBy(-10),
+                    'l' => self.seekBy(10),
+                    ks.Up => self.setVolume(self.volume + 5),
+                    ks.Down => self.setVolume(self.volume - 5),
+                    'f', ks.F11 => if (!k.repeat) return .fullscreen,
+                    'm' => if (!k.repeat) {
+                        self.muted = !self.muted;
+                        self.setFlag("mute", self.muted);
+                    },
+                    'c' => if (!k.repeat) self.toggleSubtitles(),
+                    ks.Home => self.seekTo(0, true),
+                    else => return .none,
+                }
+                return .redraw;
+            },
+            .focus, .resized => return .redraw,
+            .text, .close => return .none,
+        }
+    }
+};
+
+const Named = struct { name: []const u8, sponsor: bool };
+
+/// A chapter's title as yt-dlp's SponsorBlock marks write it, made short; sponsor-like parts
+/// (paid sponsor, self-promotion, "subscribe" reminders) are shown in orange.
+fn chapterName(title: []const u8) Named {
+    const prefix = "[SponsorBlock]: ";
+    if (std.mem.startsWith(u8, title, "<Untitled Chapter")) return .{ .name = "", .sponsor = false };
+    if (std.mem.startsWith(u8, title, prefix)) {
+        const rest = title[prefix.len..];
+        const paid = std.mem.find(u8, rest, "Sponsor") != null or std.mem.find(u8, rest, "Promotion") != null or
+            std.mem.find(u8, rest, "Interaction") != null;
+        return .{ .name = rest, .sponsor = paid };
+    }
+    return .{ .name = title, .sponsor = false };
+}
+
+test "SponsorBlock chapter titles" {
+    const t = std.testing;
+    try t.expectEqualStrings("Sponsor", chapterName("[SponsorBlock]: Sponsor").name);
+    try t.expect(chapterName("[SponsorBlock]: Sponsor").sponsor);
+    try t.expect(chapterName("[SponsorBlock]: Unpaid/Self Promotion").sponsor);
+    try t.expect(!chapterName("[SponsorBlock]: Intermission/Intro Animation").sponsor);
+    try t.expectEqualStrings("", chapterName("<Untitled Chapter 2>").name);
+    try t.expectEqualStrings("Main part", chapterName("Main part").name);
+}

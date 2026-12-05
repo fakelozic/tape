@@ -1,0 +1,921 @@
+//! The list screen, as approved in design/prototype.html: rows with thumbnails and round
+//! buttons, group headings, the dock (paste, To watch/Watched, F/H speed, settings), the settings
+//! panel, the row menu, toasts and tooltips.
+//!
+//! Immediate mode: every frame the app hands over what to show (`Screen`), this draws it and
+//! notes where each button is; input then finds the button under the pointer and returns its
+//! `Action`. Hover, press, scroll and fades are the only state kept here.
+
+const std = @import("std");
+const gfx = @import("gfx.zig");
+const fonts_mod = @import("fonts.zig");
+const icons = @import("icons.zig");
+const order = @import("../order.zig");
+const youtube = @import("../youtube.zig");
+
+const Rect = gfx.Rect;
+const Color = gfx.Color;
+const Icon = icons.Icon;
+const Style = fonts_mod.Style;
+
+// ---------------------------------------------------------------------------------------------
+// The look.
+
+pub const theme = struct {
+    pub const text = Color.hex(0xf2f5ee);
+    pub const dim = Color.hex(0xb4bdad);
+    pub const faint = Color.hex(0x7d857a);
+    pub const accent = Color.hex(0x8fb26a);
+    pub const warn = Color.hex(0xd68c6e);
+    pub const ink = Color.hex(0x111213);
+    pub const line = Color.white(0.08);
+    /// The window's glass over the compositor's blur; nearly solid when there is no blur.
+    pub const glass = Color.rgba(0x17191a, 0.74);
+    pub const glass_solid = Color.rgba(0x17191a, 0.97);
+    pub const window_radius: f32 = 26;
+};
+
+const title_style: Style = .{ .size = 13.5, .weight = .semibold };
+const meta_style: Style = .{ .size = 12 };
+const note_style: Style = .{ .size = 11.5, .italic = true };
+const small_style: Style = .{ .size = 11.5, .tabular = true };
+const heading_style: Style = .{ .size = 12, .weight = .semibold };
+const body_style: Style = .{ .size = 13 };
+const bold_body: Style = .{ .size = 13, .weight = .semibold };
+const badge_style: Style = .{ .size = 10.5, .weight = .semibold, .tabular = true };
+const sub_style: Style = .{ .size = 11 };
+
+fn lineHeight(size: f32) f32 {
+    return @round(size * 1.21);
+}
+
+fn baseline(top: f32, size: f32) f32 {
+    return top + size * 0.97;
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the app shows.
+
+pub const Action = union(enum) {
+    download: youtube.Id,
+    stop: youtube.Id,
+    play: youtube.Id,
+    remove: youtube.Id,
+    menu: youtube.Id,
+    mark_watched: youtube.Id,
+    unwatch: youtube.Id,
+    delete_file: youtube.Id,
+    open_page: youtube.Id,
+    retry: youtube.Id,
+    paste,
+    toggle_tab,
+    toggle_speed,
+    toggle_settings,
+    group: order.Group,
+    open_videos,
+    open_links,
+    undo,
+};
+
+pub const ButtonKind = enum { normal, primary, plain };
+
+pub const Button = struct {
+    icon: Icon,
+    kind: ButtonKind = .normal,
+    tip: []const u8,
+    action: Action,
+};
+
+pub const Body = union(enum) {
+    none,
+    /// A bar (0..1), faint when stopped, and words under it.
+    progress: struct { fraction: f32, words: []const u8, stopped: bool = false },
+    /// Words under the meta line.
+    words: []const u8,
+    warn: []const u8,
+    /// Details not in yet: shimmering placeholders.
+    fetching,
+};
+
+pub const Row = struct {
+    id: youtube.Id,
+    title: []const u8,
+    /// The title isn't known yet: `title` is a short link, drawn faint.
+    untitled: bool = false,
+    meta: []const u8,
+    note: []const u8 = "",
+    body: Body = .none,
+    /// The thumbnail's texture, once it is in.
+    thumb: u32 = 0,
+    /// "3:29" on the thumbnail.
+    length: []const u8 = "",
+    /// Where watching stopped, 0..1, shown as a line under the thumbnail.
+    resume_at: ?f32 = null,
+    watched: bool = false,
+    dim: bool = false,
+    buttons: []const Button = &.{},
+    /// A group heading goes above this row.
+    heading: ?[]const u8 = null,
+    menu: []const MenuItem = &.{},
+};
+
+pub const MenuItem = struct { words: []const u8, action: Action, separator_before: bool = false };
+
+pub const Toast = struct {
+    words: []const u8,
+    undo: bool = false,
+    /// Monotonic ns when it went up.
+    since: u64,
+};
+
+pub const Screen = struct {
+    rows: []const Row,
+    showing_watched: bool,
+    watched_count: usize,
+    empty_words: []const u8,
+    speed_half: bool,
+    /// "Full · 11.2 MB/s" and "H = half, 5.6 MB/s".
+    speed_words: []const u8,
+    half_words: []const u8,
+    disk_words: []const u8,
+    links_path: []const u8,
+    group: order.Group,
+    toast: ?Toast = null,
+    /// The compositor blurs behind the window.
+    frosted: bool = true,
+    /// The window floats (rounded, with a shadow).
+    floating: bool = true,
+};
+
+// ---------------------------------------------------------------------------------------------
+// State.
+
+const Hit = struct {
+    rect: Rect,
+    id: u64,
+    action: ?Action,
+    tip: []const u8 = "",
+    /// Round buttons are hit as circles.
+    round: bool = false,
+};
+
+pub const Ui = struct {
+    gpa: std.mem.Allocator,
+    fonts: *fonts_mod.Fonts,
+    icons: icons.Cache,
+    hits: std.ArrayList(Hit) = .empty,
+    /// Hover and press by id (a hash of what the thing is).
+    hot: u64 = 0,
+    pressed: u64 = 0,
+    pointer: [2]f32 = .{ -1e4, -1e4 },
+    /// Logical size of the window.
+    w: f32 = 0,
+    h: f32 = 0,
+    scroll: f32 = 0,
+    scroll_target: f32 = 0,
+    content_h: f32 = 0,
+    list_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// Dragging the scroll bar: where the drag started.
+    dragging_bar: ?struct { pointer_y: f32, scroll: f32 } = null,
+    menu_for: ?youtube.Id = null,
+    settings_open: bool = false,
+    /// Fades, by key: current values.
+    fades: std.AutoHashMapUnmanaged(u64, f32) = .empty,
+    /// Something is still moving: draw again soon.
+    animating: bool = false,
+    now: u64 = 0,
+    last_frame: u64 = 0,
+    /// When the pointer came to rest on `hot`, for tooltips.
+    hot_since: u64 = 0,
+    tip_shown: ?struct { id: u64, rect: Rect, words: []const u8 } = null,
+    /// Words of the frame, freed each frame.
+    frame_arena: std.heap.ArenaAllocator,
+    press_at: ?[2]f32 = null,
+    press_on_nothing: bool = false,
+    last_click: u64 = 0,
+    last_click_at: [2]f32 = .{ 0, 0 },
+    row_rects: std.ArrayList(struct { rect: Rect, id: youtube.Id }) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, fonts: *fonts_mod.Fonts) Ui {
+        return .{ .gpa = gpa, .fonts = fonts, .icons = .{ .gpa = gpa }, .frame_arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Ui) void {
+        self.hits.deinit(self.gpa);
+        self.fades.deinit(self.gpa);
+        self.icons.entries.deinit(self.gpa);
+        self.frame_arena.deinit();
+    }
+
+    fn fade(self: *Ui, key: u64, target: f32, ms: f32) f32 {
+        const got = self.fades.getOrPut(self.gpa, key) catch return target;
+        if (!got.found_existing) {
+            got.value_ptr.* = target;
+            return target;
+        }
+        const dt: f32 = @as(f32, @floatFromInt(self.now -| self.last_frame)) / std.time.ns_per_ms;
+        const k = 1 - @exp(-@min(dt, 100) / ms);
+        var v = got.value_ptr.*;
+        v += (target - v) * k;
+        if (@abs(target - v) < 0.002) v = target else self.animating = true;
+        got.value_ptr.* = v;
+        return v;
+    }
+
+    fn hover(self: *Ui, id: u64) f32 {
+        return self.fade(id ^ 0x9e3779b97f4a7c15, if (self.hot == id) 1 else 0, 60);
+    }
+
+    fn hit(self: *Ui, h: Hit) void {
+        self.hits.append(self.gpa, h) catch {};
+    }
+
+    fn idOf(comptime what: []const u8, extra: []const u8) u64 {
+        return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, what), extra);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Input.
+
+    pub const Response = struct {
+        action: ?Action = null,
+        /// A press on nothing that then moved: move the window.
+        move_window: bool = false,
+        /// A double click on nothing: maximize or restore.
+        maximize: bool = false,
+        cursor_pointer: bool = false,
+        redraw: bool = false,
+    };
+
+    fn hitAt(self: *const Ui, x: f32, y: f32) ?*const Hit {
+        var i = self.hits.items.len;
+        while (i > 0) {
+            i -= 1;
+            const h = &self.hits.items[i];
+            if (!h.rect.contains(x, y)) continue;
+            if (h.round) {
+                const cx = h.rect.x + h.rect.w / 2;
+                const cy = h.rect.y + h.rect.h / 2;
+                const r = h.rect.w / 2;
+                if ((x - cx) * (x - cx) + (y - cy) * (y - cy) > r * r) continue;
+            }
+            return h;
+        }
+        return null;
+    }
+
+    pub fn motion(self: *Ui, x: f32, y: f32) Response {
+        self.pointer = .{ x, y };
+        var r: Response = .{};
+        if (self.dragging_bar) |d| {
+            const view = self.list_rect.h;
+            const track = view - 16;
+            const thumb = @max(36, track * view / @max(self.content_h, 1));
+            const per_px = (self.content_h - view) / @max(1, track - thumb);
+            self.scroll_target = self.clampScroll(d.scroll + (y - d.pointer_y) * per_px);
+            self.scroll = self.scroll_target;
+            r.redraw = true;
+            return r;
+        }
+        const h = self.hitAt(x, y);
+        const id = if (h) |hh| hh.id else 0;
+        if (id != self.hot) {
+            self.hot = id;
+            self.hot_since = self.now;
+            self.tip_shown = null;
+            r.redraw = true;
+        }
+        r.cursor_pointer = h != null and h.?.action != null;
+        if (self.press_on_nothing) if (self.press_at) |p| {
+            if (@abs(x - p[0]) + @abs(y - p[1]) > 4) {
+                self.press_on_nothing = false;
+                self.press_at = null;
+                r.move_window = true;
+            }
+        };
+        return r;
+    }
+
+    pub fn leave(self: *Ui) Response {
+        self.pointer = .{ -1e4, -1e4 };
+        self.hot = 0;
+        self.tip_shown = null;
+        return .{ .redraw = true };
+    }
+
+    pub fn button(self: *Ui, x: f32, y: f32, pressed: bool, right: bool) Response {
+        var r: Response = .{ .redraw = true };
+        self.pointer = .{ x, y };
+        const h = self.hitAt(x, y);
+        if (pressed) {
+            self.tip_shown = null;
+            self.hot_since = self.now +| std.time.ns_per_s * 1000;
+            self.press_at = .{ x, y };
+            // Right click on a row (anywhere on it): its menu.
+            if (right) if (self.rowAt(x, y)) |id| {
+                self.menu_for = id;
+                self.settings_open = false;
+                self.pressed = 0;
+                return r;
+            };
+            if (h) |hh| {
+                self.pressed = hh.id;
+                self.press_on_nothing = hh.action == null and hh.id == bar_id;
+                if (hh.id == bar_id) {
+                    self.dragging_bar = .{ .pointer_y = y, .scroll = self.scroll };
+                    self.press_on_nothing = false;
+                }
+                if (right) self.pressed = 0;
+            } else {
+                self.pressed = 0;
+                self.press_on_nothing = !right;
+                // A click outside closes what is open.
+                if (self.menu_for != null or self.settings_open) {
+                    self.menu_for = null;
+                    self.settings_open = false;
+                    self.press_on_nothing = false;
+                }
+                const double = self.now - self.last_click < 400 * std.time.ns_per_ms and
+                    @abs(x - self.last_click_at[0]) + @abs(y - self.last_click_at[1]) < 6;
+                if (double and !right) {
+                    r.maximize = true;
+                    self.press_on_nothing = false;
+                }
+                self.last_click = self.now;
+                self.last_click_at = .{ x, y };
+            }
+            return r;
+        }
+        // Release.
+        self.dragging_bar = null;
+        self.press_at = null;
+        self.press_on_nothing = false;
+        const was = self.pressed;
+        self.pressed = 0;
+        if (h) |hh| if (hh.id == was and was != 0) if (hh.action) |a| {
+            r.action = a;
+            // Choosing in a menu closes it; the menu and settings buttons toggle themselves.
+            switch (a) {
+                .menu => |id| {
+                    self.menu_for = if (self.menu_for != null and std.mem.eql(u8, &self.menu_for.?, &id)) null else id;
+                    self.settings_open = false;
+                    r.action = null;
+                },
+                .toggle_settings => {
+                    self.settings_open = !self.settings_open;
+                    self.menu_for = null;
+                    r.action = null;
+                },
+                .group => {},
+                else => self.menu_for = null,
+            }
+        };
+        return r;
+    }
+
+    /// Which row is under a point (for right clicks).
+    fn rowAt(self: *const Ui, x: f32, y: f32) ?youtube.Id {
+        for (self.row_rects.items) |rr| if (rr.rect.contains(x, y)) return rr.id;
+        return null;
+    }
+
+    pub fn wheel(self: *Ui, dy: f32, discrete: bool) Response {
+        if (self.menu_for != null) self.menu_for = null;
+        // A wheel click is 15 in Wayland's units; make it about two-thirds of a row.
+        const step = if (discrete) dy * 4.4 else dy;
+        self.scroll_target = self.clampScroll(self.scroll_target + step);
+        if (!discrete) self.scroll = self.scroll_target;
+        return .{ .redraw = true };
+    }
+
+    pub fn scrollBy(self: *Ui, dy: f32) void {
+        self.scroll_target = self.clampScroll(self.scroll_target + dy);
+    }
+
+    pub fn scrollTo(self: *Ui, y: f32) void {
+        self.scroll_target = self.clampScroll(y);
+    }
+
+    pub fn pageHeight(self: *const Ui) f32 {
+        return @max(40, self.list_rect.h - 60);
+    }
+
+    fn clampScroll(self: *const Ui, v: f32) f32 {
+        return std.math.clamp(v, 0, @max(0, self.content_h - self.list_rect.h));
+    }
+
+    /// Escape: closes the menu or the settings. True if something closed.
+    pub fn escape(self: *Ui) bool {
+        if (self.menu_for != null or self.settings_open) {
+            self.menu_for = null;
+            self.settings_open = false;
+            return true;
+        }
+        return false;
+    }
+
+    /// When a tooltip should show (monotonic ns), if one is waiting.
+    pub fn tipDeadline(self: *const Ui) ?u64 {
+        if (self.hot == 0 or self.tip_shown != null or self.pressed != 0) return null;
+        for (self.hits.items) |h| if (h.id == self.hot and h.tip.len > 0) return self.hot_since + 650 * std.time.ns_per_ms;
+        return null;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Drawing.
+
+    const bar_id: u64 = 0x5c7011ba7;
+
+    pub fn draw(self: *Ui, p: *gfx.Painter, screen: *const Screen, w: f32, h: f32, now: u64) void {
+        _ = self.frame_arena.reset(.retain_capacity);
+        self.now = now;
+        if (self.last_frame == 0) self.last_frame = now;
+        self.animating = false;
+        self.hits.clearRetainingCapacity();
+        self.row_rects.clearRetainingCapacity();
+        self.w = w;
+        self.h = h;
+        self.fonts.nextFrame();
+
+        self.drawList(p, screen);
+        self.drawDock(p, screen);
+        if (screen.toast) |t| self.drawToast(p, t);
+        self.drawTip(p);
+        self.last_frame = now;
+    }
+
+    /// The window's own background: shadow, glass, a faint edge. Drawn by the app before `draw`
+    /// (it knows the margin).
+    pub fn drawWindow(p: *gfx.Painter, w: f32, h: f32, floating: bool, frosted: bool) void {
+        const win: Rect = .{ .x = 0, .y = 0, .w = w, .h = h };
+        const radius: f32 = if (floating) theme.window_radius else 0;
+        if (floating) {
+            p.shadow(win, radius, .squircle, 22, 12, Color.rgba(0x000000, 0.42));
+            p.shadow(win, radius, .squircle, 2, 0, Color.rgba(0x000000, 0.25));
+        }
+        p.boxBorder(win, radius, .squircle, if (frosted) theme.glass else theme.glass_solid, if (floating) Color.white(0.09) else gfx.clear, if (floating) 1 else 0);
+    }
+
+    fn narrow(self: *const Ui) bool {
+        return self.w < 520;
+    }
+
+    fn rowHeight(self: *const Ui, row: *const Row) f32 {
+        const thumb_h: f32 = if (self.narrow()) 54 else 68;
+        return @max(thumb_h, textHeight(row)) + 16;
+    }
+
+    fn textHeight(row: *const Row) f32 {
+        var t: f32 = lineHeight(title_style.size) + 3 + lineHeight(meta_style.size);
+        if (row.note.len > 0) t += 3 + lineHeight(note_style.size);
+        switch (row.body) {
+            .none => {},
+            .progress => t += 3 + 8 + 3 + lineHeight(small_style.size),
+            .words, .warn => t += 3 + lineHeight(small_style.size),
+            .fetching => t += 3 + lineHeight(small_style.size),
+        }
+        return t;
+    }
+
+    fn headingHeight(first: bool) f32 {
+        return (if (first) @as(f32, 4) else 14) + lineHeight(heading_style.size) + 4;
+    }
+
+    fn drawList(self: *Ui, p: *gfx.Painter, screen: *const Screen) void {
+        const list: Rect = .{ .x = 0, .y = 0, .w = self.w, .h = self.h };
+        self.list_rect = list;
+        const pad_x: f32 = 8;
+        const top: f32 = 10;
+        const bottom: f32 = 84;
+
+        // Content height first, for scrolling.
+        var total: f32 = top + bottom;
+        for (screen.rows, 0..) |*row, i| {
+            if (row.heading != null) total += headingHeight(i == 0);
+            total += self.rowHeight(row);
+        }
+        self.content_h = total;
+        self.scroll_target = self.clampScroll(self.scroll_target);
+        // Ease toward the target (wheel clicks glide; touchpads set it directly).
+        self.scroll += (self.scroll_target - self.scroll) * @min(1, 1 - @exp(-@as(f32, @floatFromInt(self.now -| self.last_frame)) / std.time.ns_per_ms / 55));
+        if (@abs(self.scroll - self.scroll_target) < 0.3) self.scroll = self.scroll_target else self.animating = true;
+
+        p.pushClip(list);
+        defer p.popClip();
+        if (screen.rows.len == 0) {
+            const words = screen.empty_words;
+            const tw = self.fonts.width(words, body_style, p.scale);
+            const max = self.w - 48;
+            const x = (self.w - @min(tw, max)) / 2;
+            _ = self.fonts.drawText(p, words, body_style, x, baseline(self.h * 0.42, 13), theme.faint, max);
+            return;
+        }
+        var y: f32 = top - self.scroll;
+        for (screen.rows, 0..) |*row, i| {
+            if (row.heading) |words| {
+                const hh = headingHeight(i == 0);
+                if (y + hh > 0 and y < self.h) {
+                    const ty = y + (if (i == 0) @as(f32, 4) else 14);
+                    _ = self.fonts.drawText(p, words, heading_style, pad_x + 10, baseline(ty, heading_style.size), theme.faint, self.w - 40);
+                }
+                y += hh;
+            }
+            const rh = self.rowHeight(row);
+            const rect: Rect = .{ .x = pad_x, .y = y, .w = self.w - 2 * pad_x, .h = rh };
+            if (y + rh > 0 and y < self.h) self.drawRow(p, row, rect);
+            y += rh;
+        }
+        // The scroll bar, when there is more than fits.
+        if (self.content_h > self.h + 1) {
+            const track = self.h - 16;
+            const thumb = @max(36, track * self.h / self.content_h);
+            const room = track - thumb;
+            const at = 8 + room * (self.scroll / @max(1, self.content_h - self.h));
+            const bar: Rect = .{ .x = self.w - 9, .y = at, .w = 6, .h = thumb };
+            const hv = self.hover(bar_id);
+            const show = self.fade(bar_id ^ 1, if (hv > 0 or self.dragging_bar != null or self.animating) 1 else 0.55, 200);
+            p.box(bar, 3, .round, Color.white(0.10 + 0.08 * hv).alpha(show));
+            self.hit(.{ .rect = .{ .x = bar.x - 4, .y = bar.y, .w = 14, .h = bar.h }, .id = bar_id, .action = null });
+        }
+        // The open menu goes over everything in the list.
+        if (self.menu_for) |id| {
+            for (self.row_rects.items) |rr| if (std.mem.eql(u8, &rr.id, &id)) {
+                for (screen.rows) |*row| if (std.mem.eql(u8, &row.id, &id)) self.drawMenu(p, row, rr.rect);
+            };
+        }
+    }
+
+    fn drawRow(self: *Ui, p: *gfx.Painter, row: *const Row, rect: Rect) void {
+        const id = idOf("row", &row.id);
+        self.row_rects.append(self.gpa, .{ .rect = rect.intersect(self.list_rect), .id = row.id }) catch {};
+        // The whole row is hoverable (for its background) but does nothing on click.
+        const row_hot = rect.contains(self.pointer[0], self.pointer[1]) and self.list_rect.contains(self.pointer[0], self.pointer[1]);
+        const hv = self.fade(id, if (row_hot) 1 else 0, 60);
+        if (hv > 0) p.box(rect, 20, .squircle, Color.white(0.045 * hv));
+        const saved = p.opacity;
+        if (row.dim) p.opacity *= 0.62;
+        defer p.opacity = saved;
+
+        const tw: f32 = if (self.narrow()) 96 else 120;
+        const th: f32 = if (self.narrow()) 54 else 68;
+        const thumb: Rect = .{ .x = rect.x + 8, .y = rect.y + (rect.h - th) / 2, .w = tw, .h = th };
+        self.drawThumb(p, row, thumb);
+
+        // Buttons on the right.
+        const n: f32 = @floatFromInt(row.buttons.len);
+        const buttons_w = if (row.buttons.len > 0) n * 38 + (n - 1) * 8 else 0;
+        var bx = rect.x + rect.w - 8 - buttons_w;
+        const by = rect.y + rect.h / 2;
+        for (row.buttons) |b| {
+            self.roundButton(p, b, bx + 19, by, idOf("button", &row.id) ^ @backingInt(b.icon), row_hot);
+            bx += 46;
+        }
+
+        // The words.
+        const tx = thumb.x + tw + 12;
+        const text_w = @max(20, rect.x + rect.w - 8 - buttons_w - 12 - tx);
+        var ty = rect.y + (rect.h - textHeight(row)) / 2;
+        if (row.body == .fetching) {
+            p.box(.{ .x = tx, .y = ty + 3, .w = text_w * 0.7, .h = 12 }, 9, .squircle, self.shimmer());
+            ty += lineHeight(title_style.size) + 3;
+            p.box(.{ .x = tx, .y = ty + 2, .w = text_w * 0.4, .h = 10 }, 9, .squircle, self.shimmer());
+            ty += lineHeight(meta_style.size) + 3;
+            _ = self.fonts.drawText(p, row.title, small_style, tx, baseline(ty, small_style.size), theme.dim, text_w);
+            return;
+        }
+        _ = self.fonts.drawText(p, row.title, title_style, tx, baseline(ty, title_style.size), if (row.untitled) theme.dim else theme.text, text_w);
+        ty += lineHeight(title_style.size) + 3;
+        _ = self.fonts.drawText(p, row.meta, meta_style, tx, baseline(ty, meta_style.size), theme.dim, text_w);
+        ty += lineHeight(meta_style.size);
+        if (row.note.len > 0) {
+            ty += 3;
+            _ = self.fonts.drawText(p, row.note, note_style, tx, baseline(ty, note_style.size), theme.faint, text_w);
+            ty += lineHeight(note_style.size);
+        }
+        switch (row.body) {
+            .none, .fetching => {},
+            .progress => |pr| {
+                ty += 3 + 4;
+                const bar: Rect = .{ .x = tx, .y = ty, .w = text_w, .h = 4 };
+                p.box(bar, 2, .round, Color.white(0.10));
+                const shown = self.fade(idOf("progress", &row.id), std.math.clamp(pr.fraction, 0, 1), 90);
+                if (shown > 0) p.box(.{ .x = tx, .y = ty, .w = @max(4, text_w * shown), .h = 4 }, 2, .round, theme.accent.alpha(if (pr.stopped) 0.45 else 1));
+                ty += 4 + 3;
+                _ = self.fonts.drawText(p, pr.words, small_style, tx, baseline(ty, small_style.size), theme.dim, text_w);
+            },
+            .words => |words| {
+                ty += 3;
+                _ = self.fonts.drawText(p, words, small_style, tx, baseline(ty, small_style.size), theme.dim, text_w);
+            },
+            .warn => |words| {
+                ty += 3;
+                _ = self.fonts.drawText(p, words, .{ .size = 12 }, tx, baseline(ty, 12), theme.warn, text_w);
+            },
+        }
+    }
+
+    fn shimmer(self: *Ui) Color {
+        self.animating = true;
+        const t: f32 = @floatFromInt((self.now / std.time.ns_per_ms) % 1100);
+        const k = 0.5 + 0.5 * @sin(t / 1100 * 2 * std.math.pi);
+        return Color.white(0.06 + 0.07 * k);
+    }
+
+    fn drawThumb(self: *Ui, p: *gfx.Painter, row: *const Row, r: Rect) void {
+        if (row.thumb != 0) {
+            const shown = self.fade(idOf("thumb", &row.id) ^ row.thumb, 1, 120);
+            p.box(r, 16, .squircle, Color.white(0.06 * (1 - shown)));
+            p.image(row.thumb, r, 16, .{ 0, 0, 1, 1 }, shown);
+        } else {
+            _ = self.fade(idOf("thumb", &row.id) ^ row.thumb, 0, 120);
+            p.box(r, 16, .squircle, Color.white(0.06));
+        }
+        if (row.watched) {
+            p.box(r, 16, .squircle, Color.rgba(0x111213, 0.55));
+            self.icons.draw(&self.fonts.alpha, p, .check, r.x + r.w / 2, r.y + r.h / 2, 26, theme.accent);
+        }
+        if (row.length.len > 0) {
+            const lw = self.fonts.width(row.length, badge_style, p.scale);
+            const badge: Rect = .{ .x = r.x + r.w - 5 - lw - 10, .y = r.y + r.h - 5 - 16, .w = lw + 10, .h = 16 };
+            p.box(badge, 7, .squircle, Color.rgba(0x000000, 0.72));
+            _ = self.fonts.drawText(p, row.length, badge_style, badge.x + 5, baseline(badge.y + 1.6, badge_style.size), theme.text, null);
+        }
+        if (row.resume_at) |f| if (f > 0) {
+            p.pushClip(r);
+            defer p.popClip();
+            // The line follows the thumbnail's rounded bottom: clip to the rounded box.
+            p.box(.{ .x = r.x, .y = r.y + r.h - 3, .w = r.w * @min(1, f), .h = 3 }, 0, .squircle, theme.accent);
+        };
+    }
+
+    fn roundButton(self: *Ui, p: *gfx.Painter, b: Button, cx: f32, cy: f32, id: u64, row_hot: bool) void {
+        const r: f32 = 19;
+        const rect: Rect = .{ .x = cx - r, .y = cy - r, .w = 2 * r, .h = 2 * r };
+        if (!self.list_rect.contains(cx, cy) and !p.visible(rect)) return;
+        const hv = self.hover(id);
+        const down = self.pressed == id and self.hot == id;
+        const k: f32 = if (down) 0.94 else 1;
+        const rr = r * k;
+        switch (b.kind) {
+            .primary => {
+                const c = theme.accent.mix(Color.hex(0xa3c47f), hv * 0.5);
+                p.circle(cx, cy, rr, c);
+                self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18 * k, theme.ink);
+            },
+            .normal => {
+                p.circleBorder(cx, cy, rr, Color.white(0.06 + 0.06 * hv), theme.line, 1);
+                self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18 * k, theme.text);
+            },
+            .plain => {
+                // The circle only on hover.
+                if (hv > 0) p.circle(cx, cy, rr, Color.white(0.08 * hv));
+                self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18 * k, theme.text.alpha(if (row_hot or hv > 0) 1 else 0.7));
+            },
+        }
+        // Hit only where the list shows it.
+        if (self.list_rect.contains(cx, cy)) self.hit(.{ .rect = rect, .id = id, .action = b.action, .tip = b.tip, .round = true });
+    }
+
+    fn drawMenu(self: *Ui, p: *gfx.Painter, row: *const Row, row_rect: Rect) void {
+        if (row.menu.len == 0) return;
+        var widest: f32 = 0;
+        for (row.menu) |item| widest = @max(widest, self.fonts.width(item.words, body_style, p.scale));
+        const w = @max(190, widest + 20 + 12);
+        var h: f32 = 12;
+        for (row.menu) |item| h += 31 + (if (item.separator_before) @as(f32, 9) else 0);
+        var y = row_rect.y + 46;
+        if (y + h > self.h - 8) y = row_rect.y + row_rect.h - 46 - h;
+        y = @max(8, y);
+        const box: Rect = .{ .x = row_rect.x + row_rect.w - 8 - w, .y = y, .w = w, .h = h };
+        p.shadow(box, 18, .squircle, 16, 10, Color.rgba(0x000000, 0.4));
+        p.boxBorder(box, 18, .squircle, Color.rgba(0x1e2021, 0.97), theme.line, 1);
+        self.hit(.{ .rect = box, .id = idOf("menu-box", &row.id), .action = null });
+        var iy = box.y + 6;
+        for (row.menu, 0..) |item, i| {
+            if (item.separator_before) {
+                p.box(.{ .x = box.x + 8, .y = iy + 4, .w = w - 16, .h = 1 }, 0, .squircle, theme.line);
+                iy += 9;
+            }
+            const ir: Rect = .{ .x = box.x + 6, .y = iy, .w = w - 12, .h = 31 };
+            const id = idOf("menu", &row.id) ^ (i + 1);
+            const hv = self.hover(id);
+            if (hv > 0) p.box(ir, 12, .squircle, theme.accent.alpha(hv));
+            _ = self.fonts.drawText(p, item.words, body_style, ir.x + 10, baseline(ir.y + 7.5, 13), theme.text.mix(theme.ink, hv), ir.w - 20);
+            self.hit(.{ .rect = ir, .id = id, .action = item.action });
+            iy += 31;
+        }
+    }
+
+    fn drawDock(self: *Ui, p: *gfx.Painter, screen: *const Screen) void {
+        // paste · eye | speed · gear: 36 px circles, 10 apart, a 1 px divider in the middle with
+        // `side` on each side of it. Padding is pad_x at both ends, so the ends match.
+        const pad_x: f32 = 10;
+        const pad_y: f32 = 8;
+        const d: f32 = 36;
+        const gap: f32 = 10;
+        const side: f32 = 8;
+        const w = pad_x * 2 + 4 * d + 2 * gap + side * 2 + 1;
+        const h = pad_y * 2 + d;
+        // 16 in from the window's edges, with a shadow short enough to stay inside the window
+        // (a longer one reached its bottom edge and showed as a dark lip under the dock).
+        const inset: f32 = 16;
+        const box: Rect = .{ .x = self.w - inset - w, .y = self.h - inset - h, .w = w, .h = h };
+        p.shadow(box, h / 2, .round, 10, 4, Color.rgba(0x000000, 0.38));
+        p.boxBorder(box, h / 2, .round, if (screen.frosted) Color.rgba(0x202223, 0.82) else Color.rgba(0x202223, 0.97), Color.white(0.10), 1);
+        self.hit(.{ .rect = box, .id = idOf("dock", ""), .action = null });
+        var x = box.x + pad_x + d / 2;
+        const cy = box.y + h / 2;
+        self.dockButton(p, x, cy, .{ .icon = .paste, .tip = "Add the link on the clipboard (Ctrl+V)", .action = .paste }, false, null);
+        x += d + gap;
+        var tip_buf: [64]u8 = undefined;
+        const eye_tip = if (screen.showing_watched) "Back to To watch" else std.fmt.bufPrint(&tip_buf, "Show watched ({d})", .{screen.watched_count}) catch "Show watched";
+        const eye_tip_owned = self.frame_arena.allocator().dupe(u8, eye_tip) catch "";
+        self.dockButton(p, x, cy, .{ .icon = .eye, .tip = eye_tip_owned, .action = .toggle_tab }, screen.showing_watched, null);
+        x += d / 2 + side;
+        p.box(.{ .x = x, .y = cy - 11, .w = 1, .h = 22 }, 0, .squircle, theme.line);
+        x += 1 + side + d / 2;
+        self.dockButton(p, x, cy, .{ .icon = .play, .tip = if (screen.speed_half) "Half speed (click for full)" else "Full speed (click for half)", .action = .toggle_speed }, false, if (screen.speed_half) "H" else "F");
+        x += d + gap;
+        if (self.settings_open) self.drawSettings(p, screen, box);
+        self.dockButton(p, x, cy, .{ .icon = .gear, .tip = "Options", .action = .toggle_settings }, self.settings_open, null);
+    }
+
+    fn dockButton(self: *Ui, p: *gfx.Painter, cx: f32, cy: f32, b: Button, on: bool, letter: ?[]const u8) void {
+        const id = idOf("dock-button", @tagName(b.action));
+        const hv = self.hover(id);
+        const r: f32 = if (self.pressed == id and self.hot == id) 18 * 0.94 else 18;
+        const rect: Rect = .{ .x = cx - 18, .y = cy - 18, .w = 36, .h = 36 };
+        if (letter) |l| {
+            // The speed: solid green F, or an outlined H.
+            const half = l[0] == 'H';
+            if (half) {
+                p.circleBorder(cx, cy, r, Color.rgba(0x8fb26a, 0.16 + 0.06 * hv), Color.rgba(0x8fb26a, 0.45), 1);
+            } else p.circle(cx, cy, r, theme.accent.mix(Color.hex(0xa3c47f), hv * 0.5));
+            const style: Style = .{ .size = 14, .weight = .bold };
+            const lw = self.fonts.width(l, style, p.scale);
+            _ = self.fonts.drawText(p, l, style, cx - lw / 2, cy + 5, if (half) theme.accent else theme.ink, null);
+        } else if (on) {
+            p.circle(cx, cy, r, if (b.action == .toggle_settings) Color.white(0.12 + 0.04 * hv) else theme.accent);
+            self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18, if (b.action == .toggle_settings) theme.text else theme.ink);
+        } else {
+            p.circleBorder(cx, cy, r, Color.white(0.06 + 0.06 * hv), theme.line, 1);
+            self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18, theme.text);
+        }
+        self.hit(.{ .rect = rect, .id = id, .action = b.action, .tip = b.tip, .round = true });
+    }
+
+    fn drawSettings(self: *Ui, p: *gfx.Painter, screen: *const Screen, dock: Rect) void {
+        const w: f32 = @min(336, self.w - 24);
+        const row_h: f32 = 50;
+        const rows: f32 = 7;
+        const h: f32 = 12 + rows * row_h + 9;
+        const box: Rect = .{ .x = dock.x + dock.w - w, .y = dock.y - 8 - h, .w = w, .h = h };
+        p.shadow(box, 24, .squircle, 18, 12, Color.rgba(0x000000, 0.5));
+        p.boxBorder(box, 24, .squircle, Color.hex(0x1c1e1f), Color.white(0.10), 1);
+        self.hit(.{ .rect = box, .id = idOf("settings-box", ""), .action = null });
+        var y = box.y + 6;
+        const x = box.x + 6;
+        const iw = w - 12;
+        const Value = union(enum) { plain: []const u8, link: Action, group };
+        const Item = struct { label: []const u8, sub: []const u8, value: Value, words: []const u8 = "" };
+        const items = [_]Item{
+            .{ .label = "Speed", .sub = screen.half_words, .value = .{ .plain = screen.speed_words } },
+            .{ .label = "Videos", .sub = screen.disk_words, .value = .{ .link = .open_videos }, .words = "Open" },
+            .{ .label = "Group the list", .sub = "Newest first, always", .value = .group },
+            .{ .label = "Quality", .sub = "Up to 1080p; smallest file at that size", .value = .{ .plain = "1080p" } },
+            .{ .label = "Keep watched videos", .sub = "Then the file is deleted, the entry stays", .value = .{ .plain = "14 days" } },
+            .{ .label = "Sponsor parts", .sub = "Marked as chapters, never cut", .value = .{ .plain = "Mark" } },
+            .{ .label = "Links file", .sub = screen.links_path, .value = .{ .link = .open_links }, .words = "Open" },
+        };
+        for (items, 0..) |item, i| {
+            if (i == 3) {
+                p.box(.{ .x = box.x + 12, .y = y + 4, .w = w - 24, .h = 1 }, 0, .squircle, theme.line);
+                y += 9;
+            }
+            const ir: Rect = .{ .x = x, .y = y, .w = iw, .h = row_h };
+            const id = idOf("setting", item.label);
+            const hv = self.hover(id);
+            if (hv > 0) p.box(ir, 15, .squircle, Color.white(0.05 * hv));
+            // Under the segments' hits, which are found first.
+            if (item.value != .link) self.hit(.{ .rect = ir, .id = id, .action = null });
+            // The value on the right, then the label in what is left.
+            var value_w: f32 = 0;
+            switch (item.value) {
+                .plain => |words| {
+                    value_w = self.fonts.width(words, bold_body, p.scale);
+                    _ = self.fonts.drawText(p, words, bold_body, ir.x + ir.w - 10 - value_w, baseline(ir.y + 17, 13), theme.text, null);
+                },
+                .link => |a| {
+                    value_w = self.fonts.width(item.words, bold_body, p.scale);
+                    _ = self.fonts.drawText(p, item.words, bold_body, ir.x + ir.w - 10 - value_w, baseline(ir.y + 17, 13), theme.accent, null);
+                    self.hit(.{ .rect = ir, .id = id, .action = a });
+                },
+                .group => value_w = self.drawSegments(p, screen.group, ir.x + ir.w - 10, ir.y + ir.h / 2),
+            }
+            const lw = ir.w - 20 - value_w - 10;
+            _ = self.fonts.drawText(p, item.label, body_style, ir.x + 10, baseline(ir.y + 8, 13), theme.text, lw);
+            _ = self.fonts.drawText(p, item.sub, sub_style, ir.x + 10, baseline(ir.y + 8 + 16 + 2, 11), theme.faint, lw);
+            y += row_h;
+        }
+    }
+
+    /// None · Channel · Date, right-aligned at `right`. Returns its width.
+    fn drawSegments(self: *Ui, p: *gfx.Painter, group: order.Group, right: f32, cy: f32) f32 {
+        const style: Style = .{ .size = 12, .weight = .semibold };
+        const words = [_][]const u8{ "None", "Channel", "Date" };
+        const groups = [_]order.Group{ .none, .channel, .date };
+        var widths: [3]f32 = undefined;
+        var total: f32 = 4 + 2 * 2;
+        for (words, 0..) |word, i| {
+            widths[i] = self.fonts.width(word, style, p.scale) + 18;
+            total += widths[i];
+        }
+        const box: Rect = .{ .x = right - total, .y = cy - 14, .w = total, .h = 28 };
+        p.boxBorder(box, 12, .squircle, Color.white(0.06), theme.line, 1);
+        var x = box.x + 3;
+        for (words, groups, 0..) |word, g, i| {
+            const r: Rect = .{ .x = x, .y = box.y + 3, .w = widths[i], .h = 22 };
+            const id = idOf("segment", word);
+            const hv = self.hover(id);
+            const on = g == group;
+            if (on) {
+                p.box(r, 9, .squircle, theme.accent);
+            } else if (hv > 0) p.box(r, 9, .squircle, Color.white(0.06 * hv));
+            _ = self.fonts.drawText(p, word, style, r.x + 9, baseline(r.y + 4, 12), if (on) theme.ink else theme.dim, null);
+            self.hit(.{ .rect = r, .id = id, .action = .{ .group = g } });
+            x += widths[i] + 2;
+        }
+        return total;
+    }
+
+    fn drawToast(self: *Ui, p: *gfx.Painter, t: Toast) void {
+        const age = self.now -| t.since;
+        const life: u64 = (if (t.undo) @as(u64, 6000) else 3500) * std.time.ns_per_ms;
+        if (age > life) return;
+        self.animating = true;
+        // In over 150 ms, out over the last 300.
+        const in = @min(1, @as(f32, @floatFromInt(age)) / (150 * std.time.ns_per_ms));
+        const out = @min(1, @as(f32, @floatFromInt(life - age)) / (300 * std.time.ns_per_ms));
+        const a = @min(in, out);
+        const words_w = self.fonts.width(t.words, body_style, p.scale);
+        const undo_w: f32 = if (t.undo) self.fonts.width("Undo", bold_body, p.scale) + 14 else 0;
+        const max_words = self.w - 48 - 28 - undo_w;
+        // Too long for one line (a narrow window): break it at a space, onto two.
+        var first: []const u8 = t.words;
+        var second: []const u8 = "";
+        if (words_w > max_words) {
+            var i = t.words.len;
+            while (std.mem.findScalarLast(u8, t.words[0..i], ' ')) |sp| : (i = sp) {
+                if (self.fonts.width(t.words[0..sp], body_style, p.scale) <= max_words) {
+                    first = t.words[0..sp];
+                    second = t.words[sp + 1 ..];
+                    break;
+                }
+            }
+        }
+        const line_w = if (second.len == 0) words_w else @max(
+            self.fonts.width(first, body_style, p.scale),
+            self.fonts.width(second, body_style, p.scale),
+        );
+        const w = @min(line_w, max_words) + 28 + undo_w;
+        const h: f32 = if (second.len == 0) 36 else 56;
+        const box: Rect = .{ .x = (self.w - w) / 2, .y = self.h - 84 - h + (1 - in) * 6, .w = w, .h = h };
+        const saved = p.opacity;
+        p.opacity *= a;
+        defer p.opacity = saved;
+        p.shadow(box, 18, .squircle, 16, 10, Color.rgba(0x000000, 0.4));
+        p.boxBorder(box, 18, .squircle, Color.rgba(0x1e2021, 0.95), theme.line, 1);
+        _ = self.fonts.drawText(p, first, body_style, box.x + 14, baseline(box.y + 10, 13), theme.text, max_words);
+        if (second.len > 0) _ = self.fonts.drawText(p, second, body_style, box.x + 14, baseline(box.y + 30, 13), theme.text, max_words);
+        if (t.undo) {
+            const ux = box.x + box.w - 14 - (undo_w - 14);
+            const id = idOf("undo", "");
+            const hv = self.hover(id);
+            _ = self.fonts.drawText(p, "Undo", bold_body, ux, baseline(box.y + h / 2 - 8, 13), theme.accent.mix(Color.hex(0xb5d88f), hv), null);
+            self.hit(.{ .rect = .{ .x = ux - 8, .y = box.y, .w = undo_w + 2, .h = h }, .id = id, .action = .undo });
+        }
+    }
+
+    fn drawTip(self: *Ui, p: *gfx.Painter) void {
+        if (self.hot == 0 or self.pressed != 0) return;
+        const h = for (self.hits.items) |*hh| {
+            if (hh.id == self.hot) break hh;
+        } else return;
+        if (h.tip.len == 0) return;
+        if (self.now < self.hot_since + 650 * std.time.ns_per_ms) return;
+        const words = h.tip;
+        const style: Style = .{ .size = 12 };
+        const tw = @min(self.fonts.width(words, style, p.scale), self.w - 40);
+        const bw = tw + 20;
+        const bh: f32 = 26;
+        var x = h.rect.x + h.rect.w / 2 - bw / 2;
+        x = std.math.clamp(x, 8, self.w - 8 - bw);
+        // Below the button, or above if that would leave the window.
+        var y = h.rect.y + h.rect.h + 6;
+        if (y + bh > self.h - 8) y = h.rect.y - 6 - bh;
+        const box: Rect = .{ .x = x, .y = y, .w = bw, .h = bh };
+        p.shadow(box, 12, .squircle, 10, 6, Color.rgba(0x000000, 0.35));
+        p.boxBorder(box, 12, .squircle, Color.rgba(0x26292a, 0.97), Color.white(0.09), 1);
+        _ = self.fonts.drawText(p, words, style, box.x + 10, baseline(box.y + 6.5, 12), theme.text, tw);
+    }
+};

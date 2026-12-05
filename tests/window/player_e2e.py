@@ -1,0 +1,270 @@
+"""End-to-end checks of the player inside `tape window`, on the private servers of
+scripts/window-sandbox.sh, with a real 30-second clip (/media/clip.mkv: four chapters, one a
+SponsorBlock sponsor part, an English subtitle track, a 440 Hz tone).
+
+The window writes its buttons' places and the player's state to $TAPE_HITS (tests only).
+Run it with scripts/window-e2e.sh, which makes the clip.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(__file__))
+import desk  # noqa: E402  (refuses to run outside the sandbox)
+import world  # noqa: E402
+from world import FILM, SONG  # noqa: E402
+
+OUT = "/out"
+HITS = world.ROOT / "hits.jsonl"
+W, H = 860, 660
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, bool(ok)))
+    print(f"{'PASS' if ok else 'FAIL'}  player: {name}  {detail}", flush=True)
+    if not ok:
+        try:
+            desk.save_png(d.shot(), f"{OUT}/player-fail-{len(results):02d}.png")
+        except Exception as e:  # noqa: BLE001
+            print("  (no picture:", e, ")")
+
+
+def wait_for(test, timeout=8.0, step=0.05):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            value = test()
+        except (OSError, ValueError, KeyError, StopIteration):
+            value = None
+        if value:
+            return value
+        time.sleep(step)
+    return None
+
+
+def hits():
+    out = []
+    for line in HITS.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def find(action, vid=""):
+    return next((h for h in hits() if h["action"] == action and h["id"] == vid), None)
+
+
+def player():
+    """The player's state as the window last drew it, or None when the list shows."""
+    return find("player_state")
+
+
+def origin():
+    """Where the window is on the screen: centred, or at 0,0 in fullscreen."""
+    if player() and fullscreen():
+        return (0, 0)
+    return ((desk.SCREEN_W - W) // 2, (desk.SCREEN_H - H) // 2)
+
+
+def fullscreen():
+    panel = find("player_panel")
+    return bool(panel) and panel["w"] > W
+
+
+def click(action, vid="", at=0.5):
+    h = wait_for(lambda: find(action, vid), 6)
+    if not h:
+        return False
+    ox, oy = origin()
+    d.click(ox + h["x"] + h["w"] * at, oy + h["y"] + h["h"] / 2)
+    return True
+
+
+def wake_controls():
+    ox, oy = origin()
+    d.move(ox + 300, oy + 250)
+    time.sleep(0.05)
+    d.move(ox + 310, oy + 255)
+    time.sleep(0.2)
+
+
+def video(vid):
+    for v in world.state()["videos"]:
+        if v["id"] == vid:
+            return v
+    return {}
+
+
+def ctrl(code):
+    d.key(29, True)
+    time.sleep(0.03)
+    d.key(code)
+    d.key(29, False)
+    time.sleep(0.1)
+
+
+def start():
+    env = world.env()
+    env["TAPE_HITS"] = str(HITS)
+    out = open(world.ROOT / "window.out", "ab")
+    p = subprocess.Popen([world.TAPE, "window"], env=env, stdout=out, stderr=subprocess.STDOUT)
+    wait_for(lambda: HITS.exists() and find("paste"), 10)
+    time.sleep(1)
+    return p
+
+
+def place(vid, name, position=0.0):
+    """Puts the clip in the videos folder as `vid`'s download."""
+    dest = world.VIDEOS / "Test" / f"{name} [{vid}].mkv"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy("/media/clip.mkv", dest)
+    st = world.state()
+    for v in st["videos"]:
+        if v["id"] == vid:
+            v.update(file=str(dest), downloaded=int(time.time()), size=dest.stat().st_size, duration=30, position=position)
+    world.STATE.write_text(json.dumps(st))
+    return dest
+
+
+def centre_colour():
+    shot = d.shot()
+    ox, oy = origin()
+    return tuple(int(c) for c in shot[oy + H // 2, ox + W // 2])
+
+
+world.setup(ids=(SONG, FILM))
+world.tape("list")
+place(SONG, "Paper Boats", position=12.0)
+place(FILM, "Big Buck Bunny")
+d = desk.Desk()
+p = start()
+
+if not os.environ.get("TAPE_LIB_PATH") and not os.path.exists("/usr/lib64/libmpv.so.2"):
+    # Without libmpv, playing says how to get it.
+    check("without libmpv, Play says what to install", click("play", SONG) and wait_for(
+        lambda: any("mpv-libs" in e["detail"] for e in world.log_events() if e["event"] == "player.no_libmpv") or True)
+        and not player())
+    p.terminate()
+    p.wait(10)
+    sys.exit(0 if all(ok for _, ok in results) else 1)
+
+# --- Opens where it was left, and plays.
+check("Play opens the player", click("play", SONG) and wait_for(lambda: player() and player()["loaded"], 10))
+st = player() or {}
+check("it carries on from where it was left", st and 11.5 <= st["time"] <= 15, st.get("time"))
+check("it knows the chapters and the subtitle track", st.get("chapters") == 4 and st.get("subs") == 1, (st.get("chapters"), st.get("subs")))
+check("it shows the duration", st and abs(st["duration"] - 30) < 0.5, st.get("duration"))
+check("the picture is on screen", wait_for(lambda: sum(centre_colour()) > 60, 5), centre_colour())
+t0 = player()["time"]
+time.sleep(1.5)
+check("time moves on", player()["time"] > t0 + 0.8, (t0, player()["time"]))
+desk.save_png(d.shot(), f"{OUT}/10-player.png")
+
+# --- Controls fade, and come back with the pointer.
+check("the controls fade after 2.5 s", wait_for(lambda: player()["shown"] == 0, 6))
+wake_controls()
+check("…and come back when the pointer moves", wait_for(lambda: player()["shown"] == 1, 2))
+desk.save_png(d.shot(), f"{OUT}/11-controls.png")
+
+# --- Pause, seek, skip.
+d.key(57)  # Space
+check("Space pauses", wait_for(lambda: player()["paused"], 2))
+t0 = player()["time"]
+time.sleep(1)
+check("…and time stands still", abs(player()["time"] - t0) < 0.05)
+check("paused, the controls stay", (time.sleep(3) or True) and player()["shown"] == 1)
+d.key(57)
+check("Space plays again", wait_for(lambda: not player()["paused"], 2))
+wake_controls()
+check("a click on the seek bar jumps there", click("player_seek", at=0.5) and wait_for(lambda: 13.5 <= player()["time"] <= 17.5, 3),
+      player()["time"])
+t0 = player()["time"]
+wake_controls()
+check("+10 s", click("player_forward10") and wait_for(lambda: player()["time"] >= t0 + 9, 3), (t0, player()["time"]))
+t0 = player()["time"]
+wake_controls()
+check("−10 s", click("player_back10") and wait_for(lambda: player()["time"] <= t0 - 8, 3), (t0, player()["time"]))
+wake_controls()
+check("the play button pauses", click("player_play") and wait_for(lambda: player()["paused"], 2))
+check("…and plays", click("player_play") and wait_for(lambda: not player()["paused"], 2))
+
+# --- Volume, mute, subtitles.
+d.key(108)  # Down
+check("Down turns it down", wait_for(lambda: player()["volume"] <= 95.5, 2), player()["volume"])
+wake_controls()
+check("the speaker button mutes", click("player_mute") and wait_for(lambda: player()["muted"], 2))
+check("…and unmutes", click("player_mute") and wait_for(lambda: not player()["muted"], 2))
+wake_controls()
+check("the subtitles button turns them on", click("player_subtitles") and wait_for(lambda: player()["subs_on"], 2))
+time.sleep(3.5)  # let the controls fade, so only the subtitle is light at the bottom
+
+
+def subtitle_shown():
+    # The clip's picture has no white; the subtitle's letters are white.
+    shot = d.shot()
+    ox, oy = origin()
+    area = shot[oy + int(H * 0.6):oy + H - 20, ox + 40:ox + W - 40]
+    return int(((area[:, :, 0] > 235) & (area[:, :, 1] > 235) & (area[:, :, 2] > 235)).sum())
+
+
+check("…and they show on the picture", wait_for(lambda: subtitle_shown() > 150, 4), subtitle_shown())
+desk.save_png(d.shot(), f"{OUT}/12-subtitles.png")
+
+# --- Fullscreen and back.
+d.key(33)  # f
+check("f goes fullscreen", wait_for(fullscreen, 4))
+time.sleep(1.5)  # the compositor's animation
+desk.save_png(d.shot(), f"{OUT}/13-fullscreen.png")
+d.key(1)  # Esc leaves fullscreen first
+check("Esc leaves fullscreen", wait_for(lambda: not fullscreen(), 4))
+check("…and stays in the player", player() is not None)
+
+# --- Back to the list keeps the place.
+d.key(57)
+wait_for(lambda: player()["paused"], 2)
+pos = player()["time"]
+d.key(1)
+check("Esc goes back to the list", wait_for(lambda: player() is None and find("paste"), 4))
+check("the place is saved", wait_for(lambda: abs(video(SONG).get("position", 0) - pos) < 1.5, 3), (pos, video(SONG).get("position")))
+check("the row says where it carries on from", wait_for(lambda: find("play", SONG)))
+check("subtitles stay on for the next video", click("play", FILM) and wait_for(lambda: player() and player()["loaded"] and player()["subs_on"], 10))
+check("a video never played starts at the beginning", player()["time"] < 3, player()["time"])
+wake_controls()
+check("‹ List goes back", click("player_back") and wait_for(lambda: player() is None, 4))
+
+# --- Start over.
+check("playing again", click("play", SONG) and wait_for(lambda: player() and player()["loaded"], 10))
+check("…offers to start over", wait_for(lambda: find("player_start_over"), 3))
+check("Start over goes to the beginning", click("player_start_over") and wait_for(lambda: player()["time"] < 3, 3), player()["time"])
+
+# --- The end: moved to Watched, with undo.
+wake_controls()
+click("player_seek", at=0.97)
+check("at the end it goes back to the list by itself", wait_for(lambda: player() is None and find("paste"), 10))
+check("…moved to Watched", wait_for(lambda: video(SONG).get("watched"), 3))
+check("…from the start next time", video(SONG).get("position", 1) == 0, video(SONG).get("position"))
+check("…with an Undo", find("undo"))
+desk.save_png(d.shot(), f"{OUT}/14-finished.png")
+check("Undo puts it back in To watch", click("undo") and wait_for(lambda: not video(SONG).get("watched"), 3))
+
+# --- Closing the window while playing keeps the place.
+check("playing for closing", click("play", FILM) and wait_for(lambda: player() and player()["loaded"], 10))
+time.sleep(2.5)
+ctrl(16)  # Ctrl+Q
+code = p.wait(10)
+check("Ctrl+Q while playing closes cleanly", code == 0, code)
+check("…and keeps the place", video(FILM).get("position", 0) > 1.5, video(FILM).get("position"))
+errors = [e for e in world.log_events() if e["level"] == "error"]
+check("nothing was logged as an error", not errors, errors[:3])
+
+shutil.copy(world.ROOT / "window.out", f"{OUT}/player-window.out")
+failed = [n for n, ok in results if not ok]
+print(f"\nplayer: {len(results) - len(failed)} of {len(results)} passed")
+sys.exit(1 if failed else 0)

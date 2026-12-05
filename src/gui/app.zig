@@ -1,0 +1,1409 @@
+//! `tape window`: the list in a window. The main thread draws and handles input; worker threads
+//! ask YouTube for details, download (one video at a time, like the commands), and fetch
+//! thumbnails, and tell the main thread through a queue that wakes its poll.
+//!
+//! The records are the same files the commands use, changed the same way (model.zig), so a
+//! `tape add` in a terminal shows up here, and the other way round.
+
+const std = @import("std");
+const sys = @import("../sys.zig");
+const why = @import("../why.zig");
+const log = @import("../log.zig");
+const sync = @import("../sync.zig");
+const spawn = @import("../spawn.zig");
+const config = @import("../config.zig");
+const model = @import("../model.zig");
+const library = @import("../library.zig");
+const links_mod = @import("../links.zig");
+const youtube = @import("../youtube.zig");
+const ytdlp = @import("../ytdlp.zig");
+const progress = @import("../progress.zig");
+const order = @import("../order.zig");
+const private_file = @import("../private_file.zig");
+const signals = @import("../signals.zig");
+const window_mod = @import("window.zig");
+const gfx = @import("gfx.zig");
+const fonts_mod = @import("fonts.zig");
+const ui_mod = @import("ui.zig");
+const thumbs = @import("thumbs.zig");
+const player_mod = @import("player.zig");
+const linux = std.os.linux;
+
+const Id = youtube.Id;
+/// How often details that failed for a network problem are asked for again on their own.
+const retry_ns = 5 * 60 * std.time.ns_per_s;
+/// How long a toast (and its Undo) stays.
+const toast_ns = 7 * std.time.ns_per_s;
+const Window = window_mod.Window;
+
+const Message = union(enum) {
+    /// A worker changed the records.
+    reload,
+    /// A details batch ended.
+    details_done,
+    /// The download's progress changed (see `App.snapshot`).
+    progress,
+    download_done: DownloadEnd,
+    thumb: struct { id: Id, picture: ?thumbs.Picture, for_good: bool },
+};
+
+const DownloadEnd = struct {
+    id: Id,
+    /// What to say, already in words.
+    words: [200]u8 = undefined,
+    len: usize = 0,
+    ok: bool,
+
+    fn set(self: *DownloadEnd, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.words, fmt, args) catch blk: {
+            @memcpy(self.words[self.words.len - 3 ..], "...");
+            break :blk self.words[0..];
+        };
+        self.len = s.len;
+    }
+};
+
+/// What the download shows, written by its thread, read by the main thread.
+const Snapshot = struct {
+    id: Id,
+    started: u64,
+    first_progress: ?u64 = null,
+    done: u64 = 0,
+    total: u64 = 0,
+    speed: ?f64 = null,
+    finishing: [48]u8 = undefined,
+    finishing_len: usize = 0,
+    began: bool = false,
+};
+
+const Undo = union(enum) {
+    watched: Id,
+    unwatched: struct { id: Id, at: i64 },
+    removed: struct { id: Id, before: []const u8 },
+};
+
+const Thumb = struct {
+    texture: u32 = 0,
+    state: enum { wanted, fetching, ready, failed } = .wanted,
+    /// For a failure that may pass (offline): when to try again.
+    retry_at: u64 = 0,
+};
+
+pub const App = struct {
+    gpa: std.mem.Allocator,
+    paths: config.Paths,
+    stop_signal: sys.fd_t,
+    window: *Window,
+    renderer: gfx.Renderer,
+    fonts: fonts_mod.Fonts,
+    ui: ui_mod.Ui,
+    painter: gfx.Painter,
+    running: bool = true,
+    dirty: bool = true,
+
+    // The model, rebuilt on every change in a fresh arena.
+    arena: std.heap.ArenaAllocator,
+    view: ?model.View = null,
+    problem: ?[]const u8 = null,
+    showing_watched: bool = false,
+    offset: i64 = 0,
+    last_refresh: u64 = 0,
+    refresh_due: ?u64 = null,
+    inotify: sys.fd_t = -1,
+
+    // Workers.
+    queue: sync.Queue(Message, 512) = .{},
+    details_thread: ?std.Thread = null,
+    details_stop: sys.fd_t = -1,
+    fetching: std.AutoHashMapUnmanaged(Id, void) = .empty,
+    /// When each video's details were last asked for by this window, so a network problem is
+    /// asked about again every few minutes, not in a loop.
+    asked: std.AutoHashMapUnmanaged(Id, u64) = .empty,
+    download_thread: ?std.Thread = null,
+    download_stop: sys.fd_t = -1,
+    download_queue: std.ArrayList(Id) = .empty,
+    snapshot_lock: sync.Mutex = .{},
+    snapshot: ?Snapshot = null,
+    thumb_thread: ?std.Thread = null,
+    thumb_stop: sys.fd_t = -1,
+    thumb_queue: sync.Queue(Id, 1024) = .{},
+    thumbs: std.AutoHashMapUnmanaged(Id, Thumb) = .empty,
+
+    toast: ?ui_mod.Toast = null,
+    toast_buf: [256]u8 = undefined,
+    undo: ?Undo = null,
+    undo_arena: std.heap.ArenaAllocator,
+    /// Programs started for the person (xdg-open), reaped when they end.
+    children: std.ArrayList(spawn.pid_t) = .empty,
+    frame_arena: std.heap.ArenaAllocator,
+    player: ?*player_mod.Player = null,
+    playing_id: ?Id = null,
+    /// Subtitles stay on from one video to the next, once turned on.
+    subs_on: bool = false,
+    /// When the place in the playing video was last written down.
+    last_saved: u64 = 0,
+
+    // -----------------------------------------------------------------------------------------
+
+    fn post(self: *App, m: Message) void {
+        if (!self.queue.push(m)) {
+            // Full: the main thread is far behind. A reload message covers most things.
+            if (m == .thumb) if (m.thumb.picture) |pic| self.gpa.free(pic.pixels);
+        }
+    }
+
+    fn say(self: *App, comptime fmt: []const u8, args: anytype, undo: ?Undo) void {
+        const words = std.fmt.bufPrint(&self.toast_buf, fmt, args) catch self.toast_buf[0..0];
+        self.toast = .{ .words = words, .undo = undo != null, .since = sys.monoNs() };
+        _ = self.undo_arena.reset(.retain_capacity);
+        self.undo = undo;
+        if (undo) |u| switch (u) {
+            .removed => |r| {
+                const copy = self.undo_arena.allocator().dupe(u8, r.before) catch "";
+                self.undo = .{ .removed = .{ .id = r.id, .before = copy } };
+            },
+            else => {},
+        };
+        self.dirty = true;
+    }
+
+    fn sayError(self: *App) void {
+        self.say("{f}", .{&why.last}, null);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The model.
+
+    /// Loads the links and records again (and applies the 14-day rule), then starts what is
+    /// missing: details, thumbnails.
+    fn refresh(self: *App) void {
+        var next = std.heap.ArenaAllocator.init(self.gpa);
+        const now = library.clock();
+        const view = model.refresh(next.allocator(), &self.paths, now) catch {
+            next.deinit();
+            const words = std.fmt.allocPrint(self.arena.allocator(), "{f}", .{&why.last}) catch "Can't read the list.";
+            log.warnf("window.refresh_failed", "{s}", .{words});
+            // Keep showing what there was; say what is wrong.
+            self.problem = words;
+            self.say("{s}", .{words}, null);
+            return;
+        };
+        self.arena.deinit();
+        self.arena = next;
+        self.view = view;
+        self.problem = null;
+        self.offset = order.utcOffset(now);
+        self.last_refresh = sys.monoNs();
+        for (view.warnings) |w| self.say("{s}", .{w}, null);
+        if (view.cleaned.len > 0) {
+            self.say("Deleted the files of {d} video{s} kept 14 days.", .{ view.cleaned.len, if (view.cleaned.len == 1) "" else "s" }, null);
+        }
+        self.dirty = true;
+        self.fetchMissing(false);
+        self.wantThumbs();
+    }
+
+    fn fetchMissing(self: *App, force: bool) void {
+        const view = self.view orelse return;
+        if (self.details_thread != null) return;
+        const all = model.missingDetails(self.arena.allocator(), &view, library.clock(), force);
+        const now = sys.monoNs();
+        var ids: std.ArrayList(Id) = .empty;
+        for (all) |id| {
+            if (!force) if (self.asked.get(id)) |at| if (now -| at < retry_ns) continue;
+            ids.append(self.arena.allocator(), id) catch {};
+        }
+        if (ids.items.len == 0) return;
+        self.startDetails(ids.items);
+    }
+
+    fn startDetails(self: *App, ids: []const Id) void {
+        if (self.details_thread != null) return;
+        const owned = self.gpa.dupe(Id, ids) catch return;
+        const now = sys.monoNs();
+        for (owned) |id| {
+            self.fetching.put(self.gpa, id, {}) catch {};
+            self.asked.put(self.gpa, id, now) catch {};
+        }
+        sys.drain(self.details_stop);
+        self.details_thread = std.Thread.spawn(.{}, detailsMain, .{ self, owned }) catch {
+            self.gpa.free(owned);
+            self.fetching.clearRetainingCapacity();
+            return;
+        };
+        self.dirty = true;
+    }
+
+    fn detailsMain(self: *App, ids: []Id) void {
+        defer self.gpa.free(ids);
+        defer self.post(.details_done);
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const tools = config.Tools.find(self.paths.home.slice()) catch {
+            log.warnf("window.no_ytdlp", "{f}", .{&why.last});
+            return;
+        };
+        const Sink = struct {
+            app: *App,
+            arena: std.mem.Allocator,
+            ids: []const Id,
+            pub fn got(sink: *@This(), index: usize, fetched: ytdlp.Fetched) void {
+                const one = [_]?ytdlp.Fetched{fetched};
+                _ = model.recordDetails(sink.arena, &sink.app.paths, sink.ids[index .. index + 1], &one) catch {
+                    log.warnf("window.details_record_failed", "{f}", .{&why.last});
+                    return;
+                };
+                sink.app.post(.reload);
+            }
+        };
+        var sink: Sink = .{ .app = self, .arena = arena, .ids = ids };
+        ytdlp.fetchDetails(arena, &tools, ids, self.details_stop, &sink) catch |err| {
+            if (err != error.Interrupted) log.warnf("window.details_failed", "{s}", .{@errorName(err)});
+        };
+    }
+
+    fn wantThumbs(self: *App) void {
+        const view = self.view orelse return;
+        const now = sys.monoNs();
+        for (view.rows) |row| {
+            const got = self.thumbs.getOrPut(self.gpa, row.id) catch continue;
+            if (!got.found_existing) got.value_ptr.* = .{};
+            const t = got.value_ptr;
+            if (t.state == .failed and t.retry_at != 0 and now >= t.retry_at) t.state = .wanted;
+            if (t.state != .wanted) continue;
+            if (self.thumb_queue.push(row.id)) t.state = .fetching;
+        }
+    }
+
+    fn thumbMain(self: *App) void {
+        while (true) {
+            var fds = [_]linux.pollfd{
+                .{ .fd = self.thumb_stop, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = self.thumb_queue.wake_fd, .events = linux.POLL.IN, .revents = 0 },
+            };
+            sys.poll(&fds, std.time.ns_per_s) catch {};
+            if (fds[0].revents != 0) return;
+            sys.drain(self.thumb_queue.wake_fd);
+            while (self.thumb_queue.pop()) |id| {
+                var for_good = false;
+                const pic = thumbs.get(self.gpa, self.paths.home.slice(), id, self.thumb_stop, &for_good);
+                self.post(.{ .thumb = .{ .id = id, .picture = pic, .for_good = for_good } });
+                var check = [_]linux.pollfd{.{ .fd = self.thumb_stop, .events = linux.POLL.IN, .revents = 0 }};
+                sys.poll(&check, 0) catch {};
+                if (check[0].revents != 0) return;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Downloads.
+
+    fn download(self: *App, id: Id) void {
+        if (self.snapshot) |s| {
+            if (std.mem.eql(u8, &s.id, &id)) return;
+            for (self.download_queue.items) |q| if (std.mem.eql(u8, &q, &id)) return;
+            self.download_queue.append(self.gpa, id) catch return;
+            self.say("Waiting: it starts after the current download.", .{}, null);
+            return;
+        }
+        self.startDownload(id);
+    }
+
+    fn startDownload(self: *App, id: Id) void {
+        const view = self.view orelse return;
+        const lib = view.lib;
+        self.snapshot_lock.lock();
+        self.snapshot = .{ .id = id, .started = sys.monoNs() };
+        self.snapshot_lock.unlock();
+        sys.drain(self.download_stop);
+        const half = lib.speed == .half;
+        const limit = lib.limit(lib.speed);
+        _ = half;
+        self.download_thread = std.Thread.spawn(.{}, downloadMain, .{ self, id, limit }) catch {
+            self.snapshot = null;
+            self.say("Can't start the download: no thread.", .{}, null);
+            return;
+        };
+        self.dirty = true;
+    }
+
+    const Progress = struct {
+        app: *App,
+
+        pub fn show(self: *Progress, report: ytdlp.Report) void {
+            const a = self.app;
+            a.snapshot_lock.lock();
+            if (a.snapshot) |*s| {
+                const now = sys.monoNs();
+                if (s.first_progress == null) s.first_progress = now;
+                s.began = true;
+                s.done = report.parts.doneBytes();
+                s.total = report.parts.totalBytes();
+                s.speed = report.speed;
+                if (report.finishing) |f| {
+                    const n = @min(f.len, s.finishing.len);
+                    @memcpy(s.finishing[0..n], f[0..n]);
+                    s.finishing_len = n;
+                } else s.finishing_len = 0;
+            }
+            a.snapshot_lock.unlock();
+            a.post(.progress);
+        }
+
+        pub fn roomFor(self: *Progress, bytes: u64) bool {
+            return model.fitsOnDisk(self.app.paths.videos.slice(), bytes);
+        }
+    };
+
+    fn downloadMain(self: *App, id: Id, limit: ?u64) void {
+        var end: DownloadEnd = .{ .id = id, .ok = false };
+        defer self.post(.{ .download_done = end });
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const paths = &self.paths;
+
+        const lock = library.lockDownload(paths.state.slice(), id) catch {
+            end.set("{f}", .{&why.last});
+            return;
+        };
+        defer sys.close(lock);
+        const tools = config.Tools.find(paths.home.slice()) catch {
+            end.set("{f}", .{&why.last});
+            return;
+        };
+        // Details first, if they are missing or had a problem: the size, and whether it can be had.
+        var lib = library.Library.load(arena, paths.stateFile().slice()) catch {
+            end.set("{f}", .{&why.last});
+            return;
+        };
+        var v = (lib.find(&id) orelse {
+            end.set("That video isn't in the list any more.", .{});
+            return;
+        }).*;
+        if (v.needsDetails(library.clock()) or v.problem != null) {
+            const Sink = struct {
+                got_one: ?ytdlp.Fetched = null,
+                pub fn got(sink: *@This(), _: usize, fetched: ytdlp.Fetched) void {
+                    sink.got_one = fetched;
+                }
+            };
+            var sink: Sink = .{};
+            ytdlp.fetchDetails(arena, &tools, &.{id}, self.download_stop, &sink) catch |err| {
+                if (err == error.Interrupted) {
+                    end.set("Stopped before the download began.", .{});
+                    return;
+                }
+                end.set("yt-dlp can't be started: {s}", .{@errorName(err)});
+                return;
+            };
+            const one = [_]?ytdlp.Fetched{sink.got_one};
+            lib = model.recordDetails(arena, paths, &.{id}, &one) catch {
+                end.set("{f}", .{&why.last});
+                return;
+            };
+            self.post(.reload);
+            v = lib.find(&id).?.*;
+        }
+        if (v.problem) |p| if (!v.transient) {
+            end.set("Can't download it. YouTube says: {s}", .{p});
+            return;
+        };
+        if (v.problem) |p| {
+            end.set("Couldn't reach YouTube: {s}", .{p});
+            return;
+        }
+        if (v.live) {
+            end.set("It is live or hasn't started yet; download it after it ends.", .{});
+            return;
+        }
+        sys.makePath(paths.videos.slice(), 0o755) catch |err| {
+            end.set("Can't make {s}: {s}", .{ paths.videos.slice(), sys.describe(err) });
+            return;
+        };
+        if (v.size) |size| if (!model.fitsOnDisk(paths.videos.slice(), size)) {
+            var a: [24]u8 = undefined;
+            var b: [24]u8 = undefined;
+            end.set("Not enough space: {s} free, about {s} needed.", .{ progress.size(&a, model.freeBytes(paths.videos.slice()) orelse 0), progress.size(&b, model.spaceNeeded(size)) });
+            return;
+        };
+        log.eventf("download.start", "{s} window limit={?d}", .{ &id, limit });
+        var view: Progress = .{ .app = self };
+        const outcome = ytdlp.download(arena, &tools, id, paths.videos.slice(), limit, self.download_stop, &view) catch |err| {
+            end.set("The download didn't start: {s}", .{@errorName(err)});
+            return;
+        };
+        const recorded = model.recordDownload(arena, paths, id, outcome, limit != null) catch {
+            end.set("{f}", .{&why.last});
+            return;
+        };
+        var a: [24]u8 = undefined;
+        switch (recorded) {
+            .done => |size| {
+                end.ok = true;
+                end.set("Downloaded ({s}): {s}", .{ progress.size(&a, size), v.title[0..@min(v.title.len, 120)] });
+            },
+            .stopped => |f| {
+                end.ok = true;
+                if (f < 0.01) end.set("Stopped. Resume starts it again.", .{}) else end.set("Stopped at {d}%. Resume carries on from there.", .{@as(u32, @intFromFloat(@floor(f * 100)))});
+            },
+            .failed => |t| end.set("The download didn't finish: {s}", .{t}),
+            .no_room => |size| end.set("Not enough space: about {s} needed.", .{progress.size(&a, model.spaceNeeded(size))}),
+        }
+    }
+
+    fn stopDownload(self: *App, id: Id) void {
+        for (self.download_queue.items, 0..) |q, i| if (std.mem.eql(u8, &q, &id)) {
+            _ = self.download_queue.orderedRemove(i);
+            self.say("Taken off the queue.", .{}, null);
+            self.dirty = true;
+            return;
+        };
+        if (self.snapshot) |s| if (std.mem.eql(u8, &s.id, &id)) sys.wake(self.download_stop);
+    }
+
+    fn downloadEnded(self: *App, end: DownloadEnd) void {
+        if (self.download_thread) |t| t.join();
+        self.download_thread = null;
+        self.snapshot_lock.lock();
+        self.snapshot = null;
+        self.snapshot_lock.unlock();
+        self.say("{s}", .{end.words[0..end.len]}, null);
+        self.refresh();
+        if (self.download_queue.items.len > 0 and self.running) {
+            const next = self.download_queue.orderedRemove(0);
+            self.startDownload(next);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Actions.
+
+    fn video(self: *App, id: Id) ?*library.Video {
+        const view = self.view orelse return null;
+        return view.lib.find(&id);
+    }
+
+    fn act(self: *App, action: ui_mod.Action) void {
+        self.dirty = true;
+        switch (action) {
+            .download => |id| {
+                const v = self.video(id) orelse return;
+                // "Download again" on a watched video brings it back to To watch.
+                if (v.watched != null) {
+                    self.setWatched(id, false, false);
+                    self.showing_watched = false;
+                }
+                self.download(id);
+            },
+            .stop => |id| self.stopDownload(id),
+            .play => |id| self.play(id),
+            .remove => |id| self.remove(id),
+            .mark_watched => |id| self.setWatched(id, true, true),
+            .unwatch => |id| self.setWatched(id, false, true),
+            .delete_file => |id| self.deleteFile(id),
+            .open_page => |id| {
+                var buf: [43]u8 = undefined;
+                self.open(youtube.watchUrl(id, &buf));
+            },
+            .retry => |id| {
+                if (self.details_thread != null) {
+                    self.say("Still asking YouTube about the others; try again in a moment.", .{}, null);
+                    return;
+                }
+                self.startDetails(&.{id});
+            },
+            .paste => if (!self.window.paste()) self.say("The clipboard doesn't hold any text.", .{}, null),
+            .toggle_tab => {
+                self.showing_watched = !self.showing_watched;
+                self.ui.scrollTo(0);
+                self.ui.scroll = 0;
+            },
+            .toggle_speed => self.toggleSpeed(),
+            .toggle_settings, .menu => {},
+            .group => |g| self.setGroup(g),
+            .open_videos => {
+                sys.makePath(self.paths.videos.slice(), 0o755) catch {};
+                self.open(self.paths.videos.slice());
+            },
+            .open_links => self.open(self.paths.links.slice()),
+            .undo => self.doUndo(),
+        }
+    }
+
+    fn setWatched(self: *App, id: Id, watched: bool, speak: bool) void {
+        const Change = struct {
+            watched: bool,
+            had: ?i64 = null,
+            fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
+                c.had = v.watched;
+                if (c.watched) {
+                    if (v.watched == null) v.watched = library.clock();
+                    v.position = 0;
+                } else {
+                    v.watched = null;
+                    v.deleted = null;
+                }
+            }
+        };
+        var ch: Change = .{ .watched = watched };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const lib = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch return self.sayError();
+        if (speak) {
+            const v = lib.find(&id);
+            if (watched) {
+                if (v != null and v.?.file != null) self.say("Moved to Watched. The file is kept 14 days.", .{}, .{ .watched = id }) else self.say("Moved to Watched.", .{}, .{ .watched = id });
+            } else self.say("Back in To watch.", .{}, if (ch.had) |at| Undo{ .unwatched = .{ .id = id, .at = at } } else null);
+        }
+        self.refresh();
+    }
+
+    fn deleteFile(self: *App, id: Id) void {
+        if (self.snapshot) |s| if (std.mem.eql(u8, &s.id, &id)) return self.say("It is downloading; stop it first.", .{}, null);
+        const gone = library.deleteFiles(self.paths.videos.slice(), id) catch |err| return self.say("Couldn't delete the file: {s}", .{sys.describe(err)}, null);
+        const Change = struct {
+            fn apply(_: void, _: *library.Library, v: *library.Video) void {
+                v.file = null;
+                v.downloaded = null;
+                v.partial = null;
+                if (v.watched != null) v.deleted = library.clock();
+            }
+        };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        _ = model.change(scratch.allocator(), &self.paths, id, {}, Change.apply) catch return self.sayError();
+        log.eventf("window.deleted_file", "{s} files={d}", .{ &id, gone });
+        self.say("File deleted.", .{}, null);
+        self.refresh();
+    }
+
+    fn remove(self: *App, id: Id) void {
+        if (self.snapshot) |s| if (std.mem.eql(u8, &s.id, &id)) sys.wake(self.download_stop);
+        for (self.download_queue.items, 0..) |q, i| if (std.mem.eql(u8, &q, &id)) {
+            _ = self.download_queue.orderedRemove(i);
+            break;
+        };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const before = blk: {
+            const lock = library.lockState(self.paths.state.slice()) catch return self.sayError();
+            defer sys.close(lock);
+            break :blk links_mod.remove(scratch.allocator(), self.paths.links.slice(), id) catch return self.sayError();
+        };
+        if (before) |b| {
+            const had_file = if (self.video(id)) |v| v.file != null else false;
+            if (had_file) self.say("Removed from the list. The file is kept 14 days.", .{}, .{ .removed = .{ .id = id, .before = b } }) else self.say("Removed from the list.", .{}, .{ .removed = .{ .id = id, .before = b } });
+        }
+        self.refresh();
+    }
+
+    fn doUndo(self: *App) void {
+        const u = self.undo orelse return;
+        self.undo = null;
+        self.toast = null;
+        switch (u) {
+            .watched => |id| self.setWatched(id, false, false),
+            .unwatched => |w| {
+                const Change = struct {
+                    at: i64,
+                    fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
+                        v.watched = c.at;
+                        v.position = 0;
+                    }
+                };
+                var ch: Change = .{ .at = w.at };
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                _ = model.change(scratch.allocator(), &self.paths, w.id, &ch, Change.apply) catch return self.sayError();
+                self.refresh();
+            },
+            .removed => |r| {
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                {
+                    const lock = library.lockState(self.paths.state.slice()) catch return self.sayError();
+                    defer sys.close(lock);
+                    links_mod.restore(scratch.allocator(), self.paths.links.slice(), r.before, r.id) catch return self.sayError();
+                }
+                self.refresh();
+            },
+        }
+        self.dirty = true;
+    }
+
+    fn toggleSpeed(self: *App) void {
+        const Change = struct {
+            fn apply(_: void, lib: *library.Library) void {
+                lib.speed = if (lib.speed == .full) .half else .full;
+            }
+        };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const lib = model.changeSettings(scratch.allocator(), &self.paths, {}, Change.apply) catch return self.sayError();
+        var a: [24]u8 = undefined;
+        switch (lib.speed) {
+            .full => self.say("Full speed: as fast as the connection goes.", .{}, null),
+            .half => self.say("Half speed: up to {s}/s, leaving room for everything else.", .{progress.size(&a, lib.limit(.half).?)}, null),
+        }
+        if (self.snapshot != null) self.say("{s} The download running now keeps its speed.", .{self.toast_buf[0..self.toast.?.words.len]}, null);
+        self.refresh();
+    }
+
+    fn setGroup(self: *App, group: order.Group) void {
+        const Change = struct {
+            group: order.Group,
+            fn apply(c: *@This(), lib: *library.Library) void {
+                lib.group = c.group;
+            }
+        };
+        var ch: Change = .{ .group = group };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        _ = model.changeSettings(scratch.allocator(), &self.paths, &ch, Change.apply) catch return self.sayError();
+        self.say("{s}", .{switch (group) {
+            .none => "Not grouped: newest first.",
+            .channel => "Grouped by channel, newest first.",
+            .date => "Grouped by the day each video was added.",
+        }}, null);
+        self.refresh();
+    }
+
+    /// Opens a folder, file or link the way the desktop does.
+    fn open(self: *App, target: []const u8) void {
+        const opener = spawn.onPath("xdg-open") orelse return self.say("xdg-open isn't installed.", .{}, null);
+        var buf: [4200]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{target}, 0) catch return;
+        const argv = [_][*:0]const u8{ opener.z(), z.ptr };
+        const pid = spawn.spawn(opener.z(), &argv, .{ .own_session = true }) catch return self.say("Couldn't open it.", .{}, null);
+        self.children.append(self.gpa, pid) catch {};
+    }
+
+    fn pasted(self: *App, text: []const u8, dropped: bool) void {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(self.gpa);
+        var it = std.mem.tokenizeAny(u8, text, " \t\r\n,");
+        while (it.next()) |w| {
+            if (words.items.len >= 200) break;
+            words.append(self.gpa, w) catch break;
+        }
+        if (words.items.len == 0) return self.say("The clipboard is empty.", .{}, null);
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const results = scratch.allocator().alloc(links_mod.Added, words.items.len) catch return;
+        {
+            const lock = library.lockState(self.paths.state.slice()) catch return self.sayError();
+            defer sys.close(lock);
+            links_mod.add(scratch.allocator(), self.paths.links.slice(), words.items, results) catch return self.sayError();
+        }
+        var added: usize = 0;
+        var already: usize = 0;
+        var refused: ?youtube.Problem = null;
+        for (results) |r| switch (r) {
+            .added => added += 1,
+            .already => already += 1,
+            .refused => |p| refused = p,
+        };
+        const from = if (dropped) "Dropped" else "From the clipboard";
+        if (added == 1) {
+            self.say("Added {s}.", .{if (dropped) "the dropped link" else "from the clipboard"}, null);
+        } else if (added > 1) {
+            self.say("{s}: added {d} videos.", .{ from, added }, null);
+        } else if (already > 0) {
+            self.say("Already in the list.", .{}, null);
+        } else if (refused) |p| {
+            if (words.items.len == 1) self.say("That isn't a YouTube video link: {s}.", .{p.text()}, null) else self.say("No YouTube video links in that.", .{}, null);
+        }
+        if (added > 0) {
+            self.showing_watched = false;
+            self.ui.scrollTo(0);
+            self.refresh();
+        }
+    }
+
+    fn play(self: *App, id: Id) void {
+        const v = self.video(id) orelse return;
+        const file = v.file orelse return self.say("It isn't downloaded.", .{}, null);
+        if (self.player != null) return;
+        if (!library.fileThere(file)) {
+            self.say("The file isn't there any more; download it again.", .{}, null);
+            self.refresh();
+            return;
+        }
+        self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on) catch {
+            self.say("{f}", .{&why.last}, null);
+            return;
+        };
+        self.playing_id = id;
+        self.last_saved = sys.monoNs();
+        _ = self.ui.leave();
+        self.window.setAppCursor(.default);
+        self.dirty = true;
+    }
+
+    /// The player closed: remember where it stopped, and if it reached the end, move the video
+    /// to Watched (with undo).
+    fn playerClosed(self: *App) void {
+        const p = self.player orelse return;
+        const id = self.playing_id.?;
+        const position = p.position();
+        const finished = p.finished();
+        self.subs_on = p.subtitlesOn();
+        p.close();
+        // libmpv's decoders and buffers are freed now: give the memory back to the system.
+        _ = malloc_trim(0);
+        self.player = null;
+        self.playing_id = null;
+        if (self.window.states.fullscreen) self.window.setFullscreen(false);
+        const Change = struct {
+            position: f64,
+            finished: bool,
+            fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
+                if (c.finished) {
+                    v.position = 0;
+                    if (v.watched == null) v.watched = library.clock();
+                } else v.position = c.position;
+            }
+        };
+        var ch: Change = .{ .position = position, .finished = finished };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        _ = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch return self.sayError();
+        if (finished) {
+            self.say("Finished: moved to Watched. The file is kept 14 days.", .{}, .{ .watched = id });
+        } else if (position > 5) {
+            var buf: [16]u8 = undefined;
+            self.say("Saved your place: {s}", .{progress.clock(&buf, @intFromFloat(position))}, null);
+        }
+        self.refresh();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Rows for the screen.
+
+    fn rows(self: *App, arena: std.mem.Allocator) []ui_mod.Row {
+        const view = self.view orelse return &.{};
+        const now = library.clock();
+        const first = if (self.showing_watched) view.to_watch else 0;
+        const last = if (self.showing_watched) view.rows.len else view.to_watch;
+        var out: std.ArrayList(ui_mod.Row) = .empty;
+        var previous: ?order.Heading = null;
+        var other_buf: [11]u8 = undefined;
+        const other = library.downloading(self.paths.state.slice(), &other_buf);
+        self.snapshot_lock.lock();
+        const snap = self.snapshot;
+        self.snapshot_lock.unlock();
+        for (view.rows[first..last]) |*row| {
+            const v = view.lib.find(&row.id) orelse continue;
+            var r: ui_mod.Row = .{ .id = row.id, .title = v.title, .meta = "", .note = row.entry.note };
+            if (order.heading(row.item, view.lib.group, now, self.offset)) |h| {
+                if (previous == null or !h.eql(previous.?)) r.heading = h.words();
+                previous = h;
+            }
+            if (self.thumbs.get(row.id)) |t| r.thumb = t.texture;
+            if (v.duration) |d| r.length = clockText(arena, d);
+            if (!v.hasDetails()) {
+                r.title = std.fmt.allocPrint(arena, "youtu.be/{s}", .{&row.id}) catch "";
+                r.untitled = true;
+            }
+            const watched = v.watched != null;
+            r.watched = watched;
+            r.meta = self.meta(arena, v, watched, now);
+            var buttons: std.ArrayList(ui_mod.Button) = .empty;
+            const more: ui_mod.Button = .{ .icon = .dots, .kind = .plain, .tip = "More", .action = .{ .menu = row.id } };
+            const is_current = if (snap) |s| std.mem.eql(u8, &s.id, &row.id) else false;
+            var queued = false;
+            for (self.download_queue.items) |q| queued = queued or std.mem.eql(u8, &q, &row.id);
+            if (watched) {
+                r.dim = true;
+                if (v.file != null) {
+                    buttons.append(arena, .{ .icon = .play, .tip = "Play again", .action = .{ .play = row.id } }) catch {};
+                } else buttons.append(arena, .{ .icon = .down, .tip = "Download again", .action = .{ .download = row.id } }) catch {};
+                buttons.append(arena, more) catch {};
+            } else if (is_current) {
+                const s = snap.?;
+                r.body = .{ .progress = .{ .fraction = if (s.total > 0) @floatCast(@as(f64, @floatFromInt(s.done)) / @as(f64, @floatFromInt(s.total))) else 0, .words = progressWords(arena, s) } };
+                buttons.append(arena, .{ .icon = .stop, .tip = "Stop download", .action = .{ .stop = row.id } }) catch {};
+            } else if (queued) {
+                r.body = .{ .words = "Waiting: starts after the current download" };
+                buttons.append(arena, .{ .icon = .stop, .tip = "Take off the queue", .action = .{ .stop = row.id } }) catch {};
+            } else if (other != null and std.mem.eql(u8, other.?, &row.id)) {
+                r.body = .{ .words = "Downloading in a terminal (tape download)…" };
+            } else if (self.fetching.contains(row.id) and !v.hasDetails()) {
+                r.body = .fetching;
+                r.title = std.fmt.allocPrint(arena, "Getting details from YouTube…", .{}) catch "";
+            } else if (v.problem) |p| {
+                if (v.transient) {
+                    if (!v.hasDetails()) r.meta = std.fmt.allocPrint(arena, "youtube.com/watch?v={s}", .{&row.id}) catch "";
+                    r.body = .{ .warn = p };
+                    buttons.append(arena, .{ .icon = .back10, .tip = "Ask YouTube again", .action = .{ .retry = row.id } }) catch {};
+                } else {
+                    r.dim = true;
+                    if (!v.hasDetails()) r.title = "Unavailable video";
+                    r.untitled = false;
+                    r.meta = std.fmt.allocPrint(arena, "youtube.com/watch?v={s}", .{&row.id}) catch "";
+                    r.body = .{ .warn = std.fmt.allocPrint(arena, "YouTube says: {s}", .{p}) catch "" };
+                    buttons.append(arena, .{ .icon = .trash, .tip = "Remove from the list", .action = .{ .remove = row.id } }) catch {};
+                }
+            } else if (v.live) {
+                r.body = .{ .warn = "Live now or not started yet: download it after it ends" };
+            } else if (v.file != null) {
+                const tip = if (v.position > 5) std.fmt.allocPrint(arena, "Continue from {s}", .{clockText(arena, @intFromFloat(v.position))}) catch "Play" else "Play";
+                buttons.append(arena, .{ .icon = .play, .kind = .primary, .tip = tip, .action = .{ .play = row.id } }) catch {};
+                buttons.append(arena, more) catch {};
+                if (v.position > 5) {
+                    r.body = .{ .words = tip };
+                    if (v.duration) |d| if (d > 0) {
+                        r.resume_at = @floatCast(v.position / @as(f64, @floatFromInt(d)));
+                    };
+                }
+            } else if (v.partial) |f| {
+                const pct: u32 = @intFromFloat(@floor(f * 100));
+                r.body = .{ .progress = .{ .fraction = f, .stopped = true, .words = if (f < 0.01) "Stopped near the start · carries on from there" else std.fmt.allocPrint(arena, "Stopped at {d}% · carries on from there", .{pct}) catch "" } };
+                buttons.append(arena, .{ .icon = .down, .tip = "Resume download", .action = .{ .download = row.id } }) catch {};
+            } else {
+                var size_buf: [24]u8 = undefined;
+                const tip = if (v.size) |s| std.fmt.allocPrint(arena, "Download (~{s})", .{progress.size(&size_buf, s)}) catch "Download" else "Download";
+                buttons.append(arena, .{ .icon = .down, .tip = tip, .action = .{ .download = row.id } }) catch {};
+            }
+            r.buttons = buttons.items;
+            // The ⋯ menu.
+            var menu: std.ArrayList(ui_mod.MenuItem) = .empty;
+            if (watched) {
+                menu.append(arena, .{ .words = "Back to To watch", .action = .{ .unwatch = row.id } }) catch {};
+            } else menu.append(arena, .{ .words = "Mark as watched", .action = .{ .mark_watched = row.id } }) catch {};
+            if (v.file != null) menu.append(arena, .{ .words = "Delete the file now", .action = .{ .delete_file = row.id } }) catch {};
+            menu.append(arena, .{ .words = "Open the YouTube page", .action = .{ .open_page = row.id } }) catch {};
+            menu.append(arena, .{ .words = "Remove from the list", .action = .{ .remove = row.id }, .separator_before = true }) catch {};
+            r.menu = menu.items;
+            out.append(arena, r) catch {};
+        }
+        return out.items;
+    }
+
+    fn meta(self: *App, arena: std.mem.Allocator, v: *const library.Video, watched: bool, now: i64) []const u8 {
+        _ = self;
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (v.channel.len > 0) parts.append(arena, v.channel) catch {};
+        if (watched) {
+            const at = v.watched.?;
+            const days = @divFloor(now - at, library.day_seconds);
+            parts.append(arena, if (days <= 0) "watched today" else if (days == 1) "watched yesterday" else std.fmt.allocPrint(arena, "watched {d} days ago", .{days}) catch "") catch {};
+            if (v.file != null) {
+                const left = library.keep_days * library.day_seconds - (now - at);
+                const left_days = @max(@divFloor(left + library.day_seconds - 1, library.day_seconds), 0);
+                parts.append(arena, if (left_days <= 1) "file goes in a day" else std.fmt.allocPrint(arena, "file goes in {d} days", .{left_days}) catch "") catch {};
+            } else if (v.deleted != null) parts.append(arena, "file deleted") catch {};
+        } else {
+            if (v.duration) |d| parts.append(arena, clockText(arena, d)) catch {};
+            if (v.size) |s| {
+                var buf: [24]u8 = undefined;
+                const plain = progress.size(&buf, s);
+                parts.append(arena, if (v.file == null) std.fmt.allocPrint(arena, "~{s}", .{plain}) catch "" else arena.dupe(u8, plain) catch "") catch {};
+            }
+        }
+        return std.mem.join(arena, " · ", parts.items) catch "";
+    }
+
+    fn screen(self: *App, arena: std.mem.Allocator) ui_mod.Screen {
+        const lib: ?library.Library = if (self.view) |v| v.lib else null;
+        var a: [24]u8 = undefined;
+        var b: [24]u8 = undefined;
+        const line = if (lib) |l| l.line_speed else null;
+        const half = if (lib) |l| l.limit(.half).? else library.half_guess;
+        const speed_half = if (lib) |l| l.speed == .half else false;
+        var watched_count: usize = 0;
+        var disk: u64 = 0;
+        if (self.view) |v| {
+            watched_count = v.rows.len - v.to_watch;
+            for (v.lib.videos.items) |vid| if (vid.file != null) {
+                disk += vid.size orelse 0;
+            };
+        }
+        const home = self.paths.home.slice();
+        const videos = self.paths.videos.slice();
+        const short_videos = if (std.mem.startsWith(u8, videos, home)) std.fmt.allocPrint(arena, "~{s}", .{videos[home.len..]}) catch videos else videos;
+        const links = self.paths.links.slice();
+        const short_links = if (std.mem.startsWith(u8, links, home)) std.fmt.allocPrint(arena, "~{s}", .{links[home.len..]}) catch links else links;
+        return .{
+            .rows = self.rows(arena),
+            .showing_watched = self.showing_watched,
+            .watched_count = watched_count,
+            .empty_words = if (self.problem) |p| p else if (self.showing_watched) "Nothing watched yet." else "Nothing left to watch. Copy a link and press the clipboard button.",
+            .speed_half = speed_half,
+            .speed_words = if (speed_half)
+                std.fmt.allocPrint(arena, "Half · {s}/s", .{progress.size(&a, half)}) catch ""
+            else if (line) |l| std.fmt.allocPrint(arena, "Full · {s}/s", .{progress.size(&a, l)}) catch "" else "Full",
+            .half_words = std.fmt.allocPrint(arena, "H = half, {s}/s{s}", .{ progress.size(&b, half), if (line == null) " until measured" else "" }) catch "",
+            .disk_words = std.fmt.allocPrint(arena, "{s} in {s}", .{ progress.size(&a, disk), short_videos }) catch "",
+            .links_path = short_links,
+            .group = if (lib) |l| l.group else .none,
+            .toast = self.toast,
+            .frosted = self.window.blur_available,
+            .floating = self.window.floating(),
+        };
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The loop.
+
+    fn draw(self: *App) void {
+        const frame = self.window.begin();
+        _ = self.frame_arena.reset(.retain_capacity);
+        const arena = self.frame_arena.allocator();
+        const now = sys.monoNs();
+        self.painter.reset(frame.scale);
+        const m: f32 = @floatFromInt(self.window.marginNow());
+        self.painter.dx = m;
+        self.painter.dy = m;
+        const w: f32 = @floatFromInt(self.window.width);
+        const h: f32 = @floatFromInt(self.window.height);
+        if (self.player) |p| {
+            p.draw(&self.painter, &self.ui.icons, w, h, now, self.window.floating());
+            if (hits_file) |path| self.dumpPlayerHits(arena, path, p);
+        } else {
+            ui_mod.Ui.drawWindow(&self.painter, w, h, self.window.floating(), self.window.blur_available);
+            const s = self.screen(arena);
+            self.ui.draw(&self.painter, &s, w, h, now);
+            if (hits_file) |path| self.dumpHits(arena, path);
+        }
+        self.fonts.upload(&self.renderer);
+        if (self.player) |p| p.render(frame.w, frame.h);
+        self.renderer.draw(&self.painter, frame.w, frame.h, gfx.clear);
+        self.window.present(ui_mod.theme.window_radius);
+        if (self.player) |p| p.presented();
+        const animating = if (self.player) |p| p.animating else self.ui.animating;
+        self.dirty = animating;
+    }
+
+    /// For the window tests: where every button is, as JSON lines, after each frame.
+    fn dumpHits(self: *App, arena: std.mem.Allocator, path: []const u8) void {
+        var out: std.ArrayList(u8) = .empty;
+        for (self.ui.hits.items) |hit| {
+            const a = hit.action orelse continue;
+            const id: []const u8 = switch (a) {
+                inline else => |payload| if (@TypeOf(payload) == Id) &payload else "",
+            };
+            out.print(arena, "{{\"action\":\"{s}\",\"id\":\"{s}\",\"x\":{d:.1},\"y\":{d:.1},\"w\":{d:.1},\"h\":{d:.1}}}\n", .{ @tagName(a), id, hit.rect.x, hit.rect.y, hit.rect.w, hit.rect.h }) catch return;
+        }
+        private_file.replace(path, out.items) catch {};
+    }
+
+    fn dumpPlayerHits(self: *App, arena: std.mem.Allocator, path: []const u8, p: *player_mod.Player) void {
+        _ = self;
+        var out: std.ArrayList(u8) = .empty;
+        for (p.hits.items) |hit| {
+            out.print(arena, "{{\"action\":\"player_{s}\",\"id\":\"\",\"x\":{d:.1},\"y\":{d:.1},\"w\":{d:.1},\"h\":{d:.1}}}\n", .{ @tagName(hit.what), hit.rect.x, hit.rect.y, hit.rect.w, hit.rect.h }) catch return;
+        }
+        out.print(arena, "{{\"action\":\"player_state\",\"id\":\"\",\"time\":{d:.2},\"duration\":{d:.2},\"paused\":{},\"loaded\":{},\"chapters\":{d},\"subs\":{d},\"subs_on\":{},\"volume\":{d:.1},\"muted\":{},\"shown\":{d:.2},\"failed\":{},\"x\":0,\"y\":0,\"w\":0,\"h\":0}}\n", .{ p.time, p.duration, p.paused, p.loaded, p.chapters.items.len, p.sub_tracks, p.subs_on, p.volume, p.muted, p.shown, p.failed != null }) catch return;
+        private_file.replace(path, out.items) catch {};
+    }
+
+    fn handle(self: *App, input: window_mod.Input) void {
+        // Ctrl+Q and Ctrl+W close the window from anywhere, the player too.
+        if (input == .key and input.key.pressed and input.key.ctrl and (input.key.sym == 'q' or input.key.sym == 'w')) {
+            self.running = false;
+            return;
+        }
+        if (self.player) |p| {
+            switch (p.handle(input, self.window)) {
+                .none => {},
+                .redraw => self.dirty = true,
+                .close => self.playerClosed(),
+                .fullscreen => self.window.setFullscreen(!self.window.states.fullscreen),
+                .move => self.window.startMove(),
+            }
+            if (input == .close) self.running = false;
+            return;
+        }
+        switch (input) {
+            .motion => |m| {
+                const r = self.ui.motion(m.x, m.y);
+                self.respond(r);
+            },
+            .leave => self.respond(self.ui.leave()),
+            .button => |b| {
+                if (b.button == window_mod.button_back and b.pressed) {
+                    if (self.showing_watched) {
+                        self.showing_watched = false;
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                const right = b.button == window_mod.button_right;
+                if (b.button != window_mod.button_left and !right) return;
+                const r = self.ui.button(b.x, b.y, b.pressed, right);
+                self.respond(r);
+            },
+            .scroll => |s| self.respond(self.ui.wheel(s.dy, s.wheel)),
+            .key => |k| if (k.pressed) self.key(k),
+            .focus, .resized => self.dirty = true,
+            .text => |t| self.pasted(t.bytes, t.dropped),
+            .close => self.running = false,
+        }
+    }
+
+    fn respond(self: *App, r: ui_mod.Ui.Response) void {
+        if (r.redraw) self.dirty = true;
+        if (r.move_window) self.window.startMove();
+        if (r.maximize) self.window.toggleMaximized();
+        self.window.setAppCursor(if (r.cursor_pointer) .pointer else .default);
+        if (r.action) |a| self.act(a);
+    }
+
+    fn key(self: *App, k: window_mod.Key) void {
+        const xk = keysyms;
+        self.dirty = true;
+        if (k.ctrl and (k.sym == 'v' or k.sym == 'V')) {
+            if (!k.repeat) self.act(.paste);
+            return;
+        }
+        if (k.ctrl and (k.sym == 'q' or k.sym == 'w')) {
+            self.running = false;
+            return;
+        }
+        if (k.ctrl and k.sym == 'r' or k.sym == xk.F5) {
+            self.refresh();
+            self.fetchMissing(true);
+            return;
+        }
+        switch (k.sym) {
+            xk.Escape => _ = self.ui.escape(),
+            xk.Page_Down, ' ' => self.ui.scrollBy(self.ui.pageHeight()),
+            xk.Page_Up => self.ui.scrollBy(-self.ui.pageHeight()),
+            xk.Down => self.ui.scrollBy(60),
+            xk.Up => self.ui.scrollBy(-60),
+            xk.Home => self.ui.scrollTo(0),
+            xk.End => self.ui.scrollTo(1e9),
+            xk.Tab => self.act(.toggle_tab),
+            else => {},
+        }
+    }
+
+    fn handleMessage(self: *App, m: Message) void {
+        switch (m) {
+            .reload => self.refresh_due = sys.monoNs(),
+            .details_done => {
+                if (self.details_thread) |t| t.join();
+                self.details_thread = null;
+                self.fetching.clearRetainingCapacity();
+                self.refresh();
+            },
+            .progress => self.dirty = true,
+            .download_done => |end| self.downloadEnded(end),
+            .thumb => |t| {
+                const entry = self.thumbs.getPtr(t.id) orelse {
+                    if (t.picture) |pic| self.gpa.free(pic.pixels);
+                    return;
+                };
+                if (t.picture) |pic| {
+                    defer self.gpa.free(pic.pixels);
+                    _ = self.window.begin();
+                    entry.texture = self.renderer.texture(pic.w, pic.h, .rgba, pic.pixels);
+                    entry.state = .ready;
+                } else {
+                    entry.state = .failed;
+                    // Offline, perhaps: try again in a while. A video without one: never.
+                    entry.retry_at = if (t.for_good) 0 else sys.monoNs() + 10 * 60 * std.time.ns_per_s;
+                }
+                self.dirty = true;
+            },
+        }
+    }
+
+    fn readInotify(self: *App) void {
+        var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+        while (true) {
+            const n = sys.read(self.inotify, &buf) catch return;
+            if (n == 0) return;
+            var at: usize = 0;
+            while (at + @sizeOf(linux.inotify_event) <= n) {
+                const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[at]));
+                const name_bytes = buf[at + @sizeOf(linux.inotify_event) ..][0..ev.len];
+                const name = std.mem.sliceTo(name_bytes, 0);
+                if (std.mem.eql(u8, name, "links.jsonc") or std.mem.eql(u8, name, "state.json")) {
+                    // Soon, not now: a burst of writes is one reload.
+                    if (self.refresh_due == null) self.refresh_due = sys.monoNs() + 150 * std.time.ns_per_ms;
+                }
+                at += @sizeOf(linux.inotify_event) + ev.len;
+            }
+        }
+    }
+
+    fn watchFiles(self: *App) void {
+        const fd = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
+        if (linux.errno(fd) != .SUCCESS) return;
+        self.inotify = @intCast(fd);
+        const mask = linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO | linux.IN.CREATE | linux.IN.DELETE;
+        const dirs = [_][]const u8{ self.paths.links.parent() orelse "", self.paths.state.slice() };
+        for (dirs) |d| {
+            const p = sys.Path.from(d) catch continue;
+            _ = linux.inotify_add_watch(self.inotify, p.z(), mask);
+        }
+        // The links file may be a link into a dotfiles folder: watch where it really is too.
+        var real: [4096]u8 = undefined;
+        const fdl = sys.open(self.paths.links.z(), .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0) catch return;
+        defer sys.close(fdl);
+        const target = sys.pathOf(fdl, &real) catch return;
+        const tp = sys.Path.from(target) catch return;
+        if (tp.parent()) |folder| {
+            const fp = sys.Path.from(folder) catch return;
+            _ = linux.inotify_add_watch(self.inotify, fp.z(), mask);
+        }
+    }
+
+    fn reap(self: *App) void {
+        var i: usize = 0;
+        while (i < self.children.items.len) {
+            if (spawn.tryWait(self.children.items[i]) catch null) |_| {
+                _ = self.children.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
+    fn loop(self: *App) void {
+        while (self.running and !self.window.broken) {
+            while (self.window.next()) |input| self.handle(input);
+            if (!self.running) break;
+            if (self.player) |p| if (p.wants_frame) {
+                self.dirty = true;
+            };
+            if (self.dirty and self.window.canDraw()) self.draw();
+            self.window.flush();
+
+            // How long to sleep. Animation is paced by the compositor's frame callbacks (on the
+            // Wayland fd), not by a timer; a time already past only asks for a frame, so the
+            // loop never spins while it can't draw (minimised, say).
+            const now = sys.monoNs();
+            var deadline: u64 = now + 60 * std.time.ns_per_s;
+            const Wake = struct {
+                fn at(app: *App, d: *u64, t: u64, n: u64) void {
+                    if (t <= n) app.dirty = true else d.* = @min(d.*, t);
+                }
+            };
+            if (self.ui.tipDeadline()) |t| Wake.at(self, &deadline, t, now);
+            if (self.window.repeatDeadline()) |t| deadline = @min(deadline, t);
+            if (self.refresh_due) |t| deadline = @min(deadline, t);
+            if (self.toast) |t| {
+                // Gone after 7 s (it has faded out by then): forget it, or its time would stay
+                // a deadline in the past and the loop would spin.
+                if (now -| t.since >= toast_ns) {
+                    self.toast = null;
+                    self.undo = null;
+                    self.dirty = true;
+                } else deadline = @min(deadline, t.since + toast_ns);
+            }
+            if (self.player) |p| if (p.deadline()) |t| Wake.at(self, &deadline, t, now);
+            if (self.dirty and self.window.canDraw()) deadline = now;
+            var fds: [6]linux.pollfd = undefined;
+            var n: usize = 0;
+            fds[n] = .{ .fd = self.window.fd(), .events = linux.POLL.IN, .revents = 0 };
+            n += 1;
+            fds[n] = .{ .fd = self.queue.wake_fd, .events = linux.POLL.IN, .revents = 0 };
+            n += 1;
+            fds[n] = .{ .fd = self.stop_signal, .events = linux.POLL.IN, .revents = 0 };
+            n += 1;
+            fds[n] = .{ .fd = self.inotify, .events = linux.POLL.IN, .revents = 0 };
+            n += 1;
+            if (self.window.transferFd()) |t| {
+                fds[n] = .{ .fd = t, .events = linux.POLL.IN, .revents = 0 };
+                n += 1;
+            }
+            if (self.player) |p| {
+                fds[n] = .{ .fd = p.wake_fd, .events = linux.POLL.IN, .revents = 0 };
+                n += 1;
+            }
+            sys.poll(fds[0..n], if (deadline > now) deadline - now else 0) catch {};
+            self.window.dispatch(fds[0].revents != 0);
+            if (fds[1].revents != 0) {
+                sys.drain(self.queue.wake_fd);
+                while (self.queue.pop()) |m| self.handleMessage(m);
+            }
+            if (fds[2].revents != 0) {
+                if (signals.take(self.stop_signal)) |_| self.running = false;
+            }
+            if (fds[3].revents != 0) self.readInotify();
+            if (self.window.transferFd() != null) self.window.readTransfer();
+            if (self.player) |p| {
+                if (p.wake()) self.dirty = true;
+                if (p.ended) {
+                    self.playerClosed();
+                } else if (later_save(self)) {
+                    self.savePlace();
+                }
+            }
+            const later = sys.monoNs();
+            self.window.repeatNow(later);
+            if (self.ui.tipDeadline()) |t| if (later >= t) {
+                self.dirty = true;
+            };
+            if (self.refresh_due) |t| if (later >= t) {
+                self.refresh_due = null;
+                self.refresh();
+            };
+            // The day changes, files reach 14 days: look again now and then.
+            if (later -| self.last_refresh > 10 * 60 * std.time.ns_per_s) self.refresh();
+            self.reap();
+        }
+    }
+
+    /// While a video plays, its place is written down every 15 s, so a crash or a power cut
+    /// loses little.
+    fn later_save(self: *App) bool {
+        return sys.monoNs() -| self.last_saved > 15 * std.time.ns_per_s;
+    }
+
+    fn savePlace(self: *App) void {
+        const p = self.player orelse return;
+        const id = self.playing_id orelse return;
+        self.last_saved = sys.monoNs();
+        if (!p.loaded or p.time < 1) return;
+        const Change = struct {
+            position: f64,
+            fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
+                v.position = c.position;
+            }
+        };
+        var ch: Change = .{ .position = p.time };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        _ = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch {};
+    }
+
+    fn shutdown(self: *App) void {
+        if (self.player) |_| self.playerClosed();
+        // Stop the workers: a download keeps what it has (it carries on next time).
+        if (self.download_thread) |t| {
+            sys.wake(self.download_stop);
+            t.join();
+            // Its last message: record nothing more, the worker recorded the stop itself.
+            while (self.queue.pop()) |m| switch (m) {
+                .thumb => |th| if (th.picture) |pic| self.gpa.free(pic.pixels),
+                else => {},
+            };
+        }
+        if (self.details_thread) |t| {
+            sys.wake(self.details_stop);
+            t.join();
+        }
+        if (self.thumb_thread) |t| {
+            sys.wake(self.thumb_stop);
+            t.join();
+        }
+        while (self.queue.pop()) |m| switch (m) {
+            .thumb => |th| if (th.picture) |pic| self.gpa.free(pic.pixels),
+            else => {},
+        };
+    }
+};
+
+fn clockText(arena: std.mem.Allocator, seconds: u64) []const u8 {
+    var buf: [16]u8 = undefined;
+    return arena.dupe(u8, progress.clock(&buf, seconds)) catch "";
+}
+
+fn progressWords(arena: std.mem.Allocator, s: Snapshot) []const u8 {
+    if (s.finishing_len > 0) {
+        return std.fmt.allocPrint(arena, "Finishing: {s}…", .{finishingWords(s.finishing[0..s.finishing_len])}) catch "";
+    }
+    if (!s.began) return "Starting…";
+    var a: [24]u8 = undefined;
+    var b: [24]u8 = undefined;
+    var c: [24]u8 = undefined;
+    var d: [16]u8 = undefined;
+    if (s.total == 0) return std.fmt.allocPrint(arena, "{s} so far", .{progress.size(&a, s.done)}) catch "";
+    const pct: u32 = @intFromFloat(@floor(@as(f64, @floatFromInt(s.done)) * 100 / @as(f64, @floatFromInt(s.total))));
+    var out: std.ArrayList(u8) = .empty;
+    out.print(arena, "{d}% · {s} of {s}", .{ pct, progress.size(&a, s.done), progress.size(&b, s.total) }) catch {};
+    if (s.speed) |sp| {
+        out.print(arena, " · {s}/s", .{progress.size(&c, @intFromFloat(sp))}) catch {};
+        const settled = if (s.first_progress) |f| sys.monoNs() - f >= 3 * std.time.ns_per_s else false;
+        if (settled) if (progress.secondsLeft(s.total -| s.done, sp)) |left| {
+            out.print(arena, " · {s} left", .{progress.clock(&d, left)}) catch {};
+        };
+    }
+    return out.items;
+}
+
+fn finishingWords(stage: []const u8) []const u8 {
+    const words = [_]struct { []const u8, []const u8 }{
+        .{ "Merge", "joining picture and sound" },
+        .{ "Thumbnail", "adding the thumbnail" },
+        .{ "Subtitle", "adding subtitles" },
+        .{ "SponsorBlock", "marking sponsor chapters" },
+        .{ "Chapters", "marking sponsor chapters" },
+        .{ "Metadata", "adding chapters and details" },
+        .{ "Move", "moving into place" },
+    };
+    for (words) |pair| if (std.mem.find(u8, stage, pair[0]) != null) return pair[1];
+    return "tidying up";
+}
+
+extern "c" fn malloc_trim(pad: usize) c_int;
+
+/// `$TAPE_HITS`: where the window tests read the buttons' places from.
+var hits_file: ?[]const u8 = null;
+
+pub const keysyms = struct {
+    pub const Escape: u32 = 0xff1b;
+    pub const Return: u32 = 0xff0d;
+    pub const Tab: u32 = 0xff09;
+    pub const Left: u32 = 0xff51;
+    pub const Up: u32 = 0xff52;
+    pub const Right: u32 = 0xff53;
+    pub const Down: u32 = 0xff54;
+    pub const Page_Up: u32 = 0xff55;
+    pub const Page_Down: u32 = 0xff56;
+    pub const Home: u32 = 0xff50;
+    pub const End: u32 = 0xff57;
+    pub const F5: u32 = 0xffc2;
+    pub const F11: u32 = 0xffc8;
+};
+
+/// Opens the window and runs until it closes. Returns the exit code.
+pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
+    const paths = try config.Paths.fromEnv();
+    hits_file = sys.getenv("TAPE_HITS");
+    // One window at a time: a second would download the same things.
+    sys.makePath(paths.state.slice(), 0o700) catch {};
+    const lock_path = sys.Path.join(&.{ paths.state.slice(), "window.lock" }) catch return why.fail(.state, "the path is too long", .{});
+    const lock = private_file.forLock(lock_path.z()) catch |err| return why.fail(.state, "{s}: {s}", .{ lock_path.slice(), sys.describe(err) });
+    defer sys.close(lock);
+    if (!(sys.tryLock(lock) catch false)) return why.fail(.busy, "tape's window is open already.", .{});
+
+    const window = try Window.open(gpa, "tape", "tape");
+    defer window.close();
+    const app = gpa.create(App) catch return why.fail(.state, "out of memory", .{});
+    defer gpa.destroy(app);
+    app.* = .{
+        .gpa = gpa,
+        .paths = paths,
+        .stop_signal = stop_signal,
+        .window = window,
+        .renderer = try gfx.Renderer.init(),
+        .fonts = try fonts_mod.Fonts.init(gpa),
+        .ui = undefined,
+        .painter = .{ .gpa = gpa },
+        .arena = .init(gpa),
+        .undo_arena = .init(gpa),
+        .frame_arena = .init(gpa),
+    };
+    app.fonts.attach(&app.renderer);
+    app.ui = ui_mod.Ui.init(gpa, &app.fonts);
+    defer app.ui.deinit();
+    defer app.painter.deinit();
+    app.queue.wake_fd = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
+    app.thumb_queue.wake_fd = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
+    app.details_stop = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
+    app.download_stop = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
+    app.thumb_stop = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
+    app.thumb_thread = std.Thread.spawn(.{}, App.thumbMain, .{app}) catch null;
+    app.watchFiles();
+    app.refresh();
+    log.eventf("window.open", "{d}x{d} scale={d:.2} blur={}", .{ window.width, window.height, window.scale, window.blur_available });
+    app.loop();
+    app.shutdown();
+    log.event("window.closed", "");
+    return 0;
+}
