@@ -25,7 +25,8 @@ open in a browser and click through.
   run without taking the whole connection.
 - Newest first, optionally grouped by channel or by the day you added each video.
 - Watched videos move to **Watched**. Their files are deleted 14 days later; the entry stays. A
-  link removed from the file disappears at once, and its download is deleted 14 days later.
+  link removed from the file leaves the list at once and waits in the window's bin for 14 days
+  (its download too), then is deleted.
 - tape only ever deletes files in its own folder whose names carry that video's id.
 
 ## The window
@@ -35,15 +36,26 @@ open in a browser and click through.
 - Each row has a thumbnail, the title, channel, length and size, and one round button:
   Download, Stop (with the progress bar and time left), or Play. A right click, or `···`, has
   the rest: mark as watched, delete the file now, open the YouTube page, remove from the list.
-- The dock at the bottom right: paste a link (or Ctrl+V anywhere), To watch / Watched, the
-  speed (F full, H half), and the options (grouping, where the videos are, the links file).
+- The dock at the bottom right: paste a link (or Ctrl+V anywhere), To watch / Watched, the bin,
+  the speed (F full, H half), and the options (grouping, where the videos are, the links file).
 - Removing a row or marking it watched shows an Undo for a few seconds.
+- The bin lists what was removed in the last 14 days (also lines deleted from `links.jsonc` by
+  hand), with how long each stays. Put one back and it returns where it was, with its file and
+  details; or forget it now, which deletes its file too.
+- Search, bottom left (or Ctrl+F, or `/`): type and the list narrows to the videos whose title,
+  channel or note matches, best first, To watch and Watched together (the bin on its own).
+  Letters needn't be side by side: "bbb" finds Big Buck Bunny. Escape closes it.
+- The options show yt-dlp's version, with an Update button that updates it the way it was
+  installed: `uv tool upgrade yt-dlp` for uv, `pipx upgrade` for pipx, `yt-dlp -U` for its own
+  build. A copy from the system's packages is left to the system's updater. ffmpeg and libmpv
+  come from the system's packages too.
 - Editing `links.jsonc` in another program updates the window at once.
 
 Play opens the player in the same window: a frosted `‹ List` and the title at the top; at the
 bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, volume, time, the
 chapter's name, subtitles and fullscreen. The controls fade after 2.5 s. Space pauses, ← →
-skip 5 s, j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, Esc goes back. It says
+skip 5 s, j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, t fits the window to the
+video (no black bands; t again, or going back, restores it), Esc goes back. It says
 where it carries on from, with Start over. At the end the video moves to Watched (with Undo)
 and the list comes back. The volume is remembered from one video, and one day, to the next.
 

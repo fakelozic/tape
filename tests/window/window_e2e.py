@@ -294,6 +294,65 @@ check("Escape closes a menu", right_click_row(TALK) and wait_for(lambda: find("r
       and (d.key(1) or True) and wait_for(lambda: not find("remove", TALK)))
 
 
+# --- The bin: what was removed stays there 14 days, to put back or forget.
+def listed(vid):
+    return next((h for h in hits() if h["id"] == vid and h["action"] not in ("put_back", "forget")), None)
+
+
+check("removed again", right_click_row(TALK) and click("remove", TALK) and wait_for(lambda: TALK not in links_text()))
+check("the bin lists it", click("toggle_removed") and wait_for(lambda: find("put_back", TALK)))
+check("…and only it", [h["id"] for h in hits() if h["action"] == "put_back"] == [TALK])
+desk.save_png(d.shot(), f"{OUT}/04-bin.png")
+check("Put back adds the link again", click("put_back", TALK) and wait_for(lambda: TALK in links_text()))
+check("…and it leaves the bin", wait_for(lambda: not find("put_back", TALK)))
+check("…keeping what tape knew", video(TALK).get("title") and not video(TALK).get("missing"), video(TALK))
+check("the bin button goes back to To watch", click("toggle_removed") and wait_for(lambda: listed(TALK)))
+check("removed once more", right_click_row(TALK) and click("remove", TALK) and wait_for(lambda: TALK not in links_text()))
+check("Forget in the bin's menu drops it for good", click("toggle_removed") and click("menu", TALK) and click("forget", TALK)
+      and wait_for(lambda: not video(TALK)))
+check("…and the bin is empty", wait_for(lambda: not find("put_back", TALK)))
+check("the back button leaves the bin", (d.button(True, 0x116) or True) and (d.button(False, 0x116) or True)
+      and wait_for(lambda: find("play", SONG) or find("download", SONG)))
+code, out, err = world.tape("add", f"https://youtu.be/{TALK}")
+check("a forgotten video can be added like a new one", code == 0 and wait_for(lambda: video(TALK).get("title"), 10), err)
+
+
+# --- Search: the round button bottom left (or Ctrl+F, or /). Typing narrows the list to what
+# matches, best first, To watch and Watched together.
+def shown():
+    """The videos with a row on screen now."""
+    return {h["id"] for h in hits() if len(h["id"]) == 11 and h["action"] not in ("menu-box",)}
+
+
+def typed(*codes):
+    for c in codes:
+        d.key(c)
+
+
+KEY_Z, KEY_S, KEY_D, KEY_F, KEY_SLASH, KEY_BACKSPACE, KEY_ESC = 44, 31, 32, 33, 53, 14, 1
+check("the search button opens the box", click("toggle_search") and wait_for(lambda: find("toggle_search")))
+typed(KEY_S, KEY_S, KEY_D)
+check("typing narrows the list to what matches", wait_for(lambda: shown() == {TALK}), shown())
+check("…with a button to clear it", wait_for(lambda: find("clear_search")))
+time.sleep(0.3)
+desk.save_png(d.shot(), f"{OUT}/04-search.png")
+typed(KEY_BACKSPACE, KEY_BACKSPACE, KEY_BACKSPACE)
+check("Backspace takes letters back off", wait_for(lambda: {SONG, FILM} <= shown() and not find("clear_search")), shown())
+check("Escape closes the box", (d.key(KEY_ESC) or True) and wait_for(lambda: not find("clear_search")) and (typed(KEY_S) or True)
+      and (time.sleep(0.4) or True) and SONG in shown())
+check("/ opens it again, and typing goes to it", (d.key(KEY_SLASH) or True) and (typed(KEY_S, KEY_S, KEY_D) or True)
+      and wait_for(lambda: shown() == {TALK}), shown())
+check("the × clears it", click("clear_search") and wait_for(lambda: {SONG, FILM} <= shown()), shown())
+typed(KEY_Z, KEY_Z, KEY_Z, KEY_Z, KEY_Z)
+check("nothing matching shows no rows", wait_for(lambda: not shown()), shown())
+check("the search button closes it, showing everything", click("toggle_search") and wait_for(lambda: {SONG, FILM} <= shown()), shown())
+ctrl(KEY_F)
+typed(KEY_S, KEY_S, KEY_D)
+check("Ctrl+F opens it too", wait_for(lambda: shown() == {TALK}), shown())
+d.key(KEY_ESC)
+check("…and Escape gives the list back", wait_for(lambda: {SONG, FILM} <= shown()), shown())
+
+
 # --- YouTube's answers change: an unavailable video can be asked about again from its menu.
 def asks(vid):
     return sum(1 for c in (world.ROOT / "fake.log").read_text().splitlines() if vid in c)
@@ -387,6 +446,61 @@ check("…once, in the same process", p.poll() is None and events.count("egl.fal
 check("…and closes cleanly", stop(p) == 0)
 
 import shutil  # noqa: E402
+
+
+# --- yt-dlp in the options: its version, and updating it the way it was installed.
+def calls(first):
+    out = []
+    for line in (world.ROOT / "fake.log").read_text().splitlines():
+        argv = json.loads(line)["argv"]
+        if argv[:len(first)] == first:
+            out.append(argv)
+    return out
+
+
+def named(name):
+    return [e for e in world.log_events() if e["event"] == name]
+
+
+def update_click(before):
+    """Clicks Update until the updater runs (it waits while details are being fetched)."""
+    for _ in range(10):
+        # The fake updates in a blink: the button may be back before a look sees it gone.
+        if click("update_ytdlp") and wait_for(lambda: len(named("ytdlp.update")) > before, 3):
+            return wait_for(lambda: find("update_ytdlp") and len(named("ytdlp.updated") + named("ytdlp.update_failed")) > before, 15)
+    return False
+
+
+VERSION = world.ROOT / "ytdlp-version"
+FAILS = world.ROOT / "update-fails"
+VERSION.unlink(missing_ok=True)
+HITS.unlink()
+p = start()
+check("the options show yt-dlp, asking its version once", click("toggle_settings") and wait_for(lambda: find("update_ytdlp"))
+      and wait_for(lambda: calls(["--version"])), calls(["--version"]))
+time.sleep(0.3)
+desk.save_png(d.shot(), f"{OUT}/07-ytdlp.png")
+check("Update runs yt-dlp's own updater for its own build", update_click(0) and calls(["-U"]) and VERSION.read_text().strip() == "2026.12.01")
+check("…and says what changed", [e["detail"] for e in named("ytdlp.updated")][-1:] == ["2026.01.01 -> 2026.12.01"], named("ytdlp.updated"))
+check("again: already the newest", update_click(1) and [e["detail"] for e in named("ytdlp.updated")][-1:] == ["2026.12.01 -> 2026.12.01"])
+FAILS.touch()
+check("a failed update is told, not hidden", update_click(2) and named("ytdlp.update_failed"), named("ytdlp.update_failed"))
+FAILS.unlink()
+check("…and closes cleanly", stop(p) == 0)
+
+# Installed with uv: `uv tool upgrade yt-dlp` (which keeps its extras), found through TAPE_UV.
+uv_ytdlp = world.ROOT / "uvdata/uv/tools/yt-dlp/bin/yt-dlp"
+uv_ytdlp.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy("/tape/tests/fake_ytdlp.py", uv_ytdlp)
+VERSION.unlink()
+HITS.unlink()
+p = start(TAPE_YTDLP=str(uv_ytdlp), TAPE_UV="/tape/tests/window/fake_uv.py")
+check("installed with uv, Update asks uv", click("toggle_settings") and wait_for(lambda: find("update_ytdlp"))
+      and update_click(3) and calls(["uv"]) == [["uv", "tool", "upgrade", "yt-dlp"]] and VERSION.read_text().strip() == "2026.12.01",
+      calls(["uv"]))
+check("…not yt-dlp's own updater", len(calls(["-U"])) == 3, calls(["-U"]))
+check("…and closes cleanly", stop(p) == 0)
+
 shutil.copytree(world.LOGS, f"{OUT}/logs", dirs_exist_ok=True)
 shutil.copy(world.ROOT / "window.out", f"{OUT}/window.out")
 shutil.copy(world.ROOT / "fake.log", f"{OUT}/fake.log")

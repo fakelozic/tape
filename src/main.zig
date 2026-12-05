@@ -139,6 +139,7 @@ test {
     _ = @import("text.zig");
     _ = @import("cli.zig");
     _ = @import("order.zig");
+    _ = @import("fuzzy.zig");
     _ = @import("model.zig");
     _ = @import("sys.zig");
     _ = @import("sync.zig");

@@ -395,7 +395,7 @@ fn printList(ctx: *Ctx, view: *const View) why.Error!void {
             text.column(w, n, num_w, .right) catch {};
             w.writeAll("  ") catch {};
             var short_buf: [32]u8 = undefined;
-            const title = if (v.title.len > 0) v.title else std.fmt.bufPrint(&short_buf, "youtu.be/{s}", .{&row.id}) catch row.entry.url;
+            const title = if (v.title.len > 0) v.title else std.fmt.bufPrint(&short_buf, "youtu.be/{s}", .{&row.id}) catch row.entry.?.url;
             if (!v.hasDetails()) ctx.style(.dim);
             text.column(w, title, title_w, .left) catch {};
             if (!v.hasDetails()) ctx.style(.reset);
@@ -417,11 +417,11 @@ fn printList(ctx: *Ctx, view: *const View) why.Error!void {
             w.writeAll("  ") catch {};
             printState(ctx, v, busy, section == 1, state_w);
             w.writeAll("\n") catch {};
-            if (row.entry.note.len > 0) {
+            if (row.entry.?.note.len > 0) {
                 w.writeAll(" ") catch {};
                 w.splatByteAll(' ', num_w + 2) catch {};
                 ctx.style(.dim);
-                _ = text.fit(w, row.entry.note, title_w) catch 0;
+                _ = text.fit(w, row.entry.?.note, title_w) catch 0;
                 ctx.style(.reset);
                 w.writeAll("\n") catch {};
             }

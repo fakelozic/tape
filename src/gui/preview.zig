@@ -14,7 +14,7 @@ const why = @import("../why.zig");
 const sys = @import("../sys.zig");
 const private_file = @import("../private_file.zig");
 
-pub const Scene = enum { list, watched, settings, menu, empty };
+pub const Scene = enum { list, watched, removed, search, settings, menu, empty };
 
 fn id(s: *const [11]u8) [11]u8 {
     return s.*;
@@ -72,14 +72,29 @@ pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, 
         .{ .id = id("hhhhhhhhhhh"), .title = "Kerala backwaters by houseboat", .meta = "Slow Travel · watched 2 days ago · file goes in 12 days", .thumb = thumbs[5], .length = "24:50", .watched = true, .dim = true, .buttons = &.{ .{ .icon = .play, .tip = "Play again", .action = .{ .play = id("hhhhhhhhhhh") } }, more } },
         .{ .id = id("iiiiiiiiiii"), .title = "Mechanical keyboards: what the switches do", .meta = "Hardware Plain · watched 16 days ago · file deleted", .thumb = thumbs[6], .length = "14:05", .watched = true, .dim = true, .buttons = &.{ .{ .icon = .down, .tip = "Download again", .action = .{ .download = id("iiiiiiiiiii") } }, more } },
     };
+    const removed = [_]ui_mod.Row{
+        .{ .id = id("jjjjjjjjjjj"), .title = "Ten minutes of rain on a tin roof", .heading = "Removed in the last 14 days", .meta = "Quiet Hours · removed today · file goes in 14 days", .thumb = thumbs[3], .length = "10:00", .dim = true, .buttons = &.{ .{ .icon = .undo, .kind = .primary, .tip = "Put back in To watch", .action = .{ .put_back = id("jjjjjjjjjjj") } }, more } },
+        .{ .id = id("kkkkkkkkkkk"), .title = "Kerala backwaters by houseboat", .meta = "Slow Travel · removed 5 days ago · leaves the bin in 9 days", .thumb = thumbs[5], .length = "24:50", .watched = true, .dim = true, .buttons = &.{ .{ .icon = .undo, .kind = .primary, .tip = "Put back in Watched", .action = .{ .put_back = id("kkkkkkkkkkk") } }, more } },
+    };
     const screen: ui_mod.Screen = .{
         .rows = switch (scene) {
             .watched => &watched,
+            .removed => &removed,
+            .search => to_watch[2..3],
             .empty => &.{},
             else => &to_watch,
         },
-        .showing_watched = scene == .watched,
+        .tab = switch (scene) {
+            .watched => .watched,
+            .removed => .removed,
+            else => .to_watch,
+        },
         .watched_count = 2,
+        .removed_count = 2,
+        .search = if (scene == .search) "ssd" else null,
+        .search_hint = "Search all videos",
+        .found = 1,
+        .ytdlp_words = "Version 2026.11.23 · installed with uv",
         .empty_words = "Nothing left to watch. Copy a link and press the clipboard button.",
         .speed_half = false,
         .speed_words = "Full · 11.2 MB/s",

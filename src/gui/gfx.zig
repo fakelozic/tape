@@ -562,14 +562,14 @@ pub const Painter = struct {
     }
 
     /// The part `uv` of `texture` (which has mipmaps), blurred, in `r`: frosted glass over video.
-    pub fn blur(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, uv: [4]f32, lod: f32) void {
+    pub fn blur(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, corner: Corner, uv: [4]f32, lod: f32) void {
         self.add(texture, .{
             .rect = self.snapped(r),
             .clip = self.clip,
             .color = .{ 1, 1, 1, self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = uv,
-            .params = .{ radius * self.scale, @backingInt(Kind.blur), lod, 4 },
+            .params = .{ radius * self.scale, @backingInt(Kind.blur), lod, exponent(corner) },
         });
     }
 

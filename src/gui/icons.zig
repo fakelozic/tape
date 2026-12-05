@@ -27,6 +27,8 @@ pub const Icon = enum {
     fullscreen,
     unfullscreen,
     folder,
+    search,
+    close,
 };
 
 const Part = union(enum) {
@@ -39,7 +41,8 @@ const Part = union(enum) {
 fn parts(icon: Icon) []const Part {
     return switch (icon) {
         .down => &.{.{ .path = .{ .d = "M12 5v13M6.5 12.5 12 18l5.5-5.5", .width = 2.2 } }},
-        .play => &.{.{ .path = .{ .d = "M8.5 5.4v13.2a1.2 1.2 0 0 0 1.8 1l10.4-6.6a1.2 1.2 0 0 0 0-2L10.3 4.4a1.2 1.2 0 0 0-1.8 1z", .fill = true, .stroke = false } }},
+        // Its weight (not its outline) in the middle: so it looks centred in a round button.
+        .play => &.{.{ .path = .{ .d = "M7.45 5.4v13.2a1.2 1.2 0 0 0 1.8 1l10.4-6.6a1.2 1.2 0 0 0 0-2L9.25 4.4a1.2 1.2 0 0 0-1.8 1z", .fill = true, .stroke = false } }},
         .pause => &.{.{ .path = .{ .d = "M7 5h4v14H7zM13 5h4v14h-4z", .fill = true, .stroke = false } }},
         .stop => &.{.{ .rect = .{ .x = 7, .y = 7, .w = 10, .h = 10, .rx = 2.4, .fill = true, .stroke = false } }},
         .trash => &.{.{ .path = .{ .d = "M4.5 7h15M9.5 7V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v2M6.5 7l.8 11.6A2 2 0 0 0 9.3 20.5h5.4a2 2 0 0 0 2-1.9L17.5 7" } }},
@@ -79,6 +82,11 @@ fn parts(icon: Icon) []const Part {
         },
         .fullscreen => &.{.{ .path = .{ .d = "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" } }},
         .unfullscreen => &.{.{ .path = .{ .d = "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" } }},
+        .search => &.{
+            .{ .circle = .{ .cx = 10.5, .cy = 10.5, .r = 6.5 } },
+            .{ .path = .{ .d = "M15.5 15.5L20 20", .width = 2.2 } },
+        },
+        .close => &.{.{ .path = .{ .d = "M7 7l10 10M17 7L7 17", .width = 2.2 } }},
         .folder => &.{.{ .path = .{ .d = "M3.5 7.5A2 2 0 0 1 5.5 5.5h3.6l2 2.2h7.4a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" } }},
     };
 }

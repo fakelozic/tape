@@ -402,6 +402,144 @@ const Child = struct {
     }
 };
 
+/// What a program printed (stdout and stderr together, the last 16 KB) and how it ended.
+pub const Ran = struct {
+    output: []const u8,
+    exit: spawn.Exit,
+    timed_out: bool = false,
+};
+
+/// Runs `args` to its end, or stops it after `timeout_ns` or when `stop_fd` is signalled
+/// (error.Interrupted then). Always reaps it.
+pub fn run(arena: std.mem.Allocator, args: []const [*:0]const u8, timeout_ns: u64, stop_fd: sys.fd_t) !Ran {
+    var child = try Child.start(args);
+    var out: std.ArrayList(u8) = .empty;
+    const cap = 16 * 1024;
+    const deadline = child.started + timeout_ns;
+    while (child.open()) {
+        const now = sys.monoNs();
+        if (now >= deadline) return .{ .output = out.items, .exit = child.stop(2 * std.time.ns_per_s), .timed_out = true };
+        var fds = [_]linux.pollfd{
+            .{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (child.out_open) child.out else -1, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (child.err_open) child.err else -1, .events = linux.POLL.IN, .revents = 0 },
+        };
+        try sys.poll(&fds, @min(deadline - now, 500 * std.time.ns_per_ms));
+        if (fds[0].revents != 0) {
+            _ = child.stop(2 * std.time.ns_per_s);
+            return error.Interrupted;
+        }
+        // Only the end is kept: that is where a failure says why.
+        if (out.items.len > cap) {
+            const keep = out.items[out.items.len - cap / 2 ..];
+            std.mem.copyForwards(u8, out.items[0..keep.len], keep);
+            out.shrinkRetainingCapacity(keep.len);
+        }
+        if (child.out_open and fds[1].revents != 0 and !Child.drain(child.out, &out, arena, cap * 2)) child.closeOut();
+        if (child.err_open and fds[2].revents != 0 and !Child.drain(child.err, &out, arena, cap * 2)) child.closeErr();
+    }
+    const exit = spawn.wait(child.pid) catch spawn.Exit{ .signal = 9 };
+    return .{ .output = out.items, .exit = child.finish(exit) };
+}
+
+/// yt-dlp's version ("2026.11.23"), or null if it doesn't answer.
+pub fn version(arena: std.mem.Allocator, tools: *const config.Tools, stop_fd: sys.fd_t) ?[]const u8 {
+    const args = [_][*:0]const u8{ tools.ytdlp.z(), "--version" };
+    const ran = run(arena, &args, 30 * std.time.ns_per_s, stop_fd) catch return null;
+    if (!ran.exit.success()) return null;
+    const line = std.mem.trim(u8, ran.output, " \t\r\n");
+    if (line.len == 0 or line.len > 40 or std.mem.findScalar(u8, line, '\n') != null) return null;
+    return line;
+}
+
+/// How yt-dlp was installed, which says how to update it.
+pub const Installed = enum {
+    /// `uv tool install`: `uv tool upgrade yt-dlp` (keeps its extras, like yt-dlp-ejs).
+    uv,
+    /// `pipx install`: `pipx upgrade yt-dlp`.
+    pipx,
+    /// With the system's packages: only the system's updater may change it.
+    system,
+    /// yt-dlp's own build: `yt-dlp -U` replaces it.
+    own,
+};
+
+/// Where the program really is (links followed) tells how it was installed.
+pub fn installedBy(real: []const u8) Installed {
+    if (std.mem.find(u8, real, "/uv/tools/") != null) return .uv;
+    if (std.mem.find(u8, real, "/pipx/venvs/") != null) return .pipx;
+    if (std.mem.startsWith(u8, real, "/usr/")) return .system;
+    return .own;
+}
+
+pub const Update = union(enum) {
+    updated: struct { from: []const u8, to: []const u8 },
+    /// Nothing newer: this version.
+    newest: []const u8,
+    /// Why not, in words.
+    failed: []const u8,
+};
+
+/// Brings yt-dlp up to date the way it was installed. Takes a while (it downloads).
+pub fn update(arena: std.mem.Allocator, tools: *const config.Tools, home: []const u8, stop_fd: sys.fd_t) !Update {
+    const before = version(arena, tools, stop_fd) orelse "";
+    var real_buf: [4096]u8 = undefined;
+    const real = realPath(tools.ytdlp.slice(), &real_buf) orelse tools.ytdlp.slice();
+    const how = installedBy(real);
+    var args: [4][*:0]const u8 = undefined;
+    var n: usize = 0;
+    var uv_path: sys.Path = undefined;
+    switch (how) {
+        .uv => {
+            uv_path = config.findUv(home) orelse return .{ .failed = "it was installed with uv, but uv wasn't found" };
+            args[0..4].* = .{ uv_path.z(), "tool", "upgrade", "yt-dlp" };
+            n = 4;
+        },
+        .pipx => {
+            uv_path = spawn.onPath("pipx") orelse (sys.Path.join(&.{ home, ".local/bin/pipx" }) catch return .{ .failed = "pipx wasn't found" });
+            if (!spawn.runnable(uv_path.z())) return .{ .failed = "it was installed with pipx, but pipx wasn't found" };
+            args[0..3].* = .{ uv_path.z(), "upgrade", "yt-dlp" };
+            n = 3;
+        },
+        .system => return .{ .failed = try std.fmt.allocPrint(arena, "it came with the system ({s}); update it with the system's updater", .{real}) },
+        .own => {
+            args[0..2].* = .{ tools.ytdlp.z(), "-U" };
+            n = 2;
+        },
+    }
+    log.eventf("ytdlp.update", "{s} via={s} from={s}", .{ real, @tagName(how), before });
+    const ran = try run(arena, args[0..n], 5 * 60 * std.time.ns_per_s, stop_fd);
+    if (ran.timed_out) return .{ .failed = "it took over 5 minutes, so it was stopped" };
+    if (!ran.exit.success()) {
+        log.errf("ytdlp.update_failed", "{f} {s}", .{ ran.exit, ran.output });
+        return .{ .failed = lastLine(ran.output) orelse "the updater failed without saying why" };
+    }
+    const after = version(arena, tools, stop_fd) orelse return .{ .failed = "yt-dlp doesn't start after the update" };
+    log.eventf("ytdlp.updated", "{s} -> {s}", .{ before, after });
+    if (std.mem.eql(u8, before, after)) return .{ .newest = after };
+    return .{ .updated = .{ .from = before, .to = after } };
+}
+
+/// The last line that says something, without "ERROR: " and the like.
+fn lastLine(text: []const u8) ?[]const u8 {
+    var it = std.mem.splitBackwardsScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        var line = std.mem.trim(u8, raw, " \t\r");
+        for ([_][]const u8{ "ERROR: ", "error: ", "Error: " }) |prefix| {
+            if (std.mem.startsWith(u8, line, prefix)) line = line[prefix.len..];
+        }
+        if (line.len > 0) return line[0..@min(line.len, 200)];
+    }
+    return null;
+}
+
+pub fn realPath(path: []const u8, buf: *[4096]u8) ?[]const u8 {
+    const p = sys.Path.from(path) catch return null;
+    const fd = sys.open(p.z(), .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0) catch return null;
+    defer sys.close(fd);
+    return sys.pathOf(fd, buf) catch null;
+}
+
 /// The outcome of asking for one video's details.
 pub const Fetched = union(enum) {
     details: Details,
@@ -762,4 +900,17 @@ test "the arguments spell everything out" {
     const none: config.Tools = .{ .ytdlp = try sys.Path.from("/x/yt-dlp"), .node = null };
     const d = try detailsArgs(arena.allocator(), &none, "Mq7_Tz2-Lw4".*);
     for (d.slice()) |arg| try testing.expect(!std.mem.eql(u8, std.mem.span(arg), "--js-runtimes"));
+}
+
+test "how yt-dlp was installed, from where it really is" {
+    try testing.expectEqual(Installed.uv, installedBy("/home/a/.local/share/uv/tools/yt-dlp/bin/yt-dlp"));
+    try testing.expectEqual(Installed.pipx, installedBy("/home/a/.local/share/pipx/venvs/yt-dlp/bin/yt-dlp"));
+    try testing.expectEqual(Installed.system, installedBy("/usr/bin/yt-dlp"));
+    try testing.expectEqual(Installed.own, installedBy("/home/a/bin/yt-dlp"));
+}
+
+test "a failed update says why in its last words" {
+    try testing.expectEqualStrings("network unreachable", lastLine("Resolving…\nerror: network unreachable\n\n").?);
+    try testing.expectEqualStrings("You installed yt-dlp with pip", lastLine("ERROR: You installed yt-dlp with pip").?);
+    try testing.expect(lastLine(" \n\n") == null);
 }

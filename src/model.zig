@@ -24,6 +24,9 @@ pub const View = struct {
     /// The display order: To watch, then Watched. Numbers are positions here, from 1.
     rows: []Row,
     to_watch: usize,
+    /// Videos whose link was taken out, most recently first, until the 14-day rule forgets
+    /// them. Their rows have no entry.
+    removed: []Row = &.{},
     /// Things that went wrong on the way, as sentences, that didn't stop anything.
     warnings: []const []const u8 = &.{},
 
@@ -47,7 +50,8 @@ pub const View = struct {
 };
 
 pub const Row = struct {
-    entry: *const links_mod.Entry,
+    /// Its line in the links file; null for a removed video.
+    entry: ?*const links_mod.Entry,
     id: youtube.Id,
     /// Where its record is in the view's library.
     at: u32 = std.math.maxInt(u32),
@@ -128,7 +132,36 @@ pub fn makeView(arena: std.mem.Allocator, loaded: links_mod.Loaded, lib: Library
         if (pass == 0) view.to_watch = rows.items.len;
     }
     view.rows = rows.items;
+    var removed: std.ArrayList(Row) = .empty;
+    for (view.lib.videos.items, 0..) |*v, i| {
+        const since = v.missing orelse continue;
+        const id = v.idBytes() orelse continue;
+        removed.append(arena, .{ .entry = null, .id = id, .at = @intCast(i), .item = .{ .when = since, .line = 0, .channel = v.channel } }) catch return oom();
+    }
+    std.mem.sort(Row, removed.items, {}, removedLater);
+    view.removed = removed.items;
     return view;
+}
+
+fn removedLater(_: void, a: Row, b: Row) bool {
+    return a.item.when.? > b.item.when.?;
+}
+
+/// Deletes a removed video's files and forgets it now, instead of when the 14-day rule would.
+/// Null (nothing done) if its link is back in the list. Returns how many files went.
+pub fn forget(arena: std.mem.Allocator, paths: *const config.Paths, id: youtube.Id) why.Error!?usize {
+    const lock = try library.lockState(paths.state.slice());
+    defer sys.close(lock);
+    const state_file = paths.stateFile();
+    var lib = try Library.load(arena, state_file.slice());
+    const v = lib.find(&id) orelse return null;
+    if (v.missing == null) return null;
+    const gone = library.deleteFiles(paths.videos.slice(), id) catch |err|
+        return why.fail(.state, "couldn't delete its files: {s}", .{sys.describe(err)});
+    lib.applyDue(.{ .id = id, .reason = .removed }, library.clock());
+    try lib.save(state_file.slice());
+    log.eventf("library.forgotten", "{s} files={d}", .{ &id, gone });
+    return gone;
 }
 
 /// Records what came back for `ids` on the newest records (a download may have finished

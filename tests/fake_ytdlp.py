@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """A stand-in for yt-dlp, for tests/program.py.
 
-It answers the two kinds of calls tape makes (details, and download), printing the same
+It answers the kinds of calls tape makes (details, download, --version and -U), printing the same
 `[tape-…]` lines yt-dlp prints for tape's templates. What each video is like comes from the JSON
 file in $FAKE_WORLD, keyed by video id:
 
@@ -56,9 +56,39 @@ def value_after(argv, flag):
     return None
 
 
+def version_file():
+    """The version it says it is, kept beside the world so an update can change it."""
+    return os.path.join(os.path.dirname(os.environ.get("FAKE_WORLD", "/nonexistent/x")), "ytdlp-version")
+
+
+def version():
+    try:
+        with open(version_file()) as f:
+            return f.read().strip()
+    except OSError:
+        return "2026.01.01"
+
+
 def main():
     argv = sys.argv[1:]
     entry = {"argv": argv, "pid": os.getpid()}
+    if argv == ["--version"]:
+        log(entry)
+        print(version())
+        return
+    if argv == ["-U"]:
+        # yt-dlp's own updater. A file "update-fails" beside the world makes it fail.
+        log(entry)
+        if os.path.exists(os.path.join(os.path.dirname(version_file()), "update-fails")):
+            print("ERROR: Unable to check for updates: network is unreachable", file=sys.stderr)
+            sys.exit(1)
+        if version() == "2026.12.01":
+            print("yt-dlp is up to date (stable@2026.12.01)")
+            return
+        with open(version_file(), "w") as f:
+            f.write("2026.12.01\n")
+        print("Updated yt-dlp to stable@2026.12.01")
+        return
     if "--" not in argv or argv.index("--") != len(argv) - 2:
         log(entry)
         fail("tape must end the arguments with -- and one URL", 2)

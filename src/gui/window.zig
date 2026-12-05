@@ -47,6 +47,8 @@ pub const Key = struct {
     ctrl: bool,
     shift: bool,
     alt: bool,
+    /// The character it types (0 if none), for typing into a field.
+    char: u21 = 0,
 };
 
 pub const button_left: u32 = 0x110;
@@ -87,6 +89,7 @@ const XkbApi = struct {
     xkb_state_update_mask: *const fn (s: *XkbState, depressed: u32, latched: u32, locked: u32, dg: u32, lg: u32, group: u32) callconv(.c) c_int,
     xkb_state_key_get_one_sym: *const fn (s: *XkbState, key: u32) callconv(.c) u32,
     xkb_state_mod_name_is_active: *const fn (s: *XkbState, name: [*:0]const u8, kind: c_int) callconv(.c) c_int,
+    xkb_keysym_to_utf32: *const fn (sym: u32) callconv(.c) u32,
 };
 
 const Xkb = load.Library(XkbApi, "libxkbcommon.so.0");
@@ -443,6 +446,18 @@ pub const Window = struct {
     /// Asks the compositor to move the window with the pointer (after a press on empty space).
     pub fn startMove(self: *Window) void {
         if (self.seat) |s| p.xdg_toplevel.move(self.c, self.toplevel, s, self.press_serial);
+    }
+
+    /// Makes a floating window `w`×`h` (logical, without the shadow), at least the smallest
+    /// size. False when the desktop decides the size (maximized, fullscreen, snapped).
+    pub fn setSize(self: *Window, w: i32, h: i32) bool {
+        if (!self.floating()) return false;
+        self.width = @max(min_width, w);
+        self.height = @max(min_height, h);
+        self.regions_stale = true;
+        self.resizeBuffer();
+        self.push(.resized);
+        return true;
     }
 
     pub fn toggleMaximized(self: *Window) void {
@@ -869,8 +884,10 @@ pub const Window = struct {
                 const s = self.xkb_state orelse return;
                 const code = e.key + 8;
                 const pressed = e.state == p.wl_keyboard.KeyState.pressed;
+                const sym = x.xkb_state_key_get_one_sym(s, code);
                 const key: Key = .{
-                    .sym = x.xkb_state_key_get_one_sym(s, code),
+                    .sym = sym,
+                    .char = if (std.math.cast(u21, x.xkb_keysym_to_utf32(sym))) |c| (if (c >= 0x20 and c != 0x7f) c else 0) else 0,
                     .pressed = pressed,
                     .ctrl = x.xkb_state_mod_name_is_active(s, "Control", mods_effective) > 0,
                     .shift = x.xkb_state_mod_name_is_active(s, "Shift", mods_effective) > 0,

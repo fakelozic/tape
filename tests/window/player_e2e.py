@@ -163,6 +163,7 @@ if not os.environ.get("TAPE_LIB_PATH") and not os.path.exists("/usr/lib64/libmpv
     sys.exit(0 if all(ok for _, ok in results) else 1)
 
 # --- Opens where it was left, and plays.
+paste_y = wait_for(lambda: find("paste"))["y"]  # where the list's dock is, for the size later
 check("Play opens the player", click("play", SONG) and wait_for(lambda: player() and player()["loaded"], 10))
 st = player() or {}
 check("it carries on from where it was left", st and 11.5 <= st["time"] <= 15, st.get("time"))
@@ -183,6 +184,7 @@ desk.save_png(d.shot(), f"{OUT}/11-controls.png")
 # --- Pause, seek, skip.
 d.key(57)  # Space
 check("Space pauses", wait_for(lambda: player()["paused"], 2))
+desk.save_png(d.shot(), f"{OUT}/11-pause-flash.png")  # the round flash, fading
 t0 = player()["time"]
 time.sleep(1)
 check("…and time stands still", abs(player()["time"] - t0) < 0.05)
@@ -233,12 +235,41 @@ d.key(1)  # Esc leaves fullscreen first
 check("Esc leaves fullscreen", wait_for(lambda: not fullscreen(), 4))
 check("…and stays in the player", player() is not None)
 
+# --- T: the window takes the video's shape (no black bands); T again puts it back.
+def bottom():
+    """The lowest control's bottom edge: it moves with the window's height."""
+    hs = [h for h in hits() if h["action"].startswith("player_") and h["h"] > 0]
+    return max(h["y"] + h["h"] for h in hs) if hs else None
+
+
+def fits():
+    return [e["detail"] for e in world.log_events() if e["event"] == "window.fit"]
+
+
+wake_controls()
+tall = wait_for(bottom)
+d.key(20)  # t
+check("T fits the window to the video", wait_for(lambda: fits(), 3) and wait_for(lambda: (bottom() or tall) < tall - 100, 3),
+      (fits(), tall, bottom()))
+w, h = fits()[-1].split(" -> ")[1].split(" ")[0].split("x")
+vw, vh = fits()[-1].split("video=")[1].split("x")
+check("…its shape, the width kept", abs(int(w) / int(h) - int(vw) / int(vh)) < 0.01, fits())
+time.sleep(0.5)
+desk.save_png(d.shot(), f"{OUT}/13-fitted.png")
+wake_controls()
+d.key(20)
+check("T again puts the size back", wait_for(lambda: bottom() == tall, 3), (tall, bottom()))
+wake_controls()
+d.key(20)
+check("fitted again", wait_for(lambda: (bottom() or tall) < tall - 100, 3))
+
 # --- Back to the list keeps the place.
 d.key(57)
 wait_for(lambda: player()["paused"], 2)
 pos = player()["time"]
 d.key(1)
 check("Esc goes back to the list", wait_for(lambda: player() is None and find("paste"), 4))
+check("…at the list's size again", wait_for(lambda: abs(find("paste")["y"] - paste_y) < 1, 3), (paste_y, find("paste")))
 # libmpv and the ~70 libraries it brings are let go while the list shows (loaded again to play).
 check("…and libmpv is let go", wait_for(lambda: "libmpv" not in open(f"/proc/{p.pid}/maps").read(), 4))
 check("the place is saved", wait_for(lambda: abs(video(SONG).get("position", 0) - pos) < 1.5, 3), (pos, video(SONG).get("position")))

@@ -1,5 +1,5 @@
 //! The list screen, as approved in design/prototype.html: rows with thumbnails and round
-//! buttons, group headings, the dock (paste, To watch/Watched, F/H speed, settings), the settings
+//! buttons, group headings, the dock (paste, To watch/Watched/Removed, F/H speed, settings), the settings
 //! panel, the row menu, toasts and tooltips.
 //!
 //! Immediate mode: every frame the app hands over what to show (`Screen`), this draws it and
@@ -70,8 +70,14 @@ pub const Action = union(enum) {
     delete_file: youtube.Id,
     open_page: youtube.Id,
     retry: youtube.Id,
+    put_back: youtube.Id,
+    forget: youtube.Id,
     paste,
     toggle_tab,
+    toggle_removed,
+    toggle_search,
+    clear_search,
+    update_ytdlp,
     toggle_speed,
     toggle_settings,
     group: order.Group,
@@ -131,10 +137,24 @@ pub const Toast = struct {
     since: u64,
 };
 
+/// Which list shows.
+pub const Tab = enum { to_watch, watched, removed };
+
 pub const Screen = struct {
     rows: []const Row,
-    showing_watched: bool,
+    tab: Tab,
     watched_count: usize,
+    removed_count: usize,
+    /// The search box: null when closed, else what is typed.
+    search: ?[]const u8 = null,
+    /// "Search all videos" or "Search the bin".
+    search_hint: []const u8 = "Search",
+    /// How many rows match what is typed.
+    found: usize = 0,
+    /// yt-dlp's line in the options: its version, or what is happening to it.
+    ytdlp_words: []const u8 = "",
+    /// Checking or updating: no Update button meanwhile.
+    ytdlp_busy: bool = false,
     empty_words: []const u8,
     speed_half: bool,
     /// "Full · 11.2 MB/s" and "H = half, 5.6 MB/s".
@@ -460,6 +480,7 @@ pub const Ui = struct {
 
         self.drawList(p, screen);
         self.drawDock(p, screen);
+
         if (screen.toast) |t| self.drawToast(p, t);
         self.drawTip(p);
         self.last_frame = now;
@@ -729,14 +750,14 @@ pub const Ui = struct {
     }
 
     fn drawDock(self: *Ui, p: *gfx.Painter, screen: *const Screen) void {
-        // paste · eye | speed · gear: 36 px circles, 10 apart, a 1 px divider in the middle with
-        // `side` on each side of it. Padding is pad_x at both ends, so the ends match.
+        // paste · eye · bin | speed · gear: 36 px circles, 10 apart, a 1 px divider with `side`
+        // on each side of it. Padding is pad_x at both ends, so the ends match.
         const pad_x: f32 = 10;
         const pad_y: f32 = 8;
         const d: f32 = 36;
         const gap: f32 = 10;
         const side: f32 = 8;
-        const w = pad_x * 2 + 4 * d + 2 * gap + side * 2 + 1;
+        const w = pad_x * 2 + 5 * d + 3 * gap + side * 2 + 1;
         const h = pad_y * 2 + d;
         // 16 in from the window's edges, with a shadow short enough to stay inside the window
         // (a longer one reached its bottom edge and showed as a dark lip under the dock).
@@ -749,17 +770,76 @@ pub const Ui = struct {
         const cy = box.y + h / 2;
         self.dockButton(p, x, cy, .{ .icon = .paste, .tip = "Add the link on the clipboard (Ctrl+V)", .action = .paste }, false, null);
         x += d + gap;
-        var tip_buf: [64]u8 = undefined;
-        const eye_tip = if (screen.showing_watched) "Back to To watch" else std.fmt.bufPrint(&tip_buf, "Show watched ({d})", .{screen.watched_count}) catch "Show watched";
-        const eye_tip_owned = self.frame_arena.allocator().dupe(u8, eye_tip) catch "";
-        self.dockButton(p, x, cy, .{ .icon = .eye, .tip = eye_tip_owned, .action = .toggle_tab }, screen.showing_watched, null);
+        const fa = self.frame_arena.allocator();
+        const eye_tip = if (screen.tab == .watched) "Back to To watch" else std.fmt.allocPrint(fa, "Show watched ({d})", .{screen.watched_count}) catch "Show watched";
+        self.dockButton(p, x, cy, .{ .icon = .eye, .tip = eye_tip, .action = .toggle_tab }, screen.tab == .watched, null);
+        x += d + gap;
+        const bin_tip = if (screen.tab == .removed) "Back to To watch" else std.fmt.allocPrint(fa, "Show removed ({d}), kept 14 days", .{screen.removed_count}) catch "Show removed";
+        self.dockButton(p, x, cy, .{ .icon = .trash, .tip = bin_tip, .action = .toggle_removed }, screen.tab == .removed, null);
         x += d / 2 + side;
         p.box(.{ .x = x, .y = cy - 11, .w = 1, .h = 22 }, 0, .squircle, theme.line);
         x += 1 + side + d / 2;
         self.dockButton(p, x, cy, .{ .icon = .play, .tip = if (screen.speed_half) "Half speed (click for full)" else "Full speed (click for half)", .action = .toggle_speed }, false, if (screen.speed_half) "H" else "F");
         x += d + gap;
+        self.drawSearch(p, screen, box);
         if (self.settings_open) self.drawSettings(p, screen, box);
         self.dockButton(p, x, cy, .{ .icon = .gear, .tip = "Options", .action = .toggle_settings }, self.settings_open, null);
+    }
+
+    /// The search box, bottom left: a round button that opens into a field as wide as the room
+    /// left of the dock. Typing goes to it while it is open (the app sends the keys).
+    fn drawSearch(self: *Ui, p: *gfx.Painter, screen: *const Screen, dock: Rect) void {
+        const inset: f32 = 16;
+        const h = dock.h;
+        const d: f32 = 36;
+        const pad = (h - d) / 2;
+        const typed = screen.search;
+        const room = dock.x - 12 - inset;
+        const w: f32 = if (typed != null) @max(h, @min(420, room)) else h;
+        const box: Rect = .{ .x = inset, .y = dock.y, .w = w, .h = h };
+        p.shadow(box, h / 2, .round, 10, 4, Color.rgba(0x000000, 0.38));
+        p.boxBorder(box, h / 2, .round, if (screen.frosted) Color.rgba(0x202223, 0.82) else Color.rgba(0x202223, 0.97), Color.white(0.10), 1);
+        self.hit(.{ .rect = box, .id = idOf("search-box", ""), .action = null });
+        const cy = box.y + h / 2;
+        const cx = box.x + pad + d / 2;
+        self.dockButton(p, cx, cy, .{ .icon = .search, .tip = if (typed != null) "Close the search (Esc)" else "Search (Ctrl+F or /)", .action = .toggle_search }, typed != null, null);
+        const q = typed orelse return;
+        var right = box.x + box.w - pad;
+        if (q.len > 0) {
+            // Clear: a small round × at the right end.
+            const ccx = right - 14;
+            const id = idOf("search-clear", "");
+            const hv = self.hover(id);
+            p.circle(ccx, cy, 12, Color.white(0.05 + 0.08 * hv));
+            self.icons.draw(&self.fonts.alpha, p, .close, ccx, cy, 14, theme.dim.mix(theme.text, hv));
+            self.hit(.{ .rect = .{ .x = ccx - 14, .y = cy - 14, .w = 28, .h = 28 }, .id = id, .action = .clear_search, .tip = "Clear (Ctrl+U)", .round = true });
+            right = ccx - 14 - 8;
+            // How many match, faint, left of it.
+            const count = std.fmt.allocPrint(self.frame_arena.allocator(), "{d}", .{screen.found}) catch "";
+            const cw = self.fonts.width(count, sub_style, p.scale);
+            if (right - cw > cx + d) {
+                _ = self.fonts.drawText(p, count, sub_style, right - cw, centred(cy, 11), theme.faint, null);
+                right -= cw + 10;
+            }
+        }
+        const left = cx + d / 2 + 10;
+        const room_w = right - left;
+        if (room_w < 20) return;
+        if (q.len == 0) {
+            _ = self.fonts.drawText(p, screen.search_hint, body_style, left, centred(cy, 13), theme.faint, room_w);
+            p.box(.{ .x = left, .y = cy - 8, .w = 1.5, .h = 16 }, 0, .squircle, theme.accent);
+            return;
+        }
+        // Too long to fit: its end shows, where the typing is.
+        var shown = q;
+        while (shown.len > 0 and self.fonts.width(shown, body_style, p.scale) > room_w - 4) {
+            var cut: usize = 1;
+            while (cut < shown.len and (shown[cut] & 0xc0) == 0x80) cut += 1;
+            shown = shown[cut..];
+        }
+        _ = self.fonts.drawText(p, shown, body_style, left, centred(cy, 13), theme.text, null);
+        const caret_x = left + self.fonts.width(shown, body_style, p.scale) + 1;
+        p.box(.{ .x = caret_x, .y = cy - 8, .w = 1.5, .h = 16 }, 0, .squircle, theme.accent);
     }
 
     fn dockButton(self: *Ui, p: *gfx.Painter, cx: f32, cy: f32, b: Button, on: bool, letter: ?[]const u8) void {
@@ -789,8 +869,8 @@ pub const Ui = struct {
     fn drawSettings(self: *Ui, p: *gfx.Painter, screen: *const Screen, dock: Rect) void {
         const w: f32 = @min(336, self.w - 24);
         const row_h: f32 = 50;
-        const rows: f32 = 7;
-        const h: f32 = 12 + rows * row_h + 9;
+        const rows: f32 = 8;
+        const h: f32 = 12 + rows * row_h + 2 * 9;
         const box: Rect = .{ .x = dock.x + dock.w - w, .y = dock.y - 8 - h, .w = w, .h = h };
         p.shadow(box, 24, .squircle, 18, 12, Color.rgba(0x000000, 0.5));
         p.boxBorder(box, 24, .squircle, Color.hex(0x1c1e1f), Color.white(0.10), 1);
@@ -808,9 +888,10 @@ pub const Ui = struct {
             .{ .label = "Keep watched videos", .sub = "Then the file is deleted, the entry stays", .value = .{ .plain = "14 days" } },
             .{ .label = "Sponsor parts", .sub = "Marked as chapters, never cut", .value = .{ .plain = "Mark" } },
             .{ .label = "Links file", .sub = screen.links_path, .value = .{ .link = .open_links }, .words = "Open" },
+            .{ .label = "yt-dlp", .sub = screen.ytdlp_words, .value = if (screen.ytdlp_busy) .{ .plain = "…" } else .{ .link = .update_ytdlp }, .words = "Update" },
         };
         for (items, 0..) |item, i| {
-            if (i == 3) {
+            if (i == 3 or i == 7) {
                 p.box(.{ .x = box.x + 12, .y = y + 4, .w = w - 24, .h = 1 }, 0, .squircle, theme.line);
                 y += 9;
             }

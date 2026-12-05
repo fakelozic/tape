@@ -120,6 +120,21 @@ fn findYtdlp(home: []const u8) ?sys.Path {
     return spawn.onPath("yt-dlp");
 }
 
+/// uv, to update a yt-dlp it installed: `$TAPE_UV`, PATH, then where its installers and mise put it
+/// (desktop apps don't have those on PATH).
+pub fn findUv(home: []const u8) ?sys.Path {
+    if (sys.getenv("TAPE_UV")) |given| {
+        const p = sys.Path.from(given) catch return null;
+        return if (spawn.runnable(p.z())) p else null;
+    }
+    if (spawn.onPath("uv")) |p| return p;
+    for ([_][]const u8{ ".local/bin/uv", ".cargo/bin/uv", ".local/share/mise/installs/uv/latest/.mise-bins/uv", ".local/share/mise/shims/uv" }) |rel| {
+        const p = sys.Path.join(&.{ home, rel }) catch continue;
+        if (spawn.runnable(p.z())) return p;
+    }
+    return null;
+}
+
 fn findNode(home: []const u8) ?sys.Path {
     if (sys.getenv("TAPE_NODE")) |given| {
         const p = sys.Path.from(given) catch return null;

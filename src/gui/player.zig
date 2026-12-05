@@ -125,7 +125,7 @@ fn baseline(top: f32, size: f32) f32 {
 /// Words centred in a box: see fonts.centredBaseline.
 const centred = fonts_mod.centredBaseline;
 
-pub const Reply = enum { none, redraw, close, fullscreen, move };
+pub const Reply = enum { none, redraw, close, fullscreen, move, fit };
 
 pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, subtitles, fullscreen, panel, top };
 
@@ -569,6 +569,13 @@ pub const Player = struct {
         return v;
     }
 
+    /// The picture's shape as shown (its display aspect applied), once the video is loaded.
+    pub fn videoSize(self: *Player) ?[2]i64 {
+        const w = self.getInt("video-params/dw") orelse return null;
+        const h = self.getInt("video-params/dh") orelse return null;
+        return if (w > 0 and h > 0) .{ w, h } else null;
+    }
+
     fn getInt(self: *Player, name: [*:0]const u8) ?i64 {
         var v: i64 = 0;
         if (self.api.mpv_get_property(self.mpv, name, format_int64, &v) < 0) return null;
@@ -727,12 +734,12 @@ pub const Player = struct {
     }
 
     /// Frosted glass over the video in `r`.
-    fn glass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32) void {
+    fn glass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32, corner: gfx.Corner) void {
         if (self.texture != 0 and self.w > 0 and self.h > 0) {
             const uv = [4]f32{ r.x / self.w, r.y / self.h, (r.x + r.w) / self.w, (r.y + r.h) / self.h };
-            p.blur(self.texture, r, radius, uv, 4 + std.math.log2(@max(p.scale, 1)));
+            p.blur(self.texture, r, radius, corner, uv, 4 + std.math.log2(@max(p.scale, 1)));
         }
-        p.boxBorder(r, radius, .squircle, if (self.texture != 0) glass_tint else theme.glass_solid, glass_border, 1);
+        p.boxBorder(r, radius, corner, if (self.texture != 0) glass_tint else theme.glass_solid, glass_border, 1);
     }
 
     pub fn draw(self: *Player, p: *gfx.Painter, ic: *icons.Cache, w: f32, h: f32, now: u64, floating: bool) void {
@@ -787,7 +794,7 @@ pub const Player = struct {
             const cx = w / 2;
             const cy = h * 0.45;
             const r: Rect = .{ .x = cx - 37, .y = cy - 37, .w = 74, .h = 74 };
-            self.glass(p, r, 37);
+            self.glass(p, r, 37, .round);
             ic.draw(&self.fonts.alpha, p, self.flash_icon, cx, cy, 30, theme.text);
             p.opacity = 1;
             self.animating = true;
@@ -807,7 +814,7 @@ pub const Player = struct {
                 const b = self.fonts.width("Start over", st, p.scale);
                 const pw = 14 + a + 12 + b + 14;
                 const r: Rect = .{ .x = (w - pw) / 2, .y = if (narrow) 58 else 60, .w = pw, .h = pill_h };
-                self.glass(p, r, pill_h / 2);
+                self.glass(p, r, pill_h / 2, .squircle);
                 _ = self.fonts.drawText(p, words, st, r.x + 14, centred(r.y + pill_h / 2, st.size), theme.text, null);
                 const over: Rect = .{ .x = r.x + 14 + a + 6, .y = r.y, .w = b + 14, .h = pill_h };
                 _ = self.fonts.drawText(p, "Start over", st, over.x + 6, centred(r.y + pill_h / 2, st.size), if (self.hoverOn(.start_over)) theme.text else theme.accent, null);
@@ -823,7 +830,7 @@ pub const Player = struct {
         const back_words = "List";
         const bw = 14 + 18 + 6 + self.fonts.width(back_words, title_style, p.scale) + 16;
         const back: Rect = .{ .x = edge, .y = edge, .w = bw, .h = pill_h };
-        self.glass(p, back, pill_h / 2);
+        self.glass(p, back, pill_h / 2, .squircle);
         if (self.hoverOn(.back)) p.box(back, pill_h / 2, .squircle, Color.white(0.08));
         ic.draw(&self.fonts.alpha, p, .back, back.x + 14 + 9, back.y + pill_h / 2, 18, theme.text);
         _ = self.fonts.drawText(p, back_words, title_style, back.x + 14 + 18 + 6, centred(back.y + pill_h / 2, 13), theme.text, null);
@@ -833,7 +840,7 @@ pub const Player = struct {
             if (max_w > 60) {
                 const tw = @min(self.fonts.width(self.title, title_style, p.scale), max_w - 28);
                 const tr: Rect = .{ .x = back.x + back.w + 8, .y = edge, .w = tw + 28, .h = pill_h };
-                self.glass(p, tr, pill_h / 2);
+                self.glass(p, tr, pill_h / 2, .squircle);
                 _ = self.fonts.drawText(p, self.title, title_style, tr.x + 14, centred(tr.y + pill_h / 2, 13), theme.text, tw);
                 self.hit(tr, .top);
             }
@@ -841,7 +848,7 @@ pub const Player = struct {
 
         // The panel.
         const panel: Rect = .{ .x = edge, .y = h - edge - panel_h, .w = w - 2 * edge, .h = panel_h };
-        self.glass(p, panel, panel_radius);
+        self.glass(p, panel, panel_radius, .squircle);
         self.hit(panel, .panel);
         const inner_x = panel.x + 16;
         const inner_w = panel.w - 32;
@@ -945,7 +952,7 @@ pub const Player = struct {
             const ww = self.fonts.width(words, tip_style, p.scale) + 16;
             const bx = std.math.clamp(pt[0] - ww / 2, 8, w - ww - 8);
             const box: Rect = .{ .x = bx, .y = panel.y - 30, .w = ww, .h = 24 };
-            self.glass(p, box, 9);
+            self.glass(p, box, 9, .squircle);
             _ = self.fonts.drawText(p, words, tip_style, box.x + 8, centred(box.y + box.h / 2, 11.5), theme.text, null);
         };
     }
@@ -1108,6 +1115,7 @@ pub const Player = struct {
                     ks.Up => self.setVolume(self.volume + 5),
                     ks.Down => self.setVolume(self.volume - 5),
                     'f', ks.F11 => if (!k.repeat) return .fullscreen,
+                    't' => if (!k.repeat) return .fit,
                     'm' => if (!k.repeat) {
                         self.muted = !self.muted;
                         self.setFlag("mute", self.muted);
