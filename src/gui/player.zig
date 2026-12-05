@@ -228,6 +228,12 @@ pub const Player = struct {
             // or fullscreen). 16-bit integers keep the same precision and draw correctly
             // (tests/window/decoders.py checks it against ffmpeg's own picture).
             .{ "fbo-format", "rgba16" },
+            // Shrinking a video to the window: mpv's defaults (hermite, in linear light) turn thin
+            // dark text on light backgrounds pale grey and soft. In gamma light with catmull_rom
+            // it is as dark and sharp as ffmpeg's or VLC's bicubic (measured on a 2x shrink:
+            // darkest 5 % of text 189 -> 145, edge strength 22 -> 38; bicubic 152 and 41).
+            .{ "linear-downscaling", "no" },
+            .{ "dscale", "catmull_rom" },
             .{ "keep-open", "yes" },
             .{ "audio-client-name", "tape" },
             .{ "start", start_z.ptr },
