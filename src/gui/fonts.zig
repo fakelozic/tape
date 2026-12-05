@@ -13,6 +13,22 @@ const Atlas = atlas_mod.Atlas;
 // ---------------------------------------------------------------------------------------------
 // The C side.
 
+/// Inter's capital (and digit) height, in ems (its OS/2 table: 1490 of 2048).
+pub const cap_height: f32 = 0.7275;
+
+/// The baseline that puts the middle of capital letters and digits on `cy`. That is what looks
+/// centred in a pill or button; centring the font's whole height leaves room for descenders, so
+/// the words sit low (1.4 px at 13 px).
+pub fn centredBaseline(cy: f32, size: f32) f32 {
+    return cy + cap_height * size / 2;
+}
+
+/// The first baseline of two lines (sizes `a` and `b`, baselines `gap` apart) whose block, from the
+/// first line's capitals to the second line's baseline, is centred on `cy`.
+pub fn centredBaselines(cy: f32, a: f32, gap: f32) f32 {
+    return cy + (cap_height * a - gap) / 2;
+}
+
 const Blob = opaque {};
 const HbFace = opaque {};
 const HbFont = opaque {};
@@ -42,6 +58,7 @@ const HbApi = struct {
     hb_font_set_variations: *const fn (font: *HbFont, vars: [*]const Variation, len: c_uint) callconv(.c) void,
     hb_font_set_var_named_instance: *const fn (font: *HbFont, index: c_uint) callconv(.c) void,
     hb_font_get_h_extents: *const fn (font: *HbFont, out: *FontExtents) callconv(.c) c_int,
+    hb_ot_metrics_get_position: *const fn (font: *HbFont, metrics_tag: u32, position: *i32) callconv(.c) c_int,
     hb_font_get_nominal_glyph: *const fn (font: *HbFont, unicode: u32, glyph: *u32) callconv(.c) c_int,
     hb_buffer_create: *const fn () callconv(.c) *Buffer,
     hb_buffer_clear_contents: *const fn (buf: *Buffer) callconv(.c) void,
@@ -150,6 +167,9 @@ const Sized = struct {
     /// Pixels, physical.
     ascender: f32,
     descender: f32,
+    /// Glyphs are drawn this much taller (or shorter) so lowercase letters end on a whole pixel:
+    /// their tops crisp instead of a faint half row, as a desktop's light hinting does.
+    y_fit: f32 = 1,
 };
 
 const SizedKey = struct { chain: u8, face: u16, px64: u32 };
@@ -232,7 +252,9 @@ pub const Fonts = struct {
             .draw = draw,
             .paint = paint,
             .alpha = Atlas.init(gpa, 1024, .alpha) catch return why.fail(.library, "out of memory", .{}),
-            .colour = Atlas.init(gpa, 1024, .rgba) catch return why.fail(.library, "out of memory", .{}),
+            // Emoji only, and few: a quarter of the text atlas's area (1 MB, not 4), enough for
+            // ~600 at 1x; when full it is emptied and redrawn as needed.
+            .colour = Atlas.init(gpa, 512, .rgba) catch return why.fail(.library, "out of memory", .{}),
             .strings = .init(gpa),
         };
     }
@@ -354,12 +376,16 @@ pub const Fonts = struct {
         }
         var ext: FontExtents = .{ .ascender = 0, .descender = 0, .line_gap = 0 };
         _ = self.hb.hb_font_get_h_extents(font, &ext);
-        const s: Sized = .{
+        var s: Sized = .{
             .font = font,
             .color = f.color,
             .ascender = @as(f32, @floatFromInt(ext.ascender)) / 64,
             .descender = @as(f32, @floatFromInt(-ext.descender)) / 64,
         };
+        // Only the main face (Inter): others (Devanagari, CJK) have no x-height to fit.
+        var x_height: i32 = 0;
+        if (face_index == self.primaryFace(chain_index) and !f.color and self.hb.hb_ot_metrics_get_position(font, tag("xhgt"), &x_height) != 0)
+            s.y_fit = xHeightFit(@as(f32, @floatFromInt(x_height)) / 64);
         self.sized.put(self.gpa, key, s) catch {};
         return s;
     }
@@ -505,6 +531,14 @@ pub const Fonts = struct {
         return g;
     }
 
+    /// How much taller to draw glyphs so an x-height of `px` pixels becomes a whole number of
+    /// pixels (at most a tenth either way; 1 when there is none).
+    pub fn xHeightFit(px: f32) f32 {
+        if (!(px >= 3)) return 1;
+        const k = @round(px) / px;
+        return if (@abs(k - 1) <= 0.1) k else 1;
+    }
+
     fn rasterize(self: *Fonts, s: Sized, id: u32, sub: u8) ?Glyph {
         const r = self.raster;
         const dx: f32 = @as(f32, @floatFromInt(sub)) * 64.0 / 3.0;
@@ -513,7 +547,7 @@ pub const Fonts = struct {
             r.hb_raster_paint_glyph(self.paint, s.font, id);
             break :blk r.hb_raster_paint_render(self.paint);
         } else blk: {
-            r.hb_raster_draw_set_transform(self.draw, 1, 0, 0, 1, dx, 0);
+            r.hb_raster_draw_set_transform(self.draw, 1, 0, 0, s.y_fit, dx, 0);
             r.hb_raster_draw_glyph(self.draw, s.font, id);
             break :blk r.hb_raster_draw_render(self.draw);
         };
@@ -619,4 +653,14 @@ fn joins(c: u21) bool {
 /// Pictographs that should come from a colour face even when a text face has them.
 fn isEmoji(c: u21) bool {
     return (c >= 0x1F300 and c <= 0x1FAFF) or (c >= 0x2600 and c <= 0x27BF and c != 0x2713 and c != 0x2714) or (c >= 0x1F1E6 and c <= 0x1F1FF);
+}
+
+test "x-heights are fitted to whole pixels, gently" {
+    const t = std.testing;
+    try t.expectApproxEqAbs(@as(f32, 7.0), 7.1 * Fonts.xHeightFit(7.1), 0.001);
+    try t.expectApproxEqAbs(@as(f32, 7.0), 6.55 * Fonts.xHeightFit(6.55), 0.001);
+    try t.expectEqual(@as(f32, 1), Fonts.xHeightFit(0));
+    try t.expectEqual(@as(f32, 1), Fonts.xHeightFit(std.math.nan(f32)));
+    // Tiny text would change shape too much: left alone.
+    try t.expectEqual(@as(f32, 1), Fonts.xHeightFit(3.4));
 }

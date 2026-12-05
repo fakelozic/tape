@@ -28,7 +28,16 @@ pub const View = struct {
     warnings: []const []const u8 = &.{},
 
     pub fn video(self: *const View, row: *const Row) *Video {
-        return self.lib.find(&row.id).?;
+        return self.videoOf(row).?;
+    }
+
+    /// The row's record: where it was when the view was made (checked), or looked for.
+    pub fn videoOf(self: *const View, row: *const Row) ?*Video {
+        if (row.at < self.lib.videos.items.len) {
+            const v = &self.lib.videos.items[row.at];
+            if (std.mem.eql(u8, v.id, &row.id)) return v;
+        }
+        return self.lib.find(&row.id);
     }
 
     pub fn rowOf(self: *const View, id: youtube.Id) ?*Row {
@@ -40,6 +49,8 @@ pub const View = struct {
 pub const Row = struct {
     entry: *const links_mod.Entry,
     id: youtube.Id,
+    /// Where its record is in the view's library.
+    at: u32 = std.math.maxInt(u32),
     /// What ordering and grouping used.
     item: order.Item,
 };
@@ -98,12 +109,13 @@ pub fn refresh(arena: std.mem.Allocator, paths: *const config.Paths, now: i64) w
 pub fn makeView(arena: std.mem.Allocator, loaded: links_mod.Loaded, lib: Library, cleaned: []const library.Due) why.Error!View {
     var view: View = .{ .links = loaded, .lib = lib, .cleaned = cleaned, .rows = &.{}, .to_watch = 0 };
     var rows: std.ArrayList(Row) = .empty;
+    const at = view.lib.index(arena) catch return oom();
     // To watch, then Watched; each newest first (added, or watched), grouped as chosen.
     for (0..2) |pass| {
         var items: std.ArrayList(order.Item) = .empty;
         for (view.links.links.entries, 0..) |*e, i| {
             const id = e.id orelse continue;
-            const v = view.lib.find(&id) orelse continue;
+            const v = &view.lib.videos.items[at.get(id) orelse continue];
             const watched = v.watched != null;
             if (watched != (pass == 1)) continue;
             items.append(arena, .{ .when = if (watched) v.watched else v.added, .line = e.line, .channel = v.channel, .index = i }) catch return oom();
@@ -111,7 +123,7 @@ pub fn makeView(arena: std.mem.Allocator, loaded: links_mod.Loaded, lib: Library
         order.arrange(items.items, view.lib.group);
         for (items.items) |it| {
             const e = &view.links.links.entries[it.index];
-            rows.append(arena, .{ .entry = e, .id = e.id.?, .item = it }) catch return oom();
+            rows.append(arena, .{ .entry = e, .id = e.id.?, .at = at.get(e.id.?).?, .item = it }) catch return oom();
         }
         if (pass == 0) view.to_watch = rows.items.len;
     }
@@ -160,7 +172,7 @@ pub fn applyDetails(v: *Video, fetched: ytdlp.Fetched, now: i64) void {
 pub fn missingDetails(arena: std.mem.Allocator, view: *const View, now: i64, force: bool) []youtube.Id {
     var ids: std.ArrayList(youtube.Id) = .empty;
     for (view.rows) |r| {
-        const v = view.lib.find(&r.id) orelse continue;
+        const v = view.videoOf(&r) orelse continue;
         const wanted = if (force) (!v.hasDetails() or v.problem != null) else v.needsDetails(now);
         if (wanted) ids.append(arena, r.id) catch {};
     }
@@ -222,6 +234,9 @@ pub fn recordDownload(arena: std.mem.Allocator, paths: *const config.Paths, id: 
             v.size = stat.size;
             v.partial = null;
             v.deleted = null;
+            // Downloaded again after the 14-day rule deleted it: it is to watch again (as the
+            // window's "Download again" does), not due for deleting at once.
+            v.watched = null;
             try lib.save(state_file.slice());
             return .{ .done = stat.size };
         },

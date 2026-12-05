@@ -204,11 +204,16 @@ pub const Problem = struct {
 };
 
 // Not "Errno": the disk's errors carry one too ("[Errno 28] No space left on device").
+// Matched ignoring case ("Connection reset", "connection refused").
 const network_signs = [_][]const u8{
-    "Unable to download", "timed out",                 "Temporary failure", "Network is unreachable",
-    "Network is down",    "No route to host",          "Connection",        "HTTP Error 5",
-    "HTTP Error 429",     "Name or service not known", "Remote end closed", "IncompleteRead",
+    "Unable to download",        "timed out",         "Temporary failure", "Network is unreachable",
+    "Network is down",           "No route to host",  "Connection",        "HTTP Error 5",
+    "Name or service not known", "Remote end closed", "IncompleteRead",
 };
+
+/// YouTube refusing for now (too many requests, a bot check, a 403 on a stream's address):
+/// its own words are kept, and it is asked again later.
+const refused_for_now_signs = [_][]const u8{ "HTTP Error 429", "HTTP Error 403", "try again later", "not a bot", "rate-limited", "rate limited" };
 
 /// This computer's side, checked before the network: these are not "can't reach YouTube".
 const disk_full_signs = [_][]const u8{ "No space left on device", "Errno 28]", "Disk quota exceeded" };
@@ -236,7 +241,10 @@ pub fn problemFrom(stderr: []const u8) ?Problem {
     for (disk_signs) |sign| if (std.mem.find(u8, text, sign) != null) {
         return .{ .text = text, .transient = false };
     };
-    for (network_signs) |sign| if (std.mem.find(u8, text, sign) != null) {
+    for (refused_for_now_signs) |sign| if (std.ascii.findIgnoreCase(text, sign) != null) {
+        return .{ .text = text, .transient = true };
+    };
+    for (network_signs) |sign| if (std.ascii.findIgnoreCase(text, sign) != null) {
         return .{ .text = "Can't reach YouTube. Check the connection and try again.", .transient = true };
     };
     return .{ .text = text, .transient = false };
@@ -404,7 +412,7 @@ const most_at_once = 4;
 const details_timeout_ns = 90 * std.time.ns_per_s;
 
 /// Asks for the details of every id, `most_at_once` at a time. `sink.got(index, fetched)` is
-/// called as each finishes. Returns error.Interrupted if a signal came on `stop_fd`; every
+/// called as each finishes, and `sink.idle()` (if it has one) at least twice a second. Returns error.Interrupted if a signal came on `stop_fd`; every
 /// child is stopped and reaped before returning, either way.
 pub fn fetchDetails(arena: std.mem.Allocator, tools: *const config.Tools, ids: []const youtube.Id, stop_fd: sys.fd_t, sink: anytype) !void {
     const Slot = struct { child: Child, index: usize, out: std.ArrayList(u8) = .empty, err: std.ArrayList(u8) = .empty };
@@ -464,6 +472,7 @@ pub fn fetchDetails(arena: std.mem.Allocator, tools: *const config.Tools, ids: [
             slot.* = null;
             running -= 1;
         }
+        if (@hasDecl(@TypeOf(sink.*), "idle")) sink.idle();
     }
 }
 
@@ -673,6 +682,15 @@ test "errors read plainly, and the network is told apart" {
     try testing.expect(std.mem.find(u8, denied.text, "Permission denied") != null and !denied.transient);
     try testing.expect(problemFrom("ERROR: [Errno 113] No route to host").?.transient);
     try testing.expect(problemFrom("ERROR: [youtube] Mq7_Tz2-Lw4: Unable to download API page: <urlopen error [Errno -3] Temporary failure in name resolution>").?.transient);
+    try testing.expect(problemFrom("ERROR: unable to download video data: <urlopen error [Errno 111] connection refused>").?.transient);
+    // YouTube refusing for now keeps its words, and is asked again.
+    const bot = problemFrom("ERROR: [youtube] Mq7_Tz2-Lw4: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.").?;
+    try testing.expect(bot.transient and std.mem.startsWith(u8, bot.text, "Sign in to confirm"));
+    try testing.expect(problemFrom("ERROR: unable to download video data: HTTP Error 403: Forbidden").?.transient);
+    const busy = problemFrom("ERROR: [youtube] Mq7_Tz2-Lw4: Unable to download API page: HTTP Error 429: Too Many Requests").?;
+    try testing.expect(busy.transient and std.mem.find(u8, busy.text, "Too Many Requests") != null);
+    try testing.expect(problemFrom("ERROR: [youtube] Mq7_Tz2-Lw4: The page needs to be reloaded. Try again later.").?.transient);
+    try testing.expect(!problemFrom("ERROR: [youtube] Mq7_Tz2-Lw4: Private video. Sign in if you've been granted access").?.transient);
     try testing.expect(problemFrom("WARNING: only a warning\n") == null);
     try testing.expect(problemFrom("") == null);
 }

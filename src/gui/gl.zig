@@ -45,6 +45,11 @@ pub const COLOR_ATTACHMENT0: Enum = 0x8CE0;
 pub const FRAMEBUFFER_COMPLETE: Enum = 0x8CD5;
 pub const RENDERBUFFER: Enum = 0x8D41;
 pub const MAX_TEXTURE_SIZE: Enum = 0x0D33;
+pub const VENDOR: Enum = 0x1F00;
+pub const RENDERER: Enum = 0x1F01;
+pub const VERSION: Enum = 0x1F02;
+pub const PROGRAM_BINARY_LENGTH: Enum = 0x8741;
+pub const PROGRAM_BINARY_RETRIEVABLE_HINT: Enum = 0x8257;
 
 pub const Api = struct {
     glCreateShader: *const fn (kind: Enum) callconv(.c) Uint,
@@ -57,6 +62,12 @@ pub const Api = struct {
     glAttachShader: *const fn (program: Uint, shader: Uint) callconv(.c) void,
     glBindAttribLocation: *const fn (program: Uint, index: Uint, name: [*:0]const u8) callconv(.c) void,
     glLinkProgram: *const fn (program: Uint) callconv(.c) void,
+    glReleaseShaderCompiler: *const fn () callconv(.c) void,
+    glDeleteProgram: *const fn (program: Uint) callconv(.c) void,
+    glProgramParameteri: *const fn (program: Uint, name: Enum, value: Int) callconv(.c) void,
+    glGetProgramBinary: *const fn (program: Uint, size: Sizei, len: ?*Sizei, format: *Enum, out: *anyopaque) callconv(.c) void,
+    glProgramBinary: *const fn (program: Uint, format: Enum, binary: *const anyopaque, len: Sizei) callconv(.c) void,
+    glGetString: *const fn (name: Enum) callconv(.c) ?[*:0]const u8,
     glGetProgramiv: *const fn (program: Uint, name: Enum, out: *Int) callconv(.c) void,
     glGetProgramInfoLog: *const fn (program: Uint, size: Sizei, len: ?*Sizei, log: [*]u8) callconv(.c) void,
     glUseProgram: *const fn (program: Uint) callconv(.c) void,

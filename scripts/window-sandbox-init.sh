@@ -28,11 +28,18 @@ sleep 1
 wireplumber -p policy > /out/wireplumber.log 2>&1 &
 sleep 1
 pipewire-pulse > /out/pipewire-pulse.log 2>&1 &
-mutter --headless --wayland --no-x11 --wayland-display tape-mutter --virtual-monitor "$TAPE_SCREEN" > /out/mutter.log 2>&1 &
+if [ "${TAPE_COMPOSITOR:-mutter}" = kwin ]; then
+  # KWin's blur, for checking the frosted glass. Its screenshot service answers anyone here.
+  export KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1
+  kwin_wayland --virtual --socket tape-mutter --width "${TAPE_SCREEN%x*}" --height "${TAPE_SCREEN#*x}" \
+    --no-lockscreen --no-global-shortcuts --no-kactivities > /out/kwin.log 2>&1 &
+else
+  mutter --headless --wayland --no-x11 --wayland-display tape-mutter --virtual-monitor "$TAPE_SCREEN" > /out/mutter.log 2>&1 &
+fi
 tries=0
 until [ -S "$XDG_RUNTIME_DIR/tape-mutter" ]; do
   tries=$((tries + 1))
-  [ "$tries" -lt 100 ] || { echo "the private compositor did not start" >&2; cat /out/mutter.log >&2; exit 1; }
+  [ "$tries" -lt 100 ] || { echo "the private compositor did not start" >&2; cat /out/mutter.log /out/kwin.log >&2 2>/dev/null; exit 1; }
   sleep 0.2
 done
 sleep 1

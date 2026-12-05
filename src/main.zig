@@ -67,10 +67,32 @@ fn window(stop: sys.fd_t) u8 {
         log.start(.window, log.newRun(&run_buf), paths.logs.slice(), paths.home.slice());
         log.note("app.start", "tape window");
     } else |_| {}
-    const code = app.run(std.heap.c_allocator, stop) catch |e| return fail(e);
+    const only_nvidia = @import("gui/egl.zig").preferNvidia();
+    const code = app.run(std.heap.c_allocator, stop) catch |e| {
+        if (only_nvidia and why.last.kind == .library) return againWithAllVendors(e);
+        return fail(e);
+    };
     log.notef("app.end", "code={d}", .{code});
     log.flush();
     return code;
+}
+
+/// `tape window` again, as a new program in this process, with every EGL vendor (see
+/// egl.preferNvidia): glvnd reads its choice once, when it starts.
+fn againWithAllVendors(e: why.Error) u8 {
+    log.warnf("egl.fallback", "NVIDIA's EGL alone didn't work ({f}); starting again with every vendor", .{&why.last});
+    log.flush();
+    var env: [512:null]?[*:0]const u8 = @splat(null);
+    var n: usize = 0;
+    for (sys.environ) |maybe| {
+        if (n == env.len - 1) break;
+        env[n] = maybe orelse continue;
+        n += 1;
+    }
+    env[n] = "TAPE_EGL_ALL=1";
+    const argv = [_:null]?[*:0]const u8{ "tape", "window" };
+    _ = std.os.linux.execve("/proc/self/exe", &argv, &env);
+    return fail(e);
 }
 
 /// `tape preview OUT.png [WxH] [SCALE] [SCENE]`: the window's look, drawn off screen (not in the
@@ -122,12 +144,17 @@ test {
     _ = @import("sync.zig");
     _ = @import("private_file.zig");
     _ = @import("spawn.zig");
+    _ = @import("scope.zig");
     _ = @import("signals.zig");
     _ = @import("log.zig");
     _ = @import("log/record.zig");
     _ = @import("log/files.zig");
     _ = @import("log/limit.zig");
     _ = @import("gui/atlas.zig");
+    _ = @import("gui/gfx.zig");
+    _ = @import("gui/thumbs.zig");
+    _ = @import("gui/window.zig");
+    _ = @import("gui/fonts.zig");
     _ = @import("gui/icons.zig");
     _ = @import("gui/png.zig");
     _ = @import("gui/player.zig");

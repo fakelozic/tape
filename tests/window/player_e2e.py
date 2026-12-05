@@ -15,6 +15,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(__file__))
 import desk  # noqa: E402  (refuses to run outside the sandbox)
+import look  # noqa: E402
 import world  # noqa: E402
 from world import FILM, SONG  # noqa: E402
 
@@ -32,6 +33,12 @@ def check(name, ok, detail=""):
             desk.save_png(d.shot(), f"{OUT}/player-fail-{len(results):02d}.png")
         except Exception as e:  # noqa: BLE001
             print("  (no picture:", e, ")")
+        # What tape said, as the world is gone after the run.
+        for src in [world.ROOT / "window.out", *(world.HOME / ".local/state/tape/logs").glob("*.log")]:
+            try:
+                shutil.copy(src, f"{OUT}/player-fail-{len(results):02d}-{src.name}")
+            except OSError:
+                pass
 
 
 def wait_for(test, timeout=8.0, step=0.05):
@@ -232,9 +239,13 @@ wait_for(lambda: player()["paused"], 2)
 pos = player()["time"]
 d.key(1)
 check("Esc goes back to the list", wait_for(lambda: player() is None and find("paste"), 4))
+# libmpv and the ~70 libraries it brings are let go while the list shows (loaded again to play).
+check("…and libmpv is let go", wait_for(lambda: "libmpv" not in open(f"/proc/{p.pid}/maps").read(), 4))
 check("the place is saved", wait_for(lambda: abs(video(SONG).get("position", 0) - pos) < 1.5, 3), (pos, video(SONG).get("position")))
 check("the row says where it carries on from", wait_for(lambda: find("play", SONG)))
+check("the volume is written down", abs(world.state().get("volume", 100) - 95) < 0.6, world.state().get("volume"))
 check("subtitles stay on for the next video", click("play", FILM) and wait_for(lambda: player() and player()["loaded"] and player()["subs_on"], 10))
+check("…and so does the volume", abs(player()["volume"] - 95) < 0.6, player()["volume"])
 check("a video never played starts at the beginning", player()["time"] < 3, player()["time"])
 wake_controls()
 check("‹ List goes back", click("player_back") and wait_for(lambda: player() is None, 4))
@@ -242,6 +253,13 @@ check("‹ List goes back", click("player_back") and wait_for(lambda: player() i
 # --- Start over.
 check("playing again", click("play", SONG) and wait_for(lambda: player() and player()["loaded"], 10))
 check("…offers to start over", wait_for(lambda: find("player_start_over"), 3))
+wake_controls()
+time.sleep(0.4)
+shot = d.shot()
+off = look.text_offset(shot, origin(), find("player_start_over"), fx=(0.1, 0.85))
+check("Start over is centred in its pill", look.centred(off), off)
+off = look.text_offset(shot, origin(), find("player_back"), fx=(0.48, 0.8))
+check("‹ List is centred in its pill", look.centred(off), off)
 check("Start over goes to the beginning", click("player_start_over") and wait_for(lambda: player()["time"] < 3, 3), player()["time"])
 
 # --- The end: moved to Watched, with undo.
@@ -261,6 +279,16 @@ ctrl(16)  # Ctrl+Q
 code = p.wait(10)
 check("Ctrl+Q while playing closes cleanly", code == 0, code)
 check("…and keeps the place", video(FILM).get("position", 0) > 1.5, video(FILM).get("position"))
+check("…and the volume", abs(world.state().get("volume", 100) - 95) < 0.6, world.state().get("volume"))
+
+# --- The volume outlives tape.
+HITS.unlink(missing_ok=True)
+p = start()
+check("after a restart, the player opens at the volume left",
+      click("play", FILM) and wait_for(lambda: player() and player()["loaded"], 10) and abs(player()["volume"] - 95) < 0.6,
+      (player() or {}).get("volume"))
+ctrl(16)
+check("…and closes cleanly", p.wait(10) == 0)
 errors = [e for e in world.log_events() if e["level"] == "error"]
 check("nothing was logged as an error", not errors, errors[:3])
 

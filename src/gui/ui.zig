@@ -53,6 +53,9 @@ fn baseline(top: f32, size: f32) f32 {
     return top + size * 0.97;
 }
 
+/// Words centred in a box: see fonts.centredBaseline.
+const centred = fonts_mod.centredBaseline;
+
 // ---------------------------------------------------------------------------------------------
 // What the app shows.
 
@@ -187,7 +190,10 @@ pub const Ui = struct {
     last_frame: u64 = 0,
     /// When the pointer came to rest on `hot`, for tooltips.
     hot_since: u64 = 0,
-    tip_shown: ?struct { id: u64, rect: Rect, words: []const u8 } = null,
+    /// The button whose tooltip is up (so its time isn't waited for again).
+    tip_shown: ?u64 = null,
+    /// When the last frame asked to be drawn again, without animating till then.
+    wake_at: ?u64 = null,
     /// Words of the frame, freed each frame.
     frame_arena: std.heap.ArenaAllocator,
     press_at: ?[2]f32 = null,
@@ -226,6 +232,17 @@ pub const Ui = struct {
         return self.fade(id ^ 0x9e3779b97f4a7c15, if (self.hot == id) 1 else 0, 60);
     }
 
+    /// Asks for a frame at `t` (monotonic ns): something changes then without moving before.
+    fn wakeAt(self: *Ui, t: u64) void {
+        self.wake_at = if (self.wake_at) |w| @min(w, t) else t;
+    }
+
+    /// Whether the last frame drew `id`'s row (even in part).
+    pub fn shows(self: *const Ui, id: youtube.Id) bool {
+        for (self.row_rects.items) |rr| if (std.mem.eql(u8, &rr.id, &id)) return true;
+        return false;
+    }
+
     fn hit(self: *Ui, h: Hit) void {
         self.hits.append(self.gpa, h) catch {};
     }
@@ -243,7 +260,10 @@ pub const Ui = struct {
         move_window: bool = false,
         /// A double click on nothing: maximize or restore.
         maximize: bool = false,
-        cursor_pointer: bool = false,
+        /// The hand over something to press, the arrow elsewhere; null leaves it as it is (a
+        /// wheel click or a press doesn't change what is under the pointer, and changing the
+        /// cursor for nothing can cost the compositor a frame).
+        cursor_pointer: ?bool = null,
         redraw: bool = false,
     };
 
@@ -431,6 +451,7 @@ pub const Ui = struct {
         self.now = now;
         if (self.last_frame == 0) self.last_frame = now;
         self.animating = false;
+        self.wake_at = null;
         self.hits.clearRetainingCapacity();
         self.row_rects.clearRetainingCapacity();
         self.w = w;
@@ -638,13 +659,14 @@ pub const Ui = struct {
             const lw = self.fonts.width(row.length, badge_style, p.scale);
             const badge: Rect = .{ .x = r.x + r.w - 5 - lw - 10, .y = r.y + r.h - 5 - 16, .w = lw + 10, .h = 16 };
             p.box(badge, 7, .squircle, Color.rgba(0x000000, 0.72));
-            _ = self.fonts.drawText(p, row.length, badge_style, badge.x + 5, baseline(badge.y + 1.6, badge_style.size), theme.text, null);
+            _ = self.fonts.drawText(p, row.length, badge_style, badge.x + 5, centred(badge.y + badge.h / 2, badge_style.size), theme.text, null);
         }
         if (row.resume_at) |f| if (f > 0) {
-            p.pushClip(r);
+            // The line follows the thumbnail's rounded bottom: the thumbnail's own shape, seen
+            // through a clip the size of the line.
+            p.pushClip(.{ .x = r.x, .y = r.y + r.h - 3, .w = r.w * @min(1, f), .h = 3 });
             defer p.popClip();
-            // The line follows the thumbnail's rounded bottom: clip to the rounded box.
-            p.box(.{ .x = r.x, .y = r.y + r.h - 3, .w = r.w * @min(1, f), .h = 3 }, 0, .squircle, theme.accent);
+            p.box(r, 16, .squircle, theme.accent);
         };
     }
 
@@ -700,7 +722,7 @@ pub const Ui = struct {
             const id = idOf("menu", &row.id) ^ (i + 1);
             const hv = self.hover(id);
             if (hv > 0) p.box(ir, 12, .squircle, theme.accent.alpha(hv));
-            _ = self.fonts.drawText(p, item.words, body_style, ir.x + 10, baseline(ir.y + 7.5, 13), theme.text.mix(theme.ink, hv), ir.w - 20);
+            _ = self.fonts.drawText(p, item.words, body_style, ir.x + 10, centred(ir.y + ir.h / 2, 13), theme.text.mix(theme.ink, hv), ir.w - 20);
             self.hit(.{ .rect = ir, .id = id, .action = item.action });
             iy += 31;
         }
@@ -753,7 +775,7 @@ pub const Ui = struct {
             } else p.circle(cx, cy, r, theme.accent.mix(Color.hex(0xa3c47f), hv * 0.5));
             const style: Style = .{ .size = 14, .weight = .bold };
             const lw = self.fonts.width(l, style, p.scale);
-            _ = self.fonts.drawText(p, l, style, cx - lw / 2, cy + 5, if (half) theme.accent else theme.ink, null);
+            _ = self.fonts.drawText(p, l, style, cx - lw / 2, centred(cy, style.size), if (half) theme.accent else theme.ink, null);
         } else if (on) {
             p.circle(cx, cy, r, if (b.action == .toggle_settings) Color.white(0.12 + 0.04 * hv) else theme.accent);
             self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18, if (b.action == .toggle_settings) theme.text else theme.ink);
@@ -803,18 +825,20 @@ pub const Ui = struct {
             switch (item.value) {
                 .plain => |words| {
                     value_w = self.fonts.width(words, bold_body, p.scale);
-                    _ = self.fonts.drawText(p, words, bold_body, ir.x + ir.w - 10 - value_w, baseline(ir.y + 17, 13), theme.text, null);
+                    _ = self.fonts.drawText(p, words, bold_body, ir.x + ir.w - 10 - value_w, centred(ir.y + ir.h / 2, 13), theme.text, null);
                 },
                 .link => |a| {
                     value_w = self.fonts.width(item.words, bold_body, p.scale);
-                    _ = self.fonts.drawText(p, item.words, bold_body, ir.x + ir.w - 10 - value_w, baseline(ir.y + 17, 13), theme.accent, null);
+                    _ = self.fonts.drawText(p, item.words, bold_body, ir.x + ir.w - 10 - value_w, centred(ir.y + ir.h / 2, 13), theme.accent, null);
                     self.hit(.{ .rect = ir, .id = id, .action = a });
                 },
                 .group => value_w = self.drawSegments(p, screen.group, ir.x + ir.w - 10, ir.y + ir.h / 2),
             }
             const lw = ir.w - 20 - value_w - 10;
-            _ = self.fonts.drawText(p, item.label, body_style, ir.x + 10, baseline(ir.y + 8, 13), theme.text, lw);
-            _ = self.fonts.drawText(p, item.sub, sub_style, ir.x + 10, baseline(ir.y + 8 + 16 + 2, 11), theme.faint, lw);
+            // Label over its explanation, the pair centred on the row.
+            const first = fonts_mod.centredBaselines(ir.y + ir.h / 2, 13, 16);
+            _ = self.fonts.drawText(p, item.label, body_style, ir.x + 10, first, theme.text, lw);
+            _ = self.fonts.drawText(p, item.sub, sub_style, ir.x + 10, first + 16, theme.faint, lw);
             y += row_h;
         }
     }
@@ -841,7 +865,7 @@ pub const Ui = struct {
             if (on) {
                 p.box(r, 9, .squircle, theme.accent);
             } else if (hv > 0) p.box(r, 9, .squircle, Color.white(0.06 * hv));
-            _ = self.fonts.drawText(p, word, style, r.x + 9, baseline(r.y + 4, 12), if (on) theme.ink else theme.dim, null);
+            _ = self.fonts.drawText(p, word, style, r.x + 9, centred(r.y + r.h / 2, 12), if (on) theme.ink else theme.dim, null);
             self.hit(.{ .rect = r, .id = id, .action = .{ .group = g } });
             x += widths[i] + 2;
         }
@@ -852,8 +876,10 @@ pub const Ui = struct {
         const age = self.now -| t.since;
         const life: u64 = (if (t.undo) @as(u64, 6000) else 3500) * std.time.ns_per_ms;
         if (age > life) return;
-        self.animating = true;
-        // In over 150 ms, out over the last 300.
+        // In over 150 ms, out over the last 300; still between, so drawn again only when the
+        // fading out starts.
+        const out_at = life - 300 * std.time.ns_per_ms;
+        if (age < 150 * std.time.ns_per_ms or age >= out_at) self.animating = true else self.wakeAt(t.since + out_at);
         const in = @min(1, @as(f32, @floatFromInt(age)) / (150 * std.time.ns_per_ms));
         const out = @min(1, @as(f32, @floatFromInt(life - age)) / (300 * std.time.ns_per_ms));
         const a = @min(in, out);
@@ -885,23 +911,24 @@ pub const Ui = struct {
         defer p.opacity = saved;
         p.shadow(box, 18, .squircle, 16, 10, Color.rgba(0x000000, 0.4));
         p.boxBorder(box, 18, .squircle, Color.rgba(0x1e2021, 0.95), theme.line, 1);
-        _ = self.fonts.drawText(p, first, body_style, box.x + 14, baseline(box.y + 10, 13), theme.text, max_words);
-        if (second.len > 0) _ = self.fonts.drawText(p, second, body_style, box.x + 14, baseline(box.y + 30, 13), theme.text, max_words);
+        const line1 = if (second.len == 0) centred(box.y + h / 2, 13) else fonts_mod.centredBaselines(box.y + h / 2, 13, 20);
+        _ = self.fonts.drawText(p, first, body_style, box.x + 14, line1, theme.text, max_words);
+        if (second.len > 0) _ = self.fonts.drawText(p, second, body_style, box.x + 14, line1 + 20, theme.text, max_words);
         if (t.undo) {
             const ux = box.x + box.w - 14 - (undo_w - 14);
             const id = idOf("undo", "");
             const hv = self.hover(id);
-            _ = self.fonts.drawText(p, "Undo", bold_body, ux, baseline(box.y + h / 2 - 8, 13), theme.accent.mix(Color.hex(0xb5d88f), hv), null);
+            _ = self.fonts.drawText(p, "Undo", bold_body, ux, centred(box.y + h / 2, 13), theme.accent.mix(Color.hex(0xb5d88f), hv), null);
             self.hit(.{ .rect = .{ .x = ux - 8, .y = box.y, .w = undo_w + 2, .h = h }, .id = id, .action = .undo });
         }
     }
 
     fn drawTip(self: *Ui, p: *gfx.Painter) void {
         if (self.hot == 0 or self.pressed != 0) return;
+        // The same one tipDeadline waits for: a place can be hit twice, once without words.
         const h = for (self.hits.items) |*hh| {
-            if (hh.id == self.hot) break hh;
+            if (hh.id == self.hot and hh.tip.len > 0) break hh;
         } else return;
-        if (h.tip.len == 0) return;
         if (self.now < self.hot_since + 650 * std.time.ns_per_ms) return;
         const words = h.tip;
         const style: Style = .{ .size = 12 };
@@ -916,6 +943,7 @@ pub const Ui = struct {
         const box: Rect = .{ .x = x, .y = y, .w = bw, .h = bh };
         p.shadow(box, 12, .squircle, 10, 6, Color.rgba(0x000000, 0.35));
         p.boxBorder(box, 12, .squircle, Color.rgba(0x26292a, 0.97), Color.white(0.09), 1);
-        _ = self.fonts.drawText(p, words, style, box.x + 10, baseline(box.y + 6.5, 12), theme.text, tw);
+        _ = self.fonts.drawText(p, words, style, box.x + 10, centred(box.y + box.h / 2, 12), theme.text, tw);
+        self.tip_shown = self.hot;
     }
 };

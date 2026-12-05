@@ -4,6 +4,42 @@
 const std = @import("std");
 const load = @import("load.zig");
 const why = @import("../why.zig");
+const log = @import("../log.zig");
+const sys = @import("../sys.zig");
+
+/// Where distributions put NVIDIA's EGL vendor file (glvnd's own two folders).
+const nvidia_vendor_files = [_][*:0]const u8{
+    "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+    "/etc/glvnd/egl_vendor.d/10_nvidia.json",
+};
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// glvnd loads every EGL vendor's library when it starts, and Mesa's brings its gallium driver
+/// and LLVM along: ~30 MB that tape, drawing with NVIDIA's, never uses. So with NVIDIA's driver
+/// running, `tape window` names NVIDIA's alone, before EGL is loaded. True when it did: if the
+/// window then can't be made (a laptop's desktop on its other GPU), tape starts again with all of
+/// them (`TAPE_EGL_ALL`). Nothing is changed when the person chose vendors themselves.
+/// `TAPE_EGL_ONLY`: a vendor file to use instead (for the tests).
+pub fn preferNvidia() bool {
+    if (sys.getenv("__EGL_VENDOR_LIBRARY_FILENAMES") != null or sys.getenv("__EGL_VENDOR_LIBRARY_DIRS") != null) return false;
+    // A handed-over Wayland socket can't be used by a second start.
+    if (sys.getenv("TAPE_EGL_ALL") != null or sys.getenv("WAYLAND_SOCKET") != null) return false;
+    var given: sys.Path = undefined;
+    const file: [*:0]const u8 = if (sys.getenv("TAPE_EGL_ONLY")) |g| blk: {
+        given = sys.Path.from(g) catch return false;
+        break :blk given.z();
+    } else blk: {
+        _ = sys.stat("/dev/nvidiactl", true) catch return false;
+        for (nvidia_vendor_files) |f| if (sys.stat(f, true)) |_| break :blk f else |_| {};
+        return false;
+    };
+    // libc's environment: the one glvnd reads. tape's own (`sys.environ`, for its helpers) is
+    // left as it was.
+    if (setenv("__EGL_VENDOR_LIBRARY_FILENAMES", file, 1) != 0) return false;
+    log.notef("egl.vendor", "{s} alone", .{file});
+    return true;
+}
 
 pub const Display = ?*anyopaque;
 pub const Config = ?*anyopaque;
@@ -18,6 +54,9 @@ const RED_SIZE: i32 = 0x3024;
 const GREEN_SIZE: i32 = 0x3023;
 const BLUE_SIZE: i32 = 0x3022;
 const ALPHA_SIZE: i32 = 0x3021;
+const DEPTH_SIZE: i32 = 0x3025;
+const STENCIL_SIZE: i32 = 0x3026;
+const SAMPLES: i32 = 0x3031;
 const SURFACE_TYPE: i32 = 0x3033;
 const WINDOW_BIT: i32 = 0x0004;
 const PBUFFER_BIT: i32 = 0x0001;
@@ -77,6 +116,10 @@ pub const Gpu = struct {
             ALPHA_SIZE,      8,
             SURFACE_TYPE,    if (window) WINDOW_BIT else PBUFFER_BIT,
             RENDERABLE_TYPE, OPENGL_ES3_BIT,
+            // 2D only: no depth, stencil or multisampled buffers (each as big as the window).
+            DEPTH_SIZE,      0,
+            STENCIL_SIZE,    0,
+            SAMPLES,         0,
             NONE,
         };
         var configs: [64]Config = undefined;
@@ -95,6 +138,13 @@ pub const Gpu = struct {
                 break;
             }
         }
+        var depth: i32 = 0;
+        var stencil: i32 = 0;
+        var samples: i32 = 0;
+        _ = egl.eglGetConfigAttrib(display, config, DEPTH_SIZE, &depth);
+        _ = egl.eglGetConfigAttrib(display, config, STENCIL_SIZE, &stencil);
+        _ = egl.eglGetConfigAttrib(display, config, SAMPLES, &samples);
+        log.eventf("egl.config", "depth={d} stencil={d} samples={d}", .{ depth, stencil, samples });
         const context_attribs = [_]i32{ CONTEXT_MAJOR_VERSION, 3, NONE };
         const context = egl.eglCreateContext(display, config, null, &context_attribs) orelse
             return why.fail(.library, "EGL can't make an OpenGL ES 3 context (0x{x})", .{egl.eglGetError()});

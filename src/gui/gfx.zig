@@ -8,6 +8,9 @@
 const std = @import("std");
 const gl = @import("gl.zig");
 const why = @import("../why.zig");
+const sys = @import("../sys.zig");
+const log = @import("../log.zig");
+const private_file = @import("../private_file.zig");
 
 pub const Color = struct {
     r: f32,
@@ -150,9 +153,11 @@ const fragment_source =
     \\out vec4 frag;
     \\// Distance to the edge of a box with corners of radius r: round (e = 2) or squircle (e = 4).
     \\float box(vec2 p, vec2 b, float r, float e) {
-    \\    r = min(r, min(b.x, b.y));
+    \\    // Never 0: n * r below must still give the distance outside a square corner (0 there
+    \\    // half-painted a pixel all round square boxes).
+    \\    r = max(min(r, min(b.x, b.y)), 1e-3);
     \\    vec2 q = abs(p) - b + r;
-    \\    vec2 m = max(q, 0.0) / max(r, 1e-3);
+    \\    vec2 m = max(q, 0.0) / r;
     \\    float n = e > 3.0 ? pow(pow(m.x, 4.0) + pow(m.y, 4.0), 0.25) : length(m);
     \\    return n * r + min(max(q.x, q.y), 0.0) - r;
     \\}
@@ -211,24 +216,13 @@ pub const Renderer = struct {
     /// A 1×1 white texture, bound when a batch needs none.
     blank: gl.Uint,
 
-    pub fn init() why.Error!Renderer {
+    /// `cache`: a file to keep the drawing program in, compiled, for the next start. NVIDIA's
+    /// shader compiler takes ~33 MB once woken, and keeps them; a program loaded whole never
+    /// wakes it.
+    pub fn init(cache: ?[]const u8) why.Error!Renderer {
         const api = try gl.Lib.get();
-        const vs = try compile(api, gl.VERTEX_SHADER, vertex_source);
-        const fs = try compile(api, gl.FRAGMENT_SHADER, fragment_source);
-        const program = api.glCreateProgram();
-        api.glAttachShader(program, vs);
-        api.glAttachShader(program, fs);
-        api.glLinkProgram(program);
-        api.glDeleteShader(vs);
-        api.glDeleteShader(fs);
-        var ok: gl.Int = 0;
-        api.glGetProgramiv(program, gl.LINK_STATUS, &ok);
-        if (ok == 0) {
-            var log: [1024]u8 = undefined;
-            var len: gl.Sizei = 0;
-            api.glGetProgramInfoLog(program, log.len, &len, &log);
-            return why.fail(.library, "the drawing program didn't link: {s}", .{log[0..@intCast(len)]});
-        }
+        const key = programKey(api);
+        const program = if (cache) |c| loadProgram(api, c, key) orelse try buildProgram(api, c, key) else try buildProgram(api, null, key);
         var r: Renderer = .{
             .api = api,
             .program = program,
@@ -253,6 +247,90 @@ pub const Renderer = struct {
         return r;
     }
 
+    const cache_magic = "tape-glp";
+    const cache_most = 4 << 20;
+
+    /// What a kept program must have been made from: these shaders, by this driver.
+    fn programKey(api: *const gl.Api) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(vertex_source);
+        h.update(fragment_source);
+        for ([_]gl.Enum{ gl.VENDOR, gl.RENDERER, gl.VERSION }) |name| {
+            if (api.glGetString(name)) |s| h.update(std.mem.span(s));
+            h.update("\x00");
+        }
+        return h.final();
+    }
+
+    /// The program kept in `path`, if it was made from these shaders by this driver and the
+    /// driver takes it.
+    fn loadProgram(api: *const gl.Api, path: []const u8, key: u64) ?gl.Uint {
+        const p = sys.Path.from(path) catch return null;
+        const buf = std.heap.page_allocator.alloc(u8, cache_most) catch return null;
+        defer std.heap.page_allocator.free(buf);
+        const data = private_file.read(p.z(), buf) catch return null;
+        if (data.len <= 20 or !std.mem.eql(u8, data[0..8], cache_magic)) return null;
+        if (std.mem.readInt(u64, data[8..16], .little) != key) return null;
+        const format = std.mem.readInt(u32, data[16..20], .little);
+        const program = api.glCreateProgram();
+        api.glProgramBinary(program, format, data[20..].ptr, @intCast(data.len - 20));
+        var ok: gl.Int = 0;
+        api.glGetProgramiv(program, gl.LINK_STATUS, &ok);
+        if (ok == 0) {
+            api.glDeleteProgram(program);
+            log.note("gfx.program", "the kept program was refused; compiling");
+            return null;
+        }
+        return program;
+    }
+
+    /// Compiles and links the program, and keeps it in `cache` for the next start.
+    fn buildProgram(api: *const gl.Api, cache: ?[]const u8, key: u64) why.Error!gl.Uint {
+        const vs = try compile(api, gl.VERTEX_SHADER, vertex_source);
+        const fs = try compile(api, gl.FRAGMENT_SHADER, fragment_source);
+        const program = api.glCreateProgram();
+        api.glAttachShader(program, vs);
+        api.glAttachShader(program, fs);
+        if (cache != null) api.glProgramParameteri(program, gl.PROGRAM_BINARY_RETRIEVABLE_HINT, 1);
+        api.glLinkProgram(program);
+        api.glDeleteShader(vs);
+        api.glDeleteShader(fs);
+        var ok: gl.Int = 0;
+        api.glGetProgramiv(program, gl.LINK_STATUS, &ok);
+        if (ok == 0) {
+            var words: [1024]u8 = undefined;
+            var len: gl.Sizei = 0;
+            api.glGetProgramInfoLog(program, words.len, &len, &words);
+            return why.fail(.library, "the drawing program didn't link: {s}", .{words[0..@intCast(len)]});
+        }
+        if (cache) |c| keepProgram(api, program, c, key);
+        // The only program: the driver may free its shader compiler now.
+        api.glReleaseShaderCompiler();
+        return program;
+    }
+
+    fn keepProgram(api: *const gl.Api, program: gl.Uint, path: []const u8, key: u64) void {
+        var size: gl.Int = 0;
+        api.glGetProgramiv(program, gl.PROGRAM_BINARY_LENGTH, &size);
+        if (size <= 0 or size > cache_most - 20) return;
+        const buf = std.heap.page_allocator.alloc(u8, 20 + @as(usize, @intCast(size))) catch return;
+        defer std.heap.page_allocator.free(buf);
+        var got: gl.Sizei = 0;
+        var format: gl.Enum = 0;
+        api.glGetProgramBinary(program, size, &got, &format, buf[20..].ptr);
+        if (got <= 0) return;
+        @memcpy(buf[0..8], cache_magic);
+        std.mem.writeInt(u64, buf[8..16], key, .little);
+        std.mem.writeInt(u32, buf[16..20], format, .little);
+        const p = sys.Path.from(path) catch return;
+        if (p.parent()) |folder| sys.makePath(folder, 0o700) catch return;
+        private_file.replace(path, buf[0 .. 20 + @as(usize, @intCast(got))]) catch |err| {
+            log.notef("gfx.program", "can't keep the program: {s}", .{sys.describe(err)});
+            return;
+        };
+        log.eventf("gfx.program", "kept, {d} bytes", .{got});
+    }
+
     fn compile(api: *const gl.Api, kind: gl.Enum, source: [:0]const u8) why.Error!gl.Uint {
         const shader = api.glCreateShader(kind);
         const sources = [_][*:0]const u8{source.ptr};
@@ -261,10 +339,10 @@ pub const Renderer = struct {
         var ok: gl.Int = 0;
         api.glGetShaderiv(shader, gl.COMPILE_STATUS, &ok);
         if (ok == 0) {
-            var log: [1024]u8 = undefined;
+            var words: [1024]u8 = undefined;
             var len: gl.Sizei = 0;
-            api.glGetShaderInfoLog(shader, log.len, &len, &log);
-            return why.fail(.library, "a shader didn't compile: {s}", .{log[0..@intCast(len)]});
+            api.glGetShaderInfoLog(shader, words.len, &len, &words);
+            return why.fail(.library, "a shader didn't compile: {s}", .{words[0..@intCast(len)]});
         }
         return shader;
     }
@@ -421,6 +499,12 @@ pub const Painter = struct {
         return .{ (r.x + self.dx) * s, (r.y + self.dy) * s, r.w * s, r.h * s };
     }
 
+    /// As `phys`, with the edges on whole device pixels: a box at x = 10.5 would otherwise have
+    /// soft, two-pixel edges (and a 1 px line would be a grey 2 px one). Never thinner than a pixel.
+    fn snapped(self: *const Painter, r: Rect) [4]f32 {
+        return snap(self.phys(r));
+    }
+
     fn exponent(corner: Corner) f32 {
         return if (corner == .squircle) 4 else 2;
     }
@@ -434,7 +518,7 @@ pub const Painter = struct {
     pub fn boxBorder(self: *Painter, r: Rect, radius: f32, corner: Corner, fill: Color, border: Color, width: f32) void {
         if (r.w <= 0 or r.h <= 0) return;
         self.add(0, .{
-            .rect = self.phys(r),
+            .rect = self.snapped(r),
             .clip = self.clip,
             .color = fill.alpha(self.opacity).premultiplied(),
             .border = border.alpha(self.opacity).premultiplied(),
@@ -468,7 +552,7 @@ pub const Painter = struct {
     /// A premultiplied RGBA texture in a rounded box. `uv` picks the part of the texture.
     pub fn image(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, uv: [4]f32, opacity: f32) void {
         self.add(texture, .{
-            .rect = self.phys(r),
+            .rect = self.snapped(r),
             .clip = self.clip,
             .color = .{ 1, 1, 1, opacity * self.opacity },
             .border = .{ 0, 0, 0, 0 },
@@ -480,7 +564,7 @@ pub const Painter = struct {
     /// The part `uv` of `texture` (which has mipmaps), blurred, in `r`: frosted glass over video.
     pub fn blur(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, uv: [4]f32, lod: f32) void {
         self.add(texture, .{
-            .rect = self.phys(r),
+            .rect = self.snapped(r),
             .clip = self.clip,
             .color = .{ 1, 1, 1, self.opacity },
             .border = .{ 0, 0, 0, 0 },
@@ -514,3 +598,20 @@ pub const Painter = struct {
         });
     }
 };
+
+/// Device-pixel box `r` (x, y, w, h) with its edges rounded to whole pixels, at least 1 wide.
+pub fn snap(r: [4]f32) [4]f32 {
+    const x0 = @round(r[0]);
+    const y0 = @round(r[1]);
+    const x1 = @max(@round(r[0] + r[2]), x0 + 1);
+    const y1 = @max(@round(r[1] + r[3]), y0 + 1);
+    return .{ x0, y0, x1 - x0, y1 - y0 };
+}
+
+test "boxes land on whole pixels" {
+    const t = std.testing;
+    try t.expectEqual([4]f32{ 11, 4, 1, 22 }, snap(.{ 10.6, 4.2, 1, 22 }));
+    try t.expectEqual([4]f32{ 0, 0, 37, 36 }, snap(.{ 0.4, 0, 36.5, 36 }));
+    // A hairline stays visible.
+    try t.expectEqual([4]f32{ 5, 5, 1, 1 }, snap(.{ 5.2, 5.2, 0.2, 0.2 }));
+}

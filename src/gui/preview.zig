@@ -23,7 +23,7 @@ fn id(s: *const [11]u8) [11]u8 {
 pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, scene: Scene) why.Error!void {
     var gpu = try egl.Gpu.init(egl.platform_surfaceless, null);
     defer gpu.deinit();
-    var renderer = try gfx.Renderer.init();
+    var renderer = try gfx.Renderer.init(null);
     var fonts = try fonts_mod.Fonts.init(gpa);
     fonts.attach(&renderer);
     var ui = ui_mod.Ui.init(gpa, &fonts);

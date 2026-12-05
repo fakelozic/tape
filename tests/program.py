@@ -505,6 +505,7 @@ def test_watched_then_file_deleted_after_14_days(h):
     for v in s["videos"]:
         if v["id"] == SONG:
             v["watched"] -= 15 * DAY
+            v["downloaded"] -= 15 * DAY
     h.write_state(s)
     out, _ = h.ok("list")
     check("Deleted the files of 1 video watched 14 days ago." in out, "said what it deleted", out)
@@ -512,6 +513,27 @@ def test_watched_then_file_deleted_after_14_days(h):
     check("file deleted" in out and "A Song" in out, "the entry stays", out)
     out, _ = h.ok("unwatched", watch(SONG))
     check("Back in To watch: A Song" in out and "download it again with: tape download" in out, "unwatched", out)
+
+
+def test_downloading_a_deleted_watched_video_again_keeps_it(h):
+    # Watched, deleted by the 14-day rule, then downloaded again: the new file must stay (it
+    # was deleted at the next list, the old watched date still counting).
+    h.ok("add", watch(SONG))
+    h.ok("download", watch(SONG))
+    h.ok("watched", watch(SONG))
+    s = h.read_state()
+    for v in s["videos"]:
+        if v["id"] == SONG:
+            v["watched"] -= 15 * DAY
+            v["downloaded"] -= 16 * DAY
+    h.write_state(s)
+    h.ok("list")
+    check(h.files() == [], "deleted after 14 days", h.files())
+    h.ok("download", watch(SONG))
+    check(len(h.files()) == 1, "downloaded again", h.files())
+    out, _ = h.ok("list")
+    check(len(h.files()) == 1 and "Deleted" not in out, "the new file stays", (h.files(), out))
+    check(not h.record(SONG).get("watched"), "it is back in To watch", h.record(SONG))
 
 
 def test_removed_link_is_forgotten_after_14_days(h):
@@ -547,16 +569,19 @@ def test_only_tapes_own_files_are_deleted(h):
     mine = os.path.join(h.videos, "Music Label", "my own notes.txt")
     other = os.path.join(h.videos, "Music Label", "Another [film0000002].mkv")
     outside = os.path.join(h.home, "Videos", "A Song [%s].mkv" % SONG)
-    for path in (mine, other, outside):
+    # Another video whose title quotes this one's id.
+    quoting = os.path.join(h.videos, "Music Label", "Reply to [%s]. Part 2 [film0000002].mkv" % SONG)
+    for path in (mine, other, outside, quoting):
         with open(path, "w") as f:
             f.write("keep")
     s = h.read_state()
     s["videos"][0]["watched"] = int(time.time()) - 15 * DAY
+    s["videos"][0]["downloaded"] = int(time.time()) - 16 * DAY
     h.write_state(s)
     h.ok("clean")
-    for path in (mine, other, outside):
+    for path in (mine, other, outside, quoting):
         check(os.path.exists(path), "kept: " + path)
-    check(not any(SONG in f for f in h.files()), "only the watched video's file went", h.files())
+    check(not any(f.endswith("[%s].mkv" % SONG) for f in h.files()), "only the watched video's file went", h.files())
 
 
 def test_file_deleted_by_hand(h):

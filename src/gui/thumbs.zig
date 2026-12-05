@@ -22,41 +22,55 @@ const Webp = load.Library(WebpApi, "libwebp.so.7");
 /// A thumbnail, decoded: straight RGBA, `w`×`h`, owned by the allocator given to `get`.
 pub const Picture = struct { w: u32, h: u32, pixels: []u8 };
 
-/// The widest a thumbnail is kept: 120 logical pixels at up to 2× scale.
+/// How wide a thumbnail is drawn, in logical pixels (ui.zig's rows).
+pub const shown_width = 120;
+/// The widest one is kept: 120 logical pixels at up to 2× scale.
 pub const most_width = 240;
+
+/// The width to keep thumbnails at for a window at `scale`: as drawn, so drawing doesn't
+/// resample (and blur) them.
+pub fn widthFor(scale: f32) u32 {
+    if (!(scale > 0)) return shown_width;
+    return std.math.clamp(@as(u32, @intFromFloat(@round(shown_width * @min(scale, 4)))), 60, most_width);
+}
 
 /// Where thumbnails are kept: `$XDG_CACHE_HOME/tape/thumbs`, else `~/.cache/tape/thumbs`.
 pub fn folder(home: []const u8) !sys.Path {
-    if (sys.getenv("XDG_CACHE_HOME")) |c| if (c.len > 0 and c[0] == '/') return sys.Path.join(&.{ c, "tape", "thumbs" });
-    return sys.Path.join(&.{ home, ".cache", "tape", "thumbs" });
+    return cached(home, "thumbs");
+}
+
+/// `name` in tape's cache folder: `$XDG_CACHE_HOME/tape`, else `~/.cache/tape`.
+pub fn cached(home: []const u8, name: []const u8) !sys.Path {
+    if (sys.getenv("XDG_CACHE_HOME")) |c| if (c.len > 0 and c[0] == '/') return sys.Path.join(&.{ c, "tape", name });
+    return sys.Path.join(&.{ home, ".cache", "tape", name });
 }
 
 /// The thumbnail of `id`: from the cache, else fetched first. Null if it can't be had (offline,
 /// no such picture, curl missing); `failed_for_good` says whether trying again is pointless.
-pub fn get(gpa: std.mem.Allocator, home: []const u8, id: youtube.Id, stop_fd: sys.fd_t, failed_for_good: *bool) ?Picture {
+pub fn get(gpa: std.mem.Allocator, home: []const u8, id: youtube.Id, width: u32, stop_fd: sys.fd_t, failed_for_good: *bool) ?Picture {
     failed_for_good.* = false;
     const dir = folder(home) catch return null;
     var name: [16]u8 = undefined;
     const leaf = std.fmt.bufPrint(&name, "{s}.webp", .{&id}) catch return null;
     const path = sys.Path.join(&.{ dir.slice(), leaf }) catch return null;
-    if (decodeFile(gpa, path)) |pic| return pic;
+    if (decodeFile(gpa, path, width)) |pic| return pic;
     sys.makePath(dir.slice(), 0o700) catch return null;
     if (!fetch(id, path, stop_fd)) return null;
-    if (decodeFile(gpa, path)) |pic| return pic;
+    if (decodeFile(gpa, path, width)) |pic| return pic;
     // Fetched but not a picture: YouTube has none in this form. Don't keep asking.
     sys.unlink(path.z()) catch {};
     failed_for_good.* = true;
     return null;
 }
 
-fn decodeFile(gpa: std.mem.Allocator, path: sys.Path) ?Picture {
+fn decodeFile(gpa: std.mem.Allocator, path: sys.Path, width: u32) ?Picture {
     var buf: [512 * 1024]u8 = undefined;
     const bytes = private_file.read(path.z(), &buf) catch return null;
-    return decode(gpa, bytes);
+    return decode(gpa, bytes, width);
 }
 
-/// WebP bytes to a picture at most `most_width` wide.
-pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) ?Picture {
+/// WebP bytes to a picture `width` wide (at most).
+pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, width: u32) ?Picture {
     const api = Webp.get() catch return null;
     var w: c_int = 0;
     var h: c_int = 0;
@@ -66,30 +80,59 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) ?Picture {
     const sw: u32 = @intCast(w);
     const sh: u32 = @intCast(h);
     const full = px[0 .. sw * sh * 4];
-    return shrink(gpa, full, sw, sh, most_width) catch null;
+    return shrink(gpa, full, sw, sh, width) catch null;
 }
 
-/// Box-filters `src` down to at most `max_w` wide (keeping its shape), premultiplying alpha.
+/// `src` (straight RGBA, `w`×`h`) made `max_w` wide (or kept, if narrower), its shape kept, alpha
+/// premultiplied. Each new pixel is the average of the old ones it covers, parts of pixels
+/// counted in part: drawn at exactly this size, it is as sharp as the picture allows.
 pub fn shrink(gpa: std.mem.Allocator, src: []const u8, w: u32, h: u32, max_w: u32) !Picture {
-    const k = @max(1, (w + max_w - 1) / max_w);
-    const ow = w / k;
-    const oh = h / k;
-    const out = try gpa.alloc(u8, ow * oh * 4);
+    const ow = @max(1, @min(w, max_w));
+    const oh: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(h)) * @as(f64, @floatFromInt(ow)) / @as(f64, @floatFromInt(w))))));
+    // Across first (premultiplying), into w-wide rows of floats; then down.
+    const across = try gpa.alloc(f32, @as(usize, ow) * h * 4);
+    defer gpa.free(across);
+    const kx = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(ow));
+    for (0..h) |y| for (0..ow) |ox| {
+        var sum: [4]f64 = .{ 0, 0, 0, 0 };
+        spans(ox, kx, w, struct {
+            fn add(acc: *[4]f64, row: []const u8, x: usize, part: f64) void {
+                const a = @as(f64, @floatFromInt(row[x * 4 + 3])) / 255;
+                for (0..3) |c| acc[c] += @as(f64, @floatFromInt(row[x * 4 + c])) * a * part;
+                acc[3] += @as(f64, @floatFromInt(row[x * 4 + 3])) * part;
+            }
+        }.add, &sum, src[y * w * 4 ..][0 .. w * 4]);
+        for (0..4) |c| across[(y * ow + ox) * 4 + c] = @floatCast(sum[c] / kx);
+    };
+    const out = try gpa.alloc(u8, @as(usize, ow) * oh * 4);
+    const ky = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(oh));
     for (0..oh) |oy| for (0..ow) |ox| {
-        var sum: [4]u32 = .{ 0, 0, 0, 0 };
-        for (0..k) |dy| for (0..k) |dx| {
-            const i = ((oy * k + dy) * w + ox * k + dx) * 4;
-            const a: u32 = src[i + 3];
-            sum[0] += src[i] * a / 255;
-            sum[1] += src[i + 1] * a / 255;
-            sum[2] += src[i + 2] * a / 255;
-            sum[3] += a;
-        };
-        const n = k * k;
-        const o = (oy * ow + ox) * 4;
-        for (0..4) |c| out[o + c] = @intCast(sum[c] / n);
+        var sum: [4]f64 = .{ 0, 0, 0, 0 };
+        var y0 = @as(f64, @floatFromInt(oy)) * ky;
+        const y1 = y0 + ky;
+        while (y0 < y1 - 1e-9) {
+            const row = @min(@as(usize, @intFromFloat(@floor(y0))), h - 1);
+            const next = @min(@floor(y0) + 1, y1);
+            const part = next - y0;
+            for (0..4) |c| sum[c] += across[(row * ow + ox) * 4 + c] * part;
+            y0 = next;
+        }
+        for (0..4) |c| out[(oy * ow + ox) * 4 + c] = @intFromFloat(@round(std.math.clamp(sum[c] / ky, 0, 255)));
     };
     return .{ .w = ow, .h = oh, .pixels = out };
+}
+
+/// Calls `add` for each source pixel under new pixel `ox` (each `k` wide), with the share of it
+/// covered.
+fn spans(ox: usize, k: f64, w: u32, comptime add: anytype, acc: *[4]f64, row: []const u8) void {
+    var x0 = @as(f64, @floatFromInt(ox)) * k;
+    const x1 = x0 + k;
+    while (x0 < x1 - 1e-9) {
+        const x = @min(@as(usize, @intFromFloat(@floor(x0))), w - 1);
+        const next = @min(@floor(x0) + 1, x1);
+        add(acc, row, x, next - x0);
+        x0 = next;
+    }
 }
 
 /// curl, or `$TAPE_CURL` (for tests).
@@ -148,4 +191,25 @@ test "shrinking keeps the shape and averages" {
     try std.testing.expectEqual(@as(u32, 2), pic.h);
     try std.testing.expectEqual(@as(u8, 150), pic.pixels[0]);
     try std.testing.expectEqual(@as(u8, 255), pic.pixels[3]);
+}
+
+test "shrinking by a part of a pixel counts parts of pixels" {
+    const gpa = std.testing.allocator;
+    // 3 pixels across, 0 / 90 / 180, made 2 wide: each new one is 1.5 old ones.
+    const src = [_]u8{ 0, 0, 0, 255, 90, 0, 0, 255, 180, 0, 0, 255 };
+    const pic = try shrink(gpa, &src, 3, 1, 2);
+    defer gpa.free(pic.pixels);
+    try std.testing.expectEqual(@as(u32, 2), pic.w);
+    try std.testing.expectEqual(@as(u32, 1), pic.h);
+    try std.testing.expectEqual(@as(u8, 30), pic.pixels[0]); // (0 + 90 / 2) / 1.5
+    try std.testing.expectEqual(@as(u8, 150), pic.pixels[4]); // (90 / 2 + 180) / 1.5
+    // Never wider than the picture; the shape kept (YouTube's 320x180 at 120 wide).
+    var big: [320 * 180 * 4]u8 = @splat(255);
+    const kept = try shrink(gpa, &big, 320, 180, 400);
+    defer gpa.free(kept.pixels);
+    try std.testing.expectEqual(@as(u32, 320), kept.w);
+    const small = try shrink(gpa, &big, 320, 180, 120);
+    defer gpa.free(small.pixels);
+    try std.testing.expectEqual(@as(u32, 68), small.h);
+    try std.testing.expectEqual(@as(u8, 255), small.pixels[0]);
 }

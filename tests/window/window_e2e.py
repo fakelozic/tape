@@ -16,6 +16,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(__file__))
 import desk  # noqa: E402  (refuses to run outside the sandbox)
+import look  # noqa: E402
 import world  # noqa: E402
 from world import FILM, GONE, HINDI, NET, SLOW, SONG, TALK  # noqa: E402
 
@@ -179,9 +180,10 @@ def live_fakes():
     return alive
 
 
-def start():
+def start(**extra):
     env = world.env()
     env["TAPE_HITS"] = str(HITS)
+    env.update(extra)
     out = open(world.ROOT / "window.out", "ab")
     p = subprocess.Popen([world.TAPE, "window"], env=env, stdout=out, stderr=subprocess.STDOUT)
     wait_for(lambda: HITS.exists() and find("paste"), 10)
@@ -205,12 +207,34 @@ p = start()
 
 # --- It opens and fills in.
 check("opens and shows the dock", find("paste") and find("toggle_tab") and find("toggle_speed") and find("toggle_settings"))
+
+
+def busctl_calls():
+    try:
+        return [json.loads(line) for line in (world.ROOT / "busctl.log").read_text().splitlines()]
+    except OSError:
+        return []
+
+
+# Started outside a unit of its own (as from a terminal), it asks systemd for one: one memory
+# total for tape and its helpers in a system monitor.
+calls = busctl_calls()
+check("it asks systemd for a unit of its own, once", len(calls) == 1 and "StartTransientUnit" in calls[0], calls)
+scope_name = f"app-tape-{p.pid}.scope"
+check("…named for tape, holding tape itself", calls and scope_name in calls[0]
+      and calls[0][calls[0].index("PIDs"):][:4] == ["PIDs", "au", "1", str(p.pid)], calls[:1])
+check("…beside the other applications", calls and calls[0][calls[0].index("Slice"):][:3] == ["Slice", "s", "app.slice"], calls[:1])
 check("details are fetched for every video", wait_for(lambda: all(video(i).get("title") for i in (SONG, FILM, TALK, SLOW, HINDI)), 10))
 check("an unavailable video gets a remove button", wait_for(lambda: find("remove", GONE)))
 check("a network problem gets a retry button", wait_for(lambda: find("retry", NET)))
 check("thumbnails are fetched once each", wait_for(lambda: len((world.ROOT / "curl.log").read_text().split()) >= 6),
       (world.ROOT / "curl.log").read_text().count("\n") if (world.ROOT / "curl.log").exists() else "")
 check("thumbnails are cached", wait_for(lambda: len(list((world.HOME / ".cache/tape/thumbs").glob("*.webp"))) == 6))
+# The drawing program, compiled, for the next start: compiling wakes the GPU driver's shader
+# compiler, which keeps ~33 MB.
+PROGRAM = world.HOME / ".cache/tape/gl-program.bin"
+check("the drawing program is kept", PROGRAM.exists() and PROGRAM.read_bytes()[:8] == b"tape-glp",
+      PROGRAM.exists() and PROGRAM.stat().st_size)
 check("offline details aren't asked again in a loop",
       (time.sleep(2) or True) and sum(1 for c in (world.ROOT / "fake.log").read_text().splitlines() if NET in c) <= 2)
 desk.save_png(d.shot(), f"{OUT}/01-list.png")
@@ -225,6 +249,10 @@ check("…and a menu button", find("menu", SONG))
 # --- One at a time: the second waits, and can be taken off the queue.
 check("a slow download starts", click("download", SLOW))
 check("its row gets a stop button", wait_for(lambda: find("stop", SLOW)))
+# Saying "the download running now keeps its speed" once copied the toast onto itself: a crash.
+check("F/H during a download switches the speed", click("toggle_speed") and wait_for(lambda: world.state().get("speed") == "half"))
+check("…and the window carries on", (time.sleep(0.5) or True) and p.poll() is None, p.poll())
+check("…and back", click("toggle_speed") and wait_for(lambda: world.state().get("speed") == "full"))
 time.sleep(1.5)
 desk.save_png(d.shot(), f"{OUT}/02-downloading.png")
 check("a second download waits", click("download", FILM) and wait_for(lambda: find("stop", FILM)))
@@ -238,9 +266,17 @@ check("a stopped download offers to carry on", wait_for(lambda: find("download",
 
 # --- The menu: mark watched, undo, the Watched tab, back to To watch.
 check("the ⋯ button opens the menu", click("menu", SONG) and wait_for(lambda: find("mark_watched", SONG)))
-desk.save_png(d.shot(), f"{OUT}/03-menu.png")
+time.sleep(0.4)  # it fades in
+shot = d.shot()
+desk.save_png(shot, f"{OUT}/03-menu.png")
+# Words look centred when their capitals are, not the font's whole height (which sits low).
+off = look.text_offset(shot, ORIGIN, find("mark_watched", SONG), fx=(0.03, 0.5))
+check("a menu item's words are centred in it", look.centred(off), off)
 check("Mark as watched records it", click("mark_watched", SONG) and wait_for(lambda: video(SONG).get("watched")))
 check("it leaves the To watch list", wait_for(lambda: not find("play", SONG)))
+time.sleep(0.5)  # the toast slides in
+off = look.text_offset(d.shot(), ORIGIN, find("undo"), fx=(0.2, 0.8))
+check("Undo is centred in its toast", look.centred(off), off)
 check("Undo brings it back", click("undo") and wait_for(lambda: not video(SONG).get("watched") and find("play", SONG)))
 check("watched again", click("menu", SONG) and click("mark_watched", SONG) and wait_for(lambda: video(SONG).get("watched")))
 check("the eye shows Watched", click("toggle_tab") and wait_for(lambda: find("play", SONG)))
@@ -256,6 +292,16 @@ check("…and keeps the other links", all(i in links_text() for i in (SONG, FILM
 check("Undo puts the line back as it was", click("undo") and wait_for(lambda: links_text() == before))
 check("Escape closes a menu", right_click_row(TALK) and wait_for(lambda: find("remove", TALK))
       and (d.key(1) or True) and wait_for(lambda: not find("remove", TALK)))
+
+
+# --- YouTube's answers change: an unavailable video can be asked about again from its menu.
+def asks(vid):
+    return sum(1 for c in (world.ROOT / "fake.log").read_text().splitlines() if vid in c)
+
+
+asked_before = asks(GONE)
+check("an unavailable video's menu can ask YouTube again", click("menu", GONE) and wait_for(lambda: find("retry", GONE))
+      and click("retry", GONE) and wait_for(lambda: asks(GONE) > asked_before), (asked_before, asks(GONE)))
 
 # --- Paste: the dock button and Ctrl+V.
 NEW1, NEW2 = "jNQXAC9IVRw", "kkkkkkkkkkk"
@@ -282,6 +328,11 @@ check("the gear opens the settings", click("toggle_settings") and wait_for(lambd
 desk.save_png(d.shot(), f"{OUT}/05-settings.png")
 hs = [h for h in hits() if h["action"] == "group"]
 check("there are three group choices", len(hs) == 3, len(hs))
+shot = d.shot()
+offs = [look.text_offset(shot, ORIGIN, h, fx=(0.15, 0.85)) for h in hs]
+check("the group choices' words are centred", all(look.centred(o) for o in offs), offs)
+off = look.text_offset(shot, ORIGIN, find("toggle_speed"), fx=(0.35, 0.65))
+check("the dock's F is centred in its circle", look.centred(off), off)
 if len(hs) == 3:
     hs.sort(key=lambda h: h["x"])
     d.click(ORIGIN[0] + hs[2]["x"] + hs[2]["w"] / 2, ORIGIN[1] + hs[2]["y"] + hs[2]["h"] / 2)
@@ -317,11 +368,23 @@ check("nothing was logged as an error", not errors, errors[:3])
 # --- It opens again where things were, and carries on.
 p = start()
 check("it opens again", find("paste"))
+programs = [e["detail"] for e in world.log_events() if e["event"] == "gfx.program"]
+check("…with the kept drawing program, not compiling it again", len(programs) == 1 and programs[0].startswith("kept"), programs)
 check("the stopped download carries on", click("download", SLOW) and wait_for(lambda: video(SLOW).get("file"), 40))
 resumed = [json.loads(c) for c in (world.ROOT / "fake.log").read_text().splitlines()]
 resumed = [c for c in resumed if SLOW in " ".join(c["argv"]) and "--skip-download" not in c["argv"]]
 check("…from where it stopped", resumed and resumed[-1].get("resumed_from"), resumed[-1].get("resumed_from") if resumed else None)
 check("SIGTERM closes it too", (p.send_signal(signal.SIGTERM) or True) and p.wait(10) == 0)
+
+# --- With NVIDIA's driver running, tape names NVIDIA's EGL alone (glvnd would load Mesa's LLVM
+# too). Where that fails (a laptop's desktop on its other GPU) it starts again with every vendor.
+HITS.unlink()
+p = start(TAPE_EGL_ONLY="/tape/tests/window/no_vendor.json")
+check("when the one EGL vendor named fails, it starts again with all of them", find("paste"))
+events = [e["event"] for e in world.log_events()]
+check("…saying so in its log", "egl.vendor" in events and "egl.fallback" in events)
+check("…once, in the same process", p.poll() is None and events.count("egl.fallback") == 1)
+check("…and closes cleanly", stop(p) == 0)
 
 import shutil  # noqa: E402
 shutil.copytree(world.LOGS, f"{OUT}/logs", dirs_exist_ok=True)

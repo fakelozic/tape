@@ -47,6 +47,11 @@ def sample(pid, seconds):
     while time.time() - t0 < seconds:
         peak = max(peak, rss())
         time.sleep(0.5)
+    # SMAPS=1: where the memory is, mapping by mapping, for each part.
+    if os.environ.get("SMAPS") == "1":
+        sample.n = getattr(sample, "n", 0) + 1
+        with open(f"/out/smaps-{sample.n}.txt", "w") as f:
+            f.write(open(f"/proc/{pid}/smaps").read())
     return {"cpu_percent": round((cpu() - c0) / (time.time() - t0) * 100, 1), "rss_mb_peak": peak, "rss_mb": rss(), **kinds()}
 
 
@@ -73,6 +78,12 @@ world.STATE.write_text(json.dumps(st))
 d = desk.Desk()
 env = world.env()
 env["TAPE_HITS"] = str(HITS)
+# Once first, as every start after the first one: the drawing program is kept compiled then.
+warm = subprocess.Popen([world.TAPE, "window"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(4)
+warm.terminate()
+warm.wait(10)
+HITS.unlink(missing_ok=True)
 p = subprocess.Popen([world.TAPE, "window"], env=env, stdout=open("/out/measure.out", "wb"), stderr=subprocess.STDOUT)
 time.sleep(4)
 secs = 20.0
@@ -92,4 +103,5 @@ p.terminate()
 p.wait(10)
 hw = [e["detail"] for e in world.log_events() if e["event"] == "player.mpv"]
 result["mpv_said"] = hw[-6:]
+result["egl"] = [e["detail"] for e in world.log_events() if e["event"] == "egl.config"][-1:]
 print(json.dumps(result))

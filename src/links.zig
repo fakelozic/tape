@@ -188,7 +188,18 @@ pub fn load(arena: std.mem.Allocator, path: []const u8) why.Error!Loaded {
     const p = sys.Path.from(path) catch return why.fail(.links, "the path is too long", .{});
     const buf = arena.alloc(u8, most_bytes + 1) catch return why.fail(.state, "out of memory", .{});
     const text = private_file.read(p.z(), buf) catch |err| switch (err) {
-        error.NotFound => return .{ .text = "", .links = .{ .entries = &.{} }, .exists = false },
+        error.NotFound => {
+            // A link to a file that isn't there (a dotfiles folder moved): not a first run.
+            // Making a new file would replace the link, and every video would count as removed.
+            const is_link = if (sys.stat(p.z(), false)) |st| st.kind == .link else |_| false;
+            if (is_link) {
+                var target: [4096]u8 = undefined;
+                const len = std.os.linux.readlinkat(std.os.linux.AT.FDCWD, p.z(), &target, target.len);
+                const shown = if (sys.check(len)) |n| target[0..n] else |_| "somewhere";
+                return why.fail(.links, "{s} links to {s}, which isn't there. Put that file back (or remove the link to start a new list)", .{ path, shown });
+            }
+            return .{ .text = "", .links = .{ .entries = &.{} }, .exists = false };
+        },
         error.TooLarge => return why.fail(.links, "it is over 1 MB, which is far more than a list of links", .{}),
         error.NotAFile => return why.fail(.links, "{s} is not a file", .{path}),
         else => return why.fail(.links, "{s}: {s}", .{ path, sys.describe(err) }),
@@ -208,6 +219,20 @@ pub const Added = union(enum) {
 /// watch link. `results` gets one answer per link. The file is replaced in one step.
 pub fn add(arena: std.mem.Allocator, path: []const u8, pasted: []const []const u8, results: []Added) why.Error!void {
     std.debug.assert(results.len == pasted.len);
+    // Another program (an editor) may save the file while tape works on it: then do it again
+    // on what it saved, rather than writing over it.
+    var tries: u8 = 0;
+    while (!try addOnce(arena, path, pasted, results, tries < 3)) tries += 1;
+}
+
+/// Whether the file at `path` still holds what `loaded` read.
+fn unchanged(arena: std.mem.Allocator, path: []const u8, loaded: Loaded) bool {
+    const now = load(arena, path) catch return false;
+    return now.exists == loaded.exists and std.mem.eql(u8, now.text, loaded.text);
+}
+
+/// `add`, once: false (nothing written) when the file changed meanwhile and `careful`.
+fn addOnce(arena: std.mem.Allocator, path: []const u8, pasted: []const []const u8, results: []Added, careful: bool) why.Error!bool {
     const loaded = try load(arena, path);
     var text: []const u8 = if (loaded.exists) loaded.text else template;
     var links = if (loaded.exists) loaded.links else Links{ .entries = &.{} };
@@ -238,7 +263,8 @@ pub fn add(arena: std.mem.Allocator, path: []const u8, pasted: []const []const u
         result.* = .{ .added = id };
         changed = true;
     }
-    if (!changed) return;
+    if (!changed) return true;
+    if (careful and !unchanged(arena, path, loaded)) return false;
     // Replace what a link points to, not the link: the file may live in a dotfiles folder.
     var real_buf: [4096]u8 = undefined;
     const target = if (loaded.exists) realPath(path, &real_buf) orelse path else path;
@@ -247,6 +273,7 @@ pub fn add(arena: std.mem.Allocator, path: []const u8, pasted: []const []const u
             return why.fail(.links, "{s}: {s}", .{ folder, sys.describe(err) });
     } else |_| return why.fail(.links, "the path is too long", .{});
     private_file.replace(target, text) catch |err| return why.fail(.links, "{s}: {s}", .{ target, sys.describe(err) });
+    return true;
 }
 
 /// Where one entry of the top-level array is in the text: [start, end).
@@ -321,8 +348,17 @@ fn cut(arena: std.mem.Allocator, text: []const u8, blanked: []const u8, span: Sp
 /// Takes `id`'s entry out of the file, keeping everything else as it is. Returns the text the
 /// file had before (to put back, for undo), or null if the video isn't in it.
 pub fn remove(arena: std.mem.Allocator, path: []const u8, id: youtube.Id) why.Error!?[]const u8 {
+    // As in `add`: an editor's save in between is redone on, not written over.
+    var tries: u8 = 0;
+    while (true) : (tries += 1) {
+        if (try removeOnce(arena, path, id, tries < 3)) |done| return done.before;
+    }
+}
+
+/// `remove`, once: null (nothing written) when the file changed meanwhile and `careful`.
+fn removeOnce(arena: std.mem.Allocator, path: []const u8, id: youtube.Id, careful: bool) why.Error!?struct { before: ?[]const u8 } {
     const loaded = try load(arena, path);
-    if (!loaded.exists or loaded.links.find(id) == null) return null;
+    if (!loaded.exists or loaded.links.find(id) == null) return .{ .before = null };
     const text = withoutEntry(arena, loaded.text, id) catch |err| switch (err) {
         error.OutOfMemory => return why.fail(.state, "out of memory", .{}),
         else => return why.fail(.links, "it can't be read as a list; nothing was removed", .{}),
@@ -330,19 +366,24 @@ pub fn remove(arena: std.mem.Allocator, path: []const u8, id: youtube.Id) why.Er
     // Read back what will be written: a removal must never leave a file tape can't read.
     const check = parse(arena, text) catch return why.fail(.links, "removing would break it, so nothing was removed", .{});
     if (check.find(id) != null) return why.fail(.links, "removing would break it, so nothing was removed", .{});
+    if (careful and !unchanged(arena, path, loaded)) return null;
     try write(path, text);
-    return loaded.text;
+    return .{ .before = loaded.text };
 }
 
 /// Undoes `remove` (`before` is what it returned): puts the old text back if nobody changed the
 /// file since, else adds the link again at the end.
 pub fn restore(arena: std.mem.Allocator, path: []const u8, before: []const u8, id: youtube.Id) why.Error!void {
-    const loaded = try load(arena, path);
-    if (loaded.exists) {
+    // As in `add`: an editor's save in between is looked at again, not written over.
+    var tries: u8 = 0;
+    while (tries < 3) : (tries += 1) {
+        const loaded = try load(arena, path);
+        if (!loaded.exists) break;
         if (loaded.links.find(id) != null) return;
-        if (withoutEntry(arena, before, id)) |w| {
-            if (std.mem.eql(u8, w, loaded.text)) return write(path, before);
-        } else |_| {}
+        const w = withoutEntry(arena, before, id) catch break;
+        if (!std.mem.eql(u8, w, loaded.text)) break;
+        if (!unchanged(arena, path, loaded)) continue;
+        return write(path, before);
     }
     var results: [1]Added = undefined;
     var url_buf: [43]u8 = undefined;
@@ -547,4 +588,21 @@ test "removing an entry keeps everything else, and undo puts it back" {
     const final = try load(arena, path);
     try testing.expect(final.links.find("aaaaaaaaaaa".*) != null);
     try testing.expect(final.links.find("fffffffffff".*) != null);
+}
+
+test "a link to a missing file is an error, not a new list" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [4096]u8 = undefined;
+    const dir = try sys.pathOf(tmp.dir.handle, &dir_buf);
+    const link = try sys.Path.join(&.{ dir, "links.jsonc" });
+    const gone = try sys.Path.join(&.{ dir, "moved", "links.jsonc" });
+    _ = try sys.check(std.os.linux.symlink(gone.z(), link.z()));
+    try testing.expectError(error.Links, load(arena.allocator(), link.slice()));
+    var results: [1]Added = undefined;
+    try testing.expectError(error.Links, add(arena.allocator(), link.slice(), &.{"https://youtu.be/Mq7_Tz2-Lw4"}, &results));
+    // The link is still a link.
+    try testing.expectEqual(sys.Kind.link, (try sys.stat(link.z(), false)).kind);
 }

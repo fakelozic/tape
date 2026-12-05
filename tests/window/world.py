@@ -52,6 +52,8 @@ def env():
         "TAPE_YTDLP": "/tape/tests/fake_ytdlp.py",
         "TAPE_NODE": "/usr/bin/true",
         "TAPE_CURL": "/tape/tests/window/fake_curl.py",
+        "TAPE_BUSCTL": "/tape/tests/window/fake_busctl.py",
+        "FAKE_BUSCTL_LOG": str(ROOT / "busctl.log"),
         "FAKE_WORLD": str(ROOT / "world.json"),
         "FAKE_LOG": str(ROOT / "fake.log"),
         "FAKE_PIDS": str(ROOT / "fake.pids"),

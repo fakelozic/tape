@@ -88,21 +88,35 @@ const File = struct {
     /// The connection's speed, measured on full-speed downloads (bytes per second).
     line_speed: ?u64 = null,
     group: order.Group = .none,
+    /// The player's volume, 0 to 100, as last left.
+    volume: f64 = 100,
     videos: []Video = &.{},
 };
+
+pub const Index = std.AutoHashMapUnmanaged(youtube.Id, u32);
 
 pub const Library = struct {
     arena: std.mem.Allocator,
     speed: Speed = .full,
     line_speed: ?u64 = null,
     group: order.Group = .none,
+    volume: f64 = 100,
     videos: std.ArrayList(Video) = .empty,
     /// Set when the file on disk was damaged and put aside; the words say where.
     reset: ?[]const u8 = null,
 
+    /// Looks through them all: for finding many, `index` once instead.
     pub fn find(self: *const Library, id: []const u8) ?*Video {
         for (self.videos.items) |*v| if (std.mem.eql(u8, v.id, id)) return v;
         return null;
+    }
+
+    /// Where each video is in `videos`, by id. It holds until a video is added or removed.
+    pub fn index(self: *const Library, gpa: std.mem.Allocator) !Index {
+        var map: Index = .empty;
+        try map.ensureTotalCapacity(gpa, @intCast(self.videos.items.len));
+        for (self.videos.items, 0..) |*v, i| if (v.idBytes()) |id| map.putAssumeCapacity(id, @intCast(i));
+        return map;
     }
 
     /// The record for `id`, made if needed. Pointers into the library change when it grows.
@@ -121,7 +135,7 @@ pub const Library = struct {
     }
 
     pub fn encode(self: *const Library) ![]u8 {
-        const file: File = .{ .speed = self.speed, .line_speed = self.line_speed, .group = self.group, .videos = self.videos.items };
+        const file: File = .{ .speed = self.speed, .line_speed = self.line_speed, .group = self.group, .volume = self.volume, .videos = self.videos.items };
         var out = try std.json.Stringify.valueAlloc(self.arena, file, .{ .whitespace = .indent_1, .emit_null_optional_fields = false });
         out = try self.arena.realloc(out, out.len + 1);
         out[out.len - 1] = '\n';
@@ -135,10 +149,19 @@ pub const Library = struct {
         });
         if (file.tape != version) return error.Version;
         var lib: Library = .{ .arena = arena, .speed = file.speed, .line_speed = file.line_speed, .group = file.group };
+        lib.setVolume(file.volume);
+        var seen: std.AutoHashMapUnmanaged(youtube.Id, void) = .empty;
+        try seen.ensureTotalCapacity(arena, @intCast(file.videos.len));
         for (file.videos) |v| {
             // A record must name a real id, once: anything else was edited or damaged.
-            if (youtube.parseId(v.id) == null or lib.find(v.id) != null) continue;
-            try lib.videos.append(arena, v);
+            const id = youtube.parseId(v.id) orelse continue;
+            if (seen.getOrPutAssumeCapacity(id).found_existing) continue;
+            // Numbers from a hand-edited file, kept to what they can mean (a percentage or a
+            // time out of range would stop the program where it is shown).
+            var clean = v;
+            if (clean.partial) |f| clean.partial = if (std.math.isFinite(f)) std.math.clamp(f, 0, 1) else null;
+            clean.position = if (std.math.isFinite(clean.position)) std.math.clamp(clean.position, 0, 1e7) else 0;
+            try lib.videos.append(arena, clean);
         }
         return lib;
     }
@@ -147,15 +170,21 @@ pub const Library = struct {
     /// `state.json.damaged` (so nothing is lost) and tape starts afresh, saying so.
     pub fn load(arena: std.mem.Allocator, path: []const u8) why.Error!Library {
         const p = sys.Path.from(path) catch return why.fail(.state, "the path is too long", .{});
-        const size = (sys.stat(p.z(), true) catch |err| switch (err) {
-            error.NotFound => return .{ .arena = arena },
-            else => return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) }),
-        }).size;
-        if (size > most_bytes) return why.fail(.state, "{s} is far too large to be tape's", .{path});
-        const buf = arena.alloc(u8, @intCast(size + 1)) catch return why.fail(.state, "out of memory", .{});
-        const bytes = private_file.read(p.z(), buf) catch |err| switch (err) {
-            error.NotFound => return .{ .arena = arena },
-            else => return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) }),
+        // Sized by a look first; another tape may replace the file with a bigger one between
+        // the look and the read (it is replaced whole, never written in place): look again.
+        var tries: u8 = 0;
+        const bytes = while (true) : (tries += 1) {
+            const size = (sys.stat(p.z(), true) catch |err| switch (err) {
+                error.NotFound => return .{ .arena = arena },
+                else => return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) }),
+            }).size;
+            if (size > most_bytes) return why.fail(.state, "{s} is far too large to be tape's", .{path});
+            const buf = arena.alloc(u8, @intCast(size + 1)) catch return why.fail(.state, "out of memory", .{});
+            break private_file.read(p.z(), buf) catch |err| switch (err) {
+                error.NotFound => return .{ .arena = arena },
+                error.TooLarge => if (tries < 5) continue else return why.fail(.state, "{s} keeps changing", .{path}),
+                else => return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) }),
+            };
         };
         if (decode(arena, bytes)) |lib| return lib else |err| {
             if (err == error.OutOfMemory) return why.fail(.state, "out of memory", .{});
@@ -182,6 +211,12 @@ pub const Library = struct {
         private_file.replace(path, bytes) catch |err| return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) });
     }
 
+    /// Keeps the player's volume, 0 to 100 (anything else, as from a hand-edited file, is
+    /// clamped; not a number is full).
+    pub fn setVolume(self: *Library, v: f64) void {
+        self.volume = if (std.math.isNan(v)) 100 else std.math.clamp(v, 0, 100);
+    }
+
     /// The cap for the next download, in bytes per second; null for none.
     pub fn limit(self: *const Library, speed: Speed) ?u64 {
         return switch (speed) {
@@ -205,15 +240,22 @@ pub const Library = struct {
     /// Brings the records in line with the links file: a record for every video in it, and a
     /// "missing since" mark on those whose link was removed (cleared if it comes back).
     pub fn reconcile(self: *Library, links: *const links_mod.Links, now: i64) !void {
+        // By id, both ways: a list of thousands would otherwise be looked through for each one.
+        var at = try self.index(self.arena);
+        var listed: std.AutoHashMapUnmanaged(youtube.Id, void) = .empty;
         for (links.entries) |e| if (e.id) |id| {
-            const new = self.find(&id) == null;
-            const v = try self.getOrAdd(id);
-            if (new) v.added = now;
+            try listed.put(self.arena, id, {});
+            const v = if (at.get(id)) |i| &self.videos.items[i] else blk: {
+                const copy = try self.arena.dupe(u8, &id);
+                try self.videos.append(self.arena, .{ .id = copy, .added = now });
+                try at.put(self.arena, id, @intCast(self.videos.items.len - 1));
+                break :blk &self.videos.items[self.videos.items.len - 1];
+            };
             v.missing = null;
         };
         for (self.videos.items) |*v| {
             const id = v.idBytes() orelse continue;
-            if (links.find(id) == null and v.missing == null) v.missing = now;
+            if (!listed.contains(id) and v.missing == null) v.missing = now;
         }
     }
 
@@ -225,7 +267,9 @@ pub const Library = struct {
                 try out.append(self.arena, .{ .id = id, .reason = .removed });
                 continue;
             };
-            if (v.watched) |at| if (now - at >= keep_seconds and v.deleted == null and v.file != null) {
+            // 14 days from watching, or from downloading if that came later: a file is never
+            // deleted just after it arrived.
+            if (v.watched) |watched| if (now - @max(watched, v.downloaded orelse 0) >= keep_seconds and v.deleted == null and v.file != null) {
                 try out.append(self.arena, .{ .id = id, .reason = .watched });
             };
         }
@@ -285,13 +329,22 @@ fn deleteIn(folder: []const u8, mark: []const u8, depth: u8) sys.Error!usize {
                     // Only an empty folder can be removed; one with other files stays.
                     _ = linux.unlinkat(linux.AT.FDCWD, child.z(), linux.AT.REMOVEDIR);
                 }
-            } else if (entry.type == linux.DT.REG and std.mem.find(u8, name, mark) != null) {
+            } else if (entry.type == linux.DT.REG and isFileOf(name, mark)) {
                 try sys.unlink(child.z());
                 count += 1;
             }
         }
     }
     return count;
+}
+
+/// Whether `name` is a file of the video `mark` ("[id]") names: yt-dlp writes "TITLE [id].EXT",
+/// pieces as "TITLE [id].f399.webm.part" and the like. The mark must be the last bracketed part
+/// and an extension must follow: a title quoting another video's "[id]" isn't that video's.
+pub fn isFileOf(name: []const u8, mark: []const u8) bool {
+    const at = std.mem.findLast(u8, name, mark) orelse return false;
+    const rest = name[at + mark.len ..];
+    return rest.len > 1 and rest[0] == '.' and std.mem.findScalar(u8, rest, '[') == null;
 }
 
 /// Whether a recorded file is still there (the person may have deleted it by hand).
@@ -328,9 +381,16 @@ pub fn lockDownload(folder: []const u8, id: youtube.Id) why.Error!sys.fd_t {
     sys.makePath(folder, 0o700) catch |err| return why.fail(.state, "{s}: {s}", .{ folder, sys.describe(err) });
     const path = sys.Path.join(&.{ folder, "download.lock" }) catch return why.fail(.state, "the path is too long", .{});
     const fd = private_file.forLock(path.z()) catch |err| return why.fail(.state, "{s}: {s}", .{ path.slice(), sys.describe(err) });
-    const got = sys.tryLock(fd) catch |err| {
-        sys.close(fd);
-        return why.fail(.state, "{s}", .{sys.describe(err)});
+    // `downloading` (another tape's list, its window) takes a shared lock for a moment; a real
+    // download holds it for minutes. So a refusal waits a little first.
+    var tries: u32 = 0;
+    const got = while (true) : (tries += 1) {
+        const ok = sys.tryLock(fd) catch |err| {
+            sys.close(fd);
+            return why.fail(.state, "{s}", .{sys.describe(err)});
+        };
+        if (ok or tries == 10) break ok;
+        sys.sleepNs(10 * std.time.ns_per_ms);
     };
     if (!got) {
         sys.close(fd);
@@ -469,9 +529,38 @@ test "full or half speed, half of what the connection really does" {
     const back = try Library.decode(arena.allocator(), try lib.encode());
     try testing.expectEqual(Speed.half, back.speed);
     try testing.expectEqual(@as(?u64, 12_000_000), back.line_speed);
-    // Old files without the fields read as full speed, nothing measured.
+    // Old files without the fields read as full speed, nothing measured, full volume.
     const old = try Library.decode(arena.allocator(), "{\"tape\":1,\"videos\":[]}");
     try testing.expectEqual(Speed.full, old.speed);
+    try testing.expectEqual(@as(f64, 100), old.volume);
+}
+
+test "numbers out of range in the file are kept in range" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const lib = try Library.decode(arena.allocator(),
+        \\{"tape":1,"videos":[{"id":"Mq7_Tz2-Lw4","partial":-0.1,"position":-5},
+        \\{"id":"Rk4-Vn8_YpQ","partial":7,"position":1e300}]}
+    );
+    try testing.expectEqual(@as(?f32, 0), lib.videos.items[0].partial);
+    try testing.expectEqual(@as(f64, 0), lib.videos.items[0].position);
+    try testing.expectEqual(@as(?f32, 1), lib.videos.items[1].partial);
+    try testing.expectEqual(@as(f64, 1e7), lib.videos.items[1].position);
+}
+
+test "the player's volume is kept, within 0 to 100" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var lib: Library = .{ .arena = arena.allocator() };
+    lib.setVolume(35);
+    const back = try Library.decode(arena.allocator(), try lib.encode());
+    try testing.expectEqual(@as(f64, 35), back.volume);
+    const loud = try Library.decode(arena.allocator(), "{\"tape\":1,\"volume\":250,\"videos\":[]}");
+    try testing.expectEqual(@as(f64, 100), loud.volume);
+    const below = try Library.decode(arena.allocator(), "{\"tape\":1,\"volume\":-3,\"videos\":[]}");
+    try testing.expectEqual(@as(f64, 0), below.volume);
+    lib.setVolume(std.math.nan(f64));
+    try testing.expectEqual(@as(f64, 100), lib.volume);
 }
 
 test "details are asked again for network failures at once, other problems after a day" {
@@ -559,4 +648,34 @@ test "one download at a time, and the list can see which" {
     try testing.expect(downloading(folder.slice(), &buf) == null);
     const state = try lockState(folder.slice());
     sys.close(state);
+}
+
+test "a look at the lock while a download starts doesn't refuse it" {
+    const folder = try private_file.testing_dir.make("download-lock-look");
+    defer private_file.testing_dir.removeTree(folder.slice()) catch {};
+    const path = try sys.Path.join(&.{ folder.slice(), "download.lock" });
+    const look = try private_file.forLock(path.z());
+    // What `downloading` holds for a moment, held here for 30 ms by another thread.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.flock(look, std.posix.LOCK.SH | std.posix.LOCK.NB)));
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(fd: sys.fd_t) void {
+            sys.sleepNs(30 * std.time.ns_per_ms);
+            sys.close(fd);
+        }
+    }.run, .{look});
+    const fd = try lockDownload(folder.slice(), "Mq7_Tz2-Lw4".*);
+    t.join();
+    sys.close(fd);
+}
+
+test "only a video's own files are its files" {
+    const m = "[Mq7_Tz2-Lw4]";
+    try testing.expect(isFileOf("Paper Boats [Mq7_Tz2-Lw4].mkv", m));
+    try testing.expect(isFileOf("Paper Boats [Mq7_Tz2-Lw4].f399.webm.part", m));
+    try testing.expect(isFileOf("Paper Boats [Mq7_Tz2-Lw4].en.vtt", m));
+    // Another video whose title quotes this one's id.
+    try testing.expect(!isFileOf("Reply to [Mq7_Tz2-Lw4]. Part 2 [Rk4-Vn8_YpQ].mkv", m));
+    try testing.expect(!isFileOf("About [Mq7_Tz2-Lw4] [Rk4-Vn8_YpQ].mkv", m));
+    try testing.expect(!isFileOf("notes [Mq7_Tz2-Lw4]", m));
+    try testing.expect(!isFileOf("Paper Boats [Rk4-Vn8_YpQ].mkv", m));
 }

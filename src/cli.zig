@@ -379,7 +379,7 @@ fn printList(ctx: *Ctx, view: *const View) why.Error!void {
         }
         var previous: ?order.Heading = null;
         for (view.rows[first..last], first..) |*row, i| {
-            const v = view.lib.find(&row.id).?;
+            const v = view.video(row);
             if (order.heading(row.item, view.lib.group, ctx.now, offset)) |h| {
                 if (previous == null or !h.eql(previous.?)) {
                     w.writeAll("  ") catch {};

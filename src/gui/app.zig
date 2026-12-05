@@ -11,6 +11,7 @@ const why = @import("../why.zig");
 const log = @import("../log.zig");
 const sync = @import("../sync.zig");
 const spawn = @import("../spawn.zig");
+const scope = @import("../scope.zig");
 const config = @import("../config.zig");
 const model = @import("../model.zig");
 const library = @import("../library.zig");
@@ -36,6 +37,11 @@ const retry_ns = 5 * 60 * std.time.ns_per_s;
 const toast_ns = 7 * std.time.ns_per_s;
 const Window = window_mod.Window;
 
+const queue_size = 512;
+/// Room kept in the queue for a worker's last message, which must arrive (its thread is joined
+/// then, and the row leaves "Downloading"): the frequent messages stop short of it.
+const queue_reserved = 64;
+
 const Message = union(enum) {
     /// A worker changed the records.
     reload,
@@ -44,7 +50,8 @@ const Message = union(enum) {
     /// The download's progress changed (see `App.snapshot`).
     progress,
     download_done: DownloadEnd,
-    thumb: struct { id: Id, picture: ?thumbs.Picture, for_good: bool },
+    /// `width`: what it was made for (the window's scale may have changed since).
+    thumb: struct { id: Id, picture: ?thumbs.Picture, for_good: bool, width: u32 },
 };
 
 const DownloadEnd = struct {
@@ -108,11 +115,14 @@ pub const App = struct {
     showing_watched: bool = false,
     offset: i64 = 0,
     last_refresh: u64 = 0,
+    /// The name of the file `links.jsonc` links to, when it is a link (its edits count too).
+    links_target: [256]u8 = undefined,
+    links_target_len: usize = 0,
     refresh_due: ?u64 = null,
     inotify: sys.fd_t = -1,
 
     // Workers.
-    queue: sync.Queue(Message, 512) = .{},
+    queue: sync.Queue(Message, queue_size) = .{},
     details_thread: ?std.Thread = null,
     details_stop: sys.fd_t = -1,
     fetching: std.AutoHashMapUnmanaged(Id, void) = .empty,
@@ -127,7 +137,23 @@ pub const App = struct {
     thumb_thread: ?std.Thread = null,
     thumb_stop: sys.fd_t = -1,
     thumb_queue: sync.Queue(Id, 1024) = .{},
+    /// The width thumbnails are made at (device pixels), for the window's scale; read by the
+    /// thumbnail thread.
+    thumb_width: std.atomic.Value(u32) = .init(thumbs.shown_width),
+    /// When to give freed memory back to the system: 2 s after the last frame drawn (starting up,
+    /// thumbnails, a refresh leave much of it freed but held). Never while frames keep coming.
+    trim_at: ?u64 = null,
+    /// The last frame emptied a glyph atlas (so it was drawn again).
+    redrew_for_atlas: bool = false,
+    /// Another tape's download (`tape download` in a terminal), looked at twice a second at most:
+    /// each look takes the lock file's shared lock for a moment, which a download starting then
+    /// would find taken.
+    other_buf: [11]u8 = undefined,
+    other_len: usize = 0,
+    other_at: u64 = 0,
     thumbs: std.AutoHashMapUnmanaged(Id, Thumb) = .empty,
+    /// Thumbnails wanted that didn't fit in the queue yet.
+    thumbs_left: bool = false,
 
     toast: ?ui_mod.Toast = null,
     toast_buf: [256]u8 = undefined,
@@ -146,14 +172,37 @@ pub const App = struct {
     // -----------------------------------------------------------------------------------------
 
     fn post(self: *App, m: Message) void {
-        if (!self.queue.push(m)) {
-            // Full: the main thread is far behind. A reload message covers most things.
-            if (m == .thumb) if (m.thumb.picture) |pic| self.gpa.free(pic.pixels);
+        const room = queue_size - queue_reserved;
+        switch (m) {
+            // When the main thread is far behind, one is waiting already: these say only "look
+            // again" (the records, the snapshot).
+            .reload, .progress => _ = self.queue.pushBelow(m, room),
+            // One lost would never be asked for again: it waits for room, unless tape is closing.
+            .thumb => while (!self.queue.pushBelow(m, room)) {
+                var stop = [_]linux.pollfd{.{ .fd = self.thumb_stop, .events = linux.POLL.IN, .revents = 0 }};
+                sys.poll(&stop, 10 * std.time.ns_per_ms) catch {};
+                if (stop[0].revents != 0) {
+                    if (m.thumb.picture) |pic| self.gpa.free(pic.pixels);
+                    return;
+                }
+            },
+            .details_done, .download_done => {
+                const until = sys.monoNs() + 5 * std.time.ns_per_s;
+                while (!self.queue.push(m)) {
+                    if (sys.monoNs() >= until) return log.warn("window.queue_full", "a worker's end was lost");
+                    sys.sleepNs(std.time.ns_per_ms);
+                }
+            },
         }
     }
 
     fn say(self: *App, comptime fmt: []const u8, args: anytype, undo: ?Undo) void {
-        const words = std.fmt.bufPrint(&self.toast_buf, fmt, args) catch self.toast_buf[0..0];
+        // Formatted aside first: the arguments may be the toast showing now (copying a buffer
+        // onto itself is a crash).
+        var buf: [self.toast_buf.len]u8 = undefined;
+        const formatted = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..0];
+        @memcpy(self.toast_buf[0..formatted.len], formatted);
+        const words = self.toast_buf[0..formatted.len];
         self.toast = .{ .words = words, .undo = undo != null, .since = sys.monoNs() };
         _ = self.undo_arena.reset(.retain_capacity);
         self.undo = undo;
@@ -177,6 +226,9 @@ pub const App = struct {
     /// Loads the links and records again (and applies the 14-day rule), then starts what is
     /// missing: details, thumbnails.
     fn refresh(self: *App) void {
+        // The attempt counts: a failing one (a broken links file) is tried again in 10 minutes
+        // or when the file changes, not on every pass of the loop.
+        self.last_refresh = sys.monoNs();
         var next = std.heap.ArenaAllocator.init(self.gpa);
         const now = library.clock();
         const view = model.refresh(next.allocator(), &self.paths, now) catch {
@@ -193,12 +245,12 @@ pub const App = struct {
         self.view = view;
         self.problem = null;
         self.offset = order.utcOffset(now);
-        self.last_refresh = sys.monoNs();
         for (view.warnings) |w| self.say("{s}", .{w}, null);
         if (view.cleaned.len > 0) {
             self.say("Deleted the files of {d} video{s} kept 14 days.", .{ view.cleaned.len, if (view.cleaned.len == 1) "" else "s" }, null);
         }
         self.dirty = true;
+        self.forgetThumbs();
         self.fetchMissing(false);
         self.wantThumbs();
     }
@@ -248,31 +300,90 @@ pub const App = struct {
             app: *App,
             arena: std.mem.Allocator,
             ids: []const Id,
+            // What came back and isn't written yet. Each write is the whole list, synced to
+            // disk: for a long list arriving many a second, they go together twice a second.
+            got_ids: std.ArrayList(Id) = .empty,
+            got_details: std.ArrayList(?ytdlp.Fetched) = .empty,
+            written_at: u64 = 0,
+
             pub fn got(sink: *@This(), index: usize, fetched: ytdlp.Fetched) void {
-                const one = [_]?ytdlp.Fetched{fetched};
-                _ = model.recordDetails(sink.arena, &sink.app.paths, sink.ids[index .. index + 1], &one) catch {
+                sink.got_ids.append(sink.arena, sink.ids[index]) catch return;
+                sink.got_details.append(sink.arena, fetched) catch {
+                    _ = sink.got_ids.pop();
+                    return;
+                };
+                sink.idle();
+            }
+
+            pub fn idle(sink: *@This()) void {
+                if (sys.monoNs() -| sink.written_at >= write_every_ns) sink.write();
+            }
+
+            fn write(sink: *@This()) void {
+                if (sink.got_ids.items.len == 0) return;
+                defer {
+                    sink.got_ids.clearRetainingCapacity();
+                    sink.got_details.clearRetainingCapacity();
+                    sink.written_at = sys.monoNs();
+                }
+                // Its own arena: the whole records are read and written each time, and a batch
+                // of hundreds would otherwise keep every copy until it ends.
+                var scratch = std.heap.ArenaAllocator.init(sink.app.gpa);
+                defer scratch.deinit();
+                _ = model.recordDetails(scratch.allocator(), &sink.app.paths, sink.got_ids.items, sink.got_details.items) catch {
                     log.warnf("window.details_record_failed", "{f}", .{&why.last});
                     return;
                 };
                 sink.app.post(.reload);
             }
+
+            const write_every_ns = 500 * std.time.ns_per_ms;
         };
         var sink: Sink = .{ .app = self, .arena = arena, .ids = ids };
+        // What came before a stop is kept too.
+        defer sink.write();
         ytdlp.fetchDetails(arena, &tools, ids, self.details_stop, &sink) catch |err| {
             if (err != error.Interrupted) log.warnf("window.details_failed", "{s}", .{@errorName(err)});
+        };
+    }
+
+    /// Thumbnails of videos no longer listed go, with their textures.
+    fn forgetThumbs(self: *App) void {
+        const view = self.view orelse return;
+        // A set of what is listed: a list of thousands, checked against each of thousands of
+        // thumbnails, would take a while on every reload.
+        var listed: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        defer listed.deinit(self.gpa);
+        listed.ensureTotalCapacity(self.gpa, @intCast(view.rows.len)) catch return;
+        for (view.rows) |row| listed.putAssumeCapacity(row.id, {});
+        var gone: std.ArrayList(Id) = .empty;
+        defer gone.deinit(self.gpa);
+        var it = self.thumbs.iterator();
+        while (it.next()) |e| {
+            if (!listed.contains(e.key_ptr.*)) gone.append(self.gpa, e.key_ptr.*) catch return;
+        }
+        if (gone.items.len == 0) return;
+        _ = self.window.begin();
+        for (gone.items) |id| if (self.thumbs.fetchRemove(id)) |kv| {
+            if (kv.value.texture != 0) self.renderer.deleteTexture(kv.value.texture);
         };
     }
 
     fn wantThumbs(self: *App) void {
         const view = self.view orelse return;
         const now = sys.monoNs();
+        self.thumbs_left = false;
         for (view.rows) |row| {
             const got = self.thumbs.getOrPut(self.gpa, row.id) catch continue;
             if (!got.found_existing) got.value_ptr.* = .{};
             const t = got.value_ptr;
             if (t.state == .failed and t.retry_at != 0 and now >= t.retry_at) t.state = .wanted;
             if (t.state != .wanted) continue;
-            if (self.thumb_queue.push(row.id)) t.state = .fetching;
+            if (self.thumb_queue.push(row.id)) t.state = .fetching else {
+                // The queue is full (a list longer than it): the rest as it empties.
+                self.thumbs_left = true;
+                return;
+            }
         }
     }
 
@@ -287,8 +398,9 @@ pub const App = struct {
             sys.drain(self.thumb_queue.wake_fd);
             while (self.thumb_queue.pop()) |id| {
                 var for_good = false;
-                const pic = thumbs.get(self.gpa, self.paths.home.slice(), id, self.thumb_stop, &for_good);
-                self.post(.{ .thumb = .{ .id = id, .picture = pic, .for_good = for_good } });
+                const width = self.thumb_width.load(.monotonic);
+                const pic = thumbs.get(self.gpa, self.paths.home.slice(), id, width, self.thumb_stop, &for_good);
+                self.post(.{ .thumb = .{ .id = id, .picture = pic, .for_good = for_good, .width = width } });
                 var check = [_]linux.pollfd{.{ .fd = self.thumb_stop, .events = linux.POLL.IN, .revents = 0 }};
                 sys.poll(&check, 0) catch {};
                 if (check[0].revents != 0) return;
@@ -643,11 +755,11 @@ pub const App = struct {
         defer scratch.deinit();
         const lib = model.changeSettings(scratch.allocator(), &self.paths, {}, Change.apply) catch return self.sayError();
         var a: [24]u8 = undefined;
+        const running = if (self.snapshot != null) " The download running now keeps its speed." else "";
         switch (lib.speed) {
-            .full => self.say("Full speed: as fast as the connection goes.", .{}, null),
-            .half => self.say("Half speed: up to {s}/s, leaving room for everything else.", .{progress.size(&a, lib.limit(.half).?)}, null),
+            .full => self.say("Full speed: as fast as the connection goes.{s}", .{running}, null),
+            .half => self.say("Half speed: up to {s}/s, leaving room for everything else.{s}", .{ progress.size(&a, lib.limit(.half).?), running }, null),
         }
-        if (self.snapshot != null) self.say("{s} The download running now keeps its speed.", .{self.toast_buf[0..self.toast.?.words.len]}, null);
         self.refresh();
     }
 
@@ -731,7 +843,7 @@ pub const App = struct {
             self.refresh();
             return;
         }
-        self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on) catch {
+        self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on, self.view.?.lib.volume) catch {
             self.say("{f}", .{&why.last}, null);
             return;
         };
@@ -749,6 +861,7 @@ pub const App = struct {
         const id = self.playing_id.?;
         const position = p.position();
         const finished = p.finished();
+        const volume = p.volume;
         self.subs_on = p.subtitlesOn();
         p.close();
         // libmpv's decoders and buffers are freed now: give the memory back to the system.
@@ -759,14 +872,16 @@ pub const App = struct {
         const Change = struct {
             position: f64,
             finished: bool,
-            fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
+            volume: f64,
+            fn apply(c: *@This(), lib: *library.Library, v: *library.Video) void {
+                lib.setVolume(c.volume);
                 if (c.finished) {
                     v.position = 0;
                     if (v.watched == null) v.watched = library.clock();
                 } else v.position = c.position;
             }
         };
-        var ch: Change = .{ .position = position, .finished = finished };
+        var ch: Change = .{ .position = position, .finished = finished, .volume = volume };
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         _ = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch return self.sayError();
@@ -782,6 +897,15 @@ pub const App = struct {
     // -----------------------------------------------------------------------------------------
     // Rows for the screen.
 
+    fn otherDownload(self: *App) ?[]const u8 {
+        const now = sys.monoNs();
+        if (self.other_at == 0 or now -% self.other_at >= 500 * std.time.ns_per_ms) {
+            self.other_at = now;
+            self.other_len = if (library.downloading(self.paths.state.slice(), &self.other_buf)) |o| o.len else 0;
+        }
+        return if (self.other_len == 0) null else self.other_buf[0..self.other_len];
+    }
+
     fn rows(self: *App, arena: std.mem.Allocator) []ui_mod.Row {
         const view = self.view orelse return &.{};
         const now = library.clock();
@@ -789,13 +913,12 @@ pub const App = struct {
         const last = if (self.showing_watched) view.rows.len else view.to_watch;
         var out: std.ArrayList(ui_mod.Row) = .empty;
         var previous: ?order.Heading = null;
-        var other_buf: [11]u8 = undefined;
-        const other = library.downloading(self.paths.state.slice(), &other_buf);
+        const other = self.otherDownload();
         self.snapshot_lock.lock();
         const snap = self.snapshot;
         self.snapshot_lock.unlock();
         for (view.rows[first..last]) |*row| {
-            const v = view.lib.find(&row.id) orelse continue;
+            const v = view.videoOf(row) orelse continue;
             var r: ui_mod.Row = .{ .id = row.id, .title = v.title, .meta = "", .note = row.entry.note };
             if (order.heading(row.item, view.lib.group, now, self.offset)) |h| {
                 if (previous == null or !h.eql(previous.?)) r.heading = h.words();
@@ -845,6 +968,7 @@ pub const App = struct {
                     r.meta = std.fmt.allocPrint(arena, "youtube.com/watch?v={s}", .{&row.id}) catch "";
                     r.body = .{ .warn = std.fmt.allocPrint(arena, "YouTube says: {s}", .{p}) catch "" };
                     buttons.append(arena, .{ .icon = .trash, .tip = "Remove from the list", .action = .{ .remove = row.id } }) catch {};
+                    buttons.append(arena, more) catch {};
                 }
             } else if (v.live) {
                 r.body = .{ .warn = "Live now or not started yet: download it after it ends" };
@@ -874,6 +998,8 @@ pub const App = struct {
                 menu.append(arena, .{ .words = "Back to To watch", .action = .{ .unwatch = row.id } }) catch {};
             } else menu.append(arena, .{ .words = "Mark as watched", .action = .{ .mark_watched = row.id } }) catch {};
             if (v.file != null) menu.append(arena, .{ .words = "Delete the file now", .action = .{ .delete_file = row.id } }) catch {};
+            // YouTube's answers change (a video made public again, a refusal that passed).
+            if (v.problem != null) menu.append(arena, .{ .words = "Ask YouTube again", .action = .{ .retry = row.id } }) catch {};
             menu.append(arena, .{ .words = "Open the YouTube page", .action = .{ .open_page = row.id } }) catch {};
             menu.append(arena, .{ .words = "Remove from the list", .action = .{ .remove = row.id }, .separator_before = true }) catch {};
             r.menu = menu.items;
@@ -949,11 +1075,24 @@ pub const App = struct {
     // The loop.
 
     fn draw(self: *App) void {
+        self.trim_at = sys.monoNs() + 2 * std.time.ns_per_s;
+        const generations = self.fonts.alpha.generation +% self.fonts.colour.generation;
         const frame = self.window.begin();
         _ = self.frame_arena.reset(.retain_capacity);
         const arena = self.frame_arena.allocator();
         const now = sys.monoNs();
         self.painter.reset(frame.scale);
+        // Moved to a screen of another scale: thumbnails are made again at its size (from the
+        // cache on disk), the old ones shown meanwhile.
+        const tw = thumbs.widthFor(frame.scale);
+        if (tw != self.thumb_width.load(.monotonic)) {
+            self.thumb_width.store(tw, .monotonic);
+            var it = self.thumbs.valueIterator();
+            while (it.next()) |t| if (t.state == .ready) {
+                t.state = .wanted;
+            };
+            self.wantThumbs();
+        }
         const m: f32 = @floatFromInt(self.window.marginNow());
         self.painter.dx = m;
         self.painter.dy = m;
@@ -973,6 +1112,11 @@ pub const App = struct {
         self.renderer.draw(&self.painter, frame.w, frame.h, gfx.clear);
         self.window.present(ui_mod.theme.window_radius);
         if (self.player) |p| p.presented();
+        // A glyph atlas filled up and was emptied while drawing: glyphs drawn before that came
+        // out wrong. Draw once more (not again and again, if a frame can never fit).
+        const emptied = self.fonts.alpha.generation +% self.fonts.colour.generation != generations;
+        if (emptied and !self.redrew_for_atlas) self.dirty = true;
+        self.redrew_for_atlas = emptied;
         const animating = if (self.player) |p| p.animating else self.ui.animating;
         self.dirty = animating;
     }
@@ -1001,6 +1145,10 @@ pub const App = struct {
     }
 
     fn handle(self: *App, input: window_mod.Input) void {
+        if (hits_file != null) switch (input) {
+            .button => |b| log.eventf("test.button", "{d} {s} at {d:.0},{d:.0} player={}", .{ b.button, if (b.pressed) "down" else "up", b.x, b.y, self.player != null }),
+            else => {},
+        };
         // Ctrl+Q and Ctrl+W close the window from anywhere, the player too.
         if (input == .key and input.key.pressed and input.key.ctrl and (input.key.sym == 'q' or input.key.sym == 'w')) {
             self.running = false;
@@ -1048,7 +1196,7 @@ pub const App = struct {
         if (r.redraw) self.dirty = true;
         if (r.move_window) self.window.startMove();
         if (r.maximize) self.window.toggleMaximized();
-        self.window.setAppCursor(if (r.cursor_pointer) .pointer else .default);
+        if (r.cursor_pointer) |hand| self.window.setAppCursor(if (hand) .pointer else .default);
         if (r.action) |a| self.act(a);
     }
 
@@ -1083,7 +1231,11 @@ pub const App = struct {
 
     fn handleMessage(self: *App, m: Message) void {
         switch (m) {
-            .reload => self.refresh_due = sys.monoNs(),
+            // Soon, not now: details arrive many a second for a long list, and each reload
+            // reads the whole list; the write that came with it (seen by inotify) joins in too.
+            .reload => if (self.refresh_due == null) {
+                self.refresh_due = sys.monoNs() + 100 * std.time.ns_per_ms;
+            },
             .details_done => {
                 if (self.details_thread) |t| t.join();
                 self.details_thread = null;
@@ -1093,6 +1245,7 @@ pub const App = struct {
             .progress => self.dirty = true,
             .download_done => |end| self.downloadEnded(end),
             .thumb => |t| {
+                defer if (self.thumbs_left) self.wantThumbs();
                 const entry = self.thumbs.getPtr(t.id) orelse {
                     if (t.picture) |pic| self.gpa.free(pic.pixels);
                     return;
@@ -1100,14 +1253,23 @@ pub const App = struct {
                 if (t.picture) |pic| {
                     defer self.gpa.free(pic.pixels);
                     _ = self.window.begin();
+                    // Made again for a new scale: the old one goes.
+                    if (entry.texture != 0) self.renderer.deleteTexture(entry.texture);
                     entry.texture = self.renderer.texture(pic.w, pic.h, .rgba, pic.pixels);
                     entry.state = .ready;
+                    // Made for the scale before a change: shown, and made again.
+                    if (t.width != self.thumb_width.load(.monotonic)) {
+                        entry.state = .wanted;
+                        self.wantThumbs();
+                    }
                 } else {
                     entry.state = .failed;
                     // Offline, perhaps: try again in a while. A video without one: never.
                     entry.retry_at = if (t.for_good) 0 else sys.monoNs() + 10 * 60 * std.time.ns_per_s;
                 }
-                self.dirty = true;
+                // Drawn again only if it shows: the thumbnails of a long list come in for a
+                // minute or more, mostly for rows out of sight (or behind the player).
+                if (self.player == null and self.ui.shows(t.id)) self.dirty = true;
             },
         }
     }
@@ -1122,7 +1284,10 @@ pub const App = struct {
                 const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[at]));
                 const name_bytes = buf[at + @sizeOf(linux.inotify_event) ..][0..ev.len];
                 const name = std.mem.sliceTo(name_bytes, 0);
-                if (std.mem.eql(u8, name, "links.jsonc") or std.mem.eql(u8, name, "state.json")) {
+                const target = self.links_target[0..self.links_target_len];
+                if (std.mem.eql(u8, name, "links.jsonc") or std.mem.eql(u8, name, "state.json") or
+                    (target.len > 0 and std.mem.eql(u8, name, target)))
+                {
                     // Soon, not now: a burst of writes is one reload.
                     if (self.refresh_due == null) self.refresh_due = sys.monoNs() + 150 * std.time.ns_per_ms;
                 }
@@ -1136,6 +1301,9 @@ pub const App = struct {
         if (linux.errno(fd) != .SUCCESS) return;
         self.inotify = @intCast(fd);
         const mask = linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO | linux.IN.CREATE | linux.IN.DELETE;
+        // The first time, its folder isn't there yet: made now, so the watch holds (tape would
+        // make it for the first link anyway).
+        if (self.paths.links.parent()) |folder| sys.makePath(folder, 0o700) catch {};
         const dirs = [_][]const u8{ self.paths.links.parent() orelse "", self.paths.state.slice() };
         for (dirs) |d| {
             const p = sys.Path.from(d) catch continue;
@@ -1147,6 +1315,11 @@ pub const App = struct {
         defer sys.close(fdl);
         const target = sys.pathOf(fdl, &real) catch return;
         const tp = sys.Path.from(target) catch return;
+        const base = target[if (std.mem.findScalarLast(u8, target, '/')) |i| i + 1 else 0..];
+        if (base.len <= self.links_target.len) {
+            @memcpy(self.links_target[0..base.len], base);
+            self.links_target_len = base.len;
+        }
         if (tp.parent()) |folder| {
             const fp = sys.Path.from(folder) catch return;
             _ = linux.inotify_add_watch(self.inotify, fp.z(), mask);
@@ -1177,12 +1350,20 @@ pub const App = struct {
             // loop never spins while it can't draw (minimised, say).
             const now = sys.monoNs();
             var deadline: u64 = now + 60 * std.time.ns_per_s;
+            if (self.trim_at) |t| {
+                if (now >= t) {
+                    self.trim_at = null;
+                    _ = malloc_trim(0);
+                } else deadline = @min(deadline, t);
+            }
             const Wake = struct {
                 fn at(app: *App, d: *u64, t: u64, n: u64) void {
                     if (t <= n) app.dirty = true else d.* = @min(d.*, t);
                 }
             };
-            if (self.ui.tipDeadline()) |t| Wake.at(self, &deadline, t, now);
+            // Tooltips are the list's: behind the player, its last pointer doesn't count.
+            if (self.player == null) if (self.ui.tipDeadline()) |t| Wake.at(self, &deadline, t, now);
+            if (self.player == null) if (self.ui.wake_at) |t| Wake.at(self, &deadline, t, now);
             if (self.window.repeatDeadline()) |t| deadline = @min(deadline, t);
             if (self.refresh_due) |t| deadline = @min(deadline, t);
             if (self.toast) |t| {
@@ -1235,7 +1416,7 @@ pub const App = struct {
             }
             const later = sys.monoNs();
             self.window.repeatNow(later);
-            if (self.ui.tipDeadline()) |t| if (later >= t) {
+            if (self.player == null) if (self.ui.tipDeadline()) |t| if (later >= t) {
                 self.dirty = true;
             };
             if (self.refresh_due) |t| if (later >= t) {
@@ -1261,11 +1442,13 @@ pub const App = struct {
         if (!p.loaded or p.time < 1) return;
         const Change = struct {
             position: f64,
-            fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
+            volume: f64,
+            fn apply(c: *@This(), lib: *library.Library, v: *library.Video) void {
                 v.position = c.position;
+                lib.setVolume(c.volume);
             }
         };
-        var ch: Change = .{ .position = p.time };
+        var ch: Change = .{ .position = p.time, .volume = p.volume };
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         _ = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch {};
@@ -1371,9 +1554,18 @@ pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
     const lock = private_file.forLock(lock_path.z()) catch |err| return why.fail(.state, "{s}: {s}", .{ lock_path.slice(), sys.describe(err) });
     defer sys.close(lock);
     if (!(sys.tryLock(lock) catch false)) return why.fail(.busy, "tape's window is open already.", .{});
+    // One memory total for tape and its helpers in a system monitor (see scope.zig).
+    const asking = scope.start();
+    // Not left behind when the window can't be made (tape may start again in this process).
+    errdefer if (asking) |pid| {
+        _ = scope.finish(pid, std.time.ns_per_s);
+    };
 
     const window = try Window.open(gpa, "tape", "tape");
     defer window.close();
+
+    const program_file = thumbs.cached(paths.home.slice(), "gl-program.bin") catch null;
+    const renderer = try gfx.Renderer.init(if (program_file) |f| f.slice() else null);
     const app = gpa.create(App) catch return why.fail(.state, "out of memory", .{});
     defer gpa.destroy(app);
     app.* = .{
@@ -1381,7 +1573,7 @@ pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
         .paths = paths,
         .stop_signal = stop_signal,
         .window = window,
-        .renderer = try gfx.Renderer.init(),
+        .renderer = renderer,
         .fonts = try fonts_mod.Fonts.init(gpa),
         .ui = undefined,
         .painter = .{ .gpa = gpa },
@@ -1389,6 +1581,8 @@ pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
         .undo_arena = .init(gpa),
         .frame_arena = .init(gpa),
     };
+    // Its helpers start below: in tape's unit, so after the move.
+    if (asking) |pid| if (!scope.finish(pid, std.time.ns_per_s)) app.children.append(gpa, pid) catch {};
     app.fonts.attach(&app.renderer);
     app.ui = ui_mod.Ui.init(gpa, &app.fonts);
     defer app.ui.deinit();
@@ -1398,6 +1592,7 @@ pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
     app.details_stop = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
     app.download_stop = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
     app.thumb_stop = sys.eventFd() catch return why.fail(.state, "no eventfd", .{});
+    app.thumb_width.store(thumbs.widthFor(window.scale), .monotonic);
     app.thumb_thread = std.Thread.spawn(.{}, App.thumbMain, .{app}) catch null;
     app.watchFiles();
     app.refresh();

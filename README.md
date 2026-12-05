@@ -45,15 +45,27 @@ bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, vo
 chapter's name, subtitles and fullscreen. The controls fade after 2.5 s. Space pauses, ← →
 skip 5 s, j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, Esc goes back. It says
 where it carries on from, with Start over. At the end the video moves to Watched (with Undo)
-and the list comes back.
+and the list comes back. The volume is remembered from one video, and one day, to the next.
+
+Everything tape starts (yt-dlp, and the ffmpeg and node it runs; curl for thumbnails) belongs
+to tape's own systemd unit, so a system monitor shows one application with one memory total.
+Started from the app menu, the desktop gives tape that unit; started from a terminal, tape asks
+systemd for one (`app-tape-PID.scope`) before starting anything.
 
 What it costs, measured with a 1080p AV1 video (hardware decoding, RTX 3060):
 
 | | CPU | Memory (RSS) |
 |---|---|---|
-| The list | 0 % | 173 MB, of which tape's own about 35 MB; the rest is shared GPU driver code |
-| Playing | 4 % of one core | about 470 MB, including the picture buffers |
-| Back at the list | 0.1 % | 294 MB |
+| The list | 0 % | 95 MB, of which tape's own about 7 MB; the rest is the GPU driver |
+| Playing | 4 % of one core | about 437 MB, including the decoder and the picture buffers |
+| Back at the list | 0.1 % | 189 MB (what CUDA and the driver keep after decoding) |
+
+Three things keep the list small. With NVIDIA's driver running, `tape window` asks glvnd for
+NVIDIA's EGL alone, so Mesa's (which loads LLVM, ~30 MB) never comes in; if that can't make the
+window (a laptop's desktop on its other GPU) tape starts again with every vendor. The drawing
+program is kept compiled in `~/.cache/tape/gl-program.bin`, so from the second start on the
+driver's shader compiler (~33 MB) never wakes. And libmpv, with the ~70 libraries it brings, is
+let go when the player closes, and loaded again for the next video.
 
 ## Use
 
@@ -105,14 +117,20 @@ scripts/install.sh                   # build, then install for this user (--unin
 The window tests (`tests/window/`) run `tape window` in a sandbox (bubblewrap) with its own
 headless Mutter, D-Bus and PipeWire, so nothing shows on your screen and nothing reaches your
 files. They click and type through Mutter's remote-desktop interface and check what is drawn:
-the list (57 checks: downloading, stopping, paste, undo, menus, grouping, scrolling, a links file
-edited outside) and the player (43 checks, on a generated 30-second clip with chapters, a sponsor
-part and subtitles: resume, seek, pause, volume, subtitles, fullscreen, the end moving it to
-Watched, closing while playing).
+the list (74 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
+grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in
+their buttons) and the player (51 checks, on a generated 30-second clip with chapters, a sponsor
+part and subtitles: resume, seek, pause, volume kept across videos and restarts, subtitles,
+fullscreen, the end moving it to Watched, closing while playing, centred pills).
 
-Two more checks need the GPU and a real downloaded video, so they are run by hand
+Some checks need the GPU, so they are run by hand
 (`TAPE_GPU=1 TAPE_MEDIA=~/Videos/tape scripts/window-sandbox.sh OUT /usr/bin/python3 ...`):
-`tests/window/measure.py VIDEO_ID` measures CPU and memory, and
+`tests/window/kwin_blur.py` (with `TAPE_COMPOSITOR=kwin`: a headless KWin, checking the frosted
+glass is blurred right to the window's edges and not outside its rounded corners),
+`tests/window/measure.py VIDEO_ID` measures CPU and memory (`SMAPS=1`: where, mapping by
+mapping), `tests/window/stress.py VIDEO_ID` puts 2000 videos in the list, plays the video 30 times,
+hammers the player's keys and edits the list from outside meanwhile (about 15 minutes),
+`tests/window/fps.py VIDEO_ID` counts the frames drawn while idle, scrolling and playing, and
 `tests/window/decoders.py VIDEO_ID SECONDS` plays the video with each of mpv's decoders and
 compares the picture with ffmpeg's own (it found the damaged picture fixed by `fbo-format`).
 For looking into playback problems, `tape window` also reads `TAPE_HWDEC` (mpv's `--hwdec`),

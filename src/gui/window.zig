@@ -152,6 +152,8 @@ pub const Window = struct {
     /// The blur and input regions need sending again.
     regions_stale: bool = true,
     blur_available: bool = false,
+    /// The compositor is KWin (it offers its own globals): see sendRegions.
+    kwin: bool = false,
 
     frame_pending: bool = false,
     closed: bool = false,
@@ -411,22 +413,28 @@ pub const Window = struct {
             p.wl_surface.set_input_region(c, self.surface, input);
             p.wl_region.destroy(c, input);
         } else |_| {}
-        // Blur: the window's shape, a strip per row where the corners curve.
+        // Blur: the window's shape, a strip per row where the corners curve. KWin (6.8) reads this
+        // region from the window's own top-left (its window geometry), not the surface's as the
+        // protocol says, and cuts it to the window: given with the shadow margin, the blur moved
+        // down and right by the margin, leaving sharp strips at the top and left and a square
+        // bottom-right corner. tests/window/kwin_blur.py checks it on a real KWin. Elsewhere, as
+        // the protocol says: from the surface's corner, so past the margin.
         const effect = self.effect orelse return;
+        const o: i32 = if (self.kwin) 0 else m;
         const region = p.wl_compositor.create_region(c, compositor) catch return;
         defer p.wl_region.destroy(c, region);
         const r: i32 = if (self.floating()) @intFromFloat(@ceil(radius)) else 0;
         const w = self.width;
         const h = self.height;
         if (r == 0) {
-            p.wl_region.add(c, region, m, m, w, h);
+            p.wl_region.add(c, region, o, o, w, h);
         } else {
-            p.wl_region.add(c, region, m, m + r, w, h - 2 * r);
+            p.wl_region.add(c, region, o, o + r, w, h - 2 * r);
             var y: i32 = 0;
             while (y < r) : (y += 1) {
                 const inset = cornerInset(@floatFromInt(r), @as(f32, @floatFromInt(y)) + 0.5);
-                p.wl_region.add(c, region, m + inset, m + y, w - 2 * inset, 1);
-                p.wl_region.add(c, region, m + inset, m + h - 1 - y, w - 2 * inset, 1);
+                p.wl_region.add(c, region, o + inset, o + y, w - 2 * inset, 1);
+                p.wl_region.add(c, region, o + inset, o + h - 1 - y, w - 2 * inset, 1);
             }
         }
         p.ext_background_effect_surface_v1.set_blur_region(c, effect, region);
@@ -533,6 +541,8 @@ pub const Window = struct {
         switch (event) {
             .global => |g| {
                 const name = std.mem.span(g.interface);
+                // Only KWin offers these: it reads the blur region differently (sendRegions).
+                if (std.mem.eql(u8, name, "org_kde_kwin_blur_manager") or std.mem.eql(u8, name, "org_kde_plasma_shell")) self.kwin = true;
                 const Want = struct { []const u8, *const wl.Interface, u32 };
                 const wants = [_]Want{
                     .{ "wl_compositor", p.wl_compositor.interface, 6 },
@@ -964,7 +974,8 @@ pub fn cornerInset(r: f32, y: f32) i32 {
     // The superellipse |x|^4 + |y|^4 = r^4, from the corner's centre.
     const dy = @max(0, r - y);
     const dx = std.math.pow(f32, @max(0, std.math.pow(f32, r, 4) - std.math.pow(f32, dy, 4)), 0.25);
-    return @intFromFloat(@ceil(r - dx));
+    // A hair under: pow's rounding (25.999998 for 26) would otherwise give a 1 px step.
+    return @intFromFloat(@max(0, @ceil(r - dx - 1e-3)));
 }
 
 test "the blur's steps follow the squircle" {

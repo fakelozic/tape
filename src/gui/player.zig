@@ -122,6 +122,9 @@ fn baseline(top: f32, size: f32) f32 {
     return top + size * 0.97;
 }
 
+/// Words centred in a box: see fonts.centredBaseline.
+const centred = fonts_mod.centredBaseline;
+
 pub const Reply = enum { none, redraw, close, fullscreen, move };
 
 pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, subtitles, fullscreen, panel, top };
@@ -158,6 +161,8 @@ pub const Player = struct {
     paused: bool = false,
     eof: bool = false,
     volume: f64 = 100,
+    /// mpv has reported the time at least once.
+    time_known: bool = false,
     muted: bool = false,
     chapter: i64 = -1,
     chapters: std.ArrayList(Chapter) = .empty,
@@ -198,7 +203,7 @@ pub const Player = struct {
     /// Starts playing `file` from `start` seconds. The window's GL context must be current
     /// (it is, between `begin` and `present`, and the app calls this from input handling after
     /// a `begin` below).
-    pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool) why.Error!*Player {
+    pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool, volume: f64) why.Error!*Player {
         const api = Mpv.get() catch {
             log.warnf("player.no_libmpv", "{f}", .{&why.last});
             return why.fail(.library, "libmpv isn't installed, so videos can't play here. Install it with: sudo dnf install mpv-libs", .{});
@@ -210,6 +215,9 @@ pub const Player = struct {
 
         var start_buf: [32]u8 = undefined;
         const start_z = std.fmt.bufPrintSentinel(&start_buf, "{d:.3}", .{@max(start, 0)}, 0) catch unreachable;
+        const level = if (std.math.isNan(volume)) 100 else std.math.clamp(volume, 0, 100);
+        var volume_buf: [32]u8 = undefined;
+        const volume_z = std.fmt.bufPrintSentinel(&volume_buf, "{d:.1}", .{level}, 0) catch unreachable;
         const options = [_][2][*:0]const u8{
             .{ "vo", "libmpv" },
             // Not the person's mpv.conf or scripts: they would draw their own controls.
@@ -237,6 +245,8 @@ pub const Player = struct {
             .{ "keep-open", "yes" },
             .{ "audio-client-name", "tape" },
             .{ "start", start_z.ptr },
+            // As the person left it last time.
+            .{ "volume", volume_z.ptr },
             .{ "sid", "no" },
             .{ "sub-font", "Inter" },
             .{ "sub-font-size", "40" },
@@ -283,6 +293,7 @@ pub const Player = struct {
             .title = gpa.dupe(u8, title) catch "",
             .started_at = start,
             .subs_on = subs_on,
+            .volume = level,
             .last_motion = sys.monoNs(),
         };
         if (start > 5) self.resume_until = sys.monoNs() + resume_ns;
@@ -367,11 +378,16 @@ pub const Player = struct {
         sys.close(self.wake_fd);
         log.event("player.closed", "");
         self.gpa.destroy(self);
+        // libmpv brings ~70 libraries (ffmpeg, its codecs, CUDA's helpers): ~60 MB kept for
+        // nothing while the list shows. Loaded again for the next video.
+        Mpv.unload();
     }
 
     /// Where watching got to, in seconds.
+    /// Where it is, to carry on from next time. Until mpv has said (closed while loading, or a
+    /// file it couldn't open), still where it started: never 0 by mistake.
     pub fn position(self: *const Player) f64 {
-        return self.time;
+        return if (self.time_known) self.time else self.started_at;
     }
 
     /// Watched to the end (or to within the last 3 seconds, like the prototype).
@@ -519,7 +535,10 @@ pub const Player = struct {
             return;
         };
         switch (which) {
-            .time => self.time = @as(*const f64, @ptrCast(@alignCast(data))).*,
+            .time => {
+                self.time = @as(*const f64, @ptrCast(@alignCast(data))).*;
+                self.time_known = true;
+            },
             .duration => self.duration = @as(*const f64, @ptrCast(@alignCast(data))).*,
             .volume => self.volume = @as(*const f64, @ptrCast(@alignCast(data))).*,
             .pause => self.paused = @as(*const c_int, @ptrCast(@alignCast(data))).* != 0,
@@ -789,9 +808,9 @@ pub const Player = struct {
                 const pw = 14 + a + 12 + b + 14;
                 const r: Rect = .{ .x = (w - pw) / 2, .y = if (narrow) 58 else 60, .w = pw, .h = pill_h };
                 self.glass(p, r, pill_h / 2);
-                _ = self.fonts.drawText(p, words, st, r.x + 14, baseline(r.y + (pill_h - st.size) / 2, st.size), theme.text, null);
+                _ = self.fonts.drawText(p, words, st, r.x + 14, centred(r.y + pill_h / 2, st.size), theme.text, null);
                 const over: Rect = .{ .x = r.x + 14 + a + 6, .y = r.y, .w = b + 14, .h = pill_h };
-                _ = self.fonts.drawText(p, "Start over", st, over.x + 6, baseline(r.y + (pill_h - st.size) / 2, st.size), if (self.hoverOn(.start_over)) theme.text else theme.accent, null);
+                _ = self.fonts.drawText(p, "Start over", st, over.x + 6, centred(r.y + pill_h / 2, st.size), if (self.hoverOn(.start_over)) theme.text else theme.accent, null);
                 self.hit(over, .start_over);
             }
         }
@@ -807,7 +826,7 @@ pub const Player = struct {
         self.glass(p, back, pill_h / 2);
         if (self.hoverOn(.back)) p.box(back, pill_h / 2, .squircle, Color.white(0.08));
         ic.draw(&self.fonts.alpha, p, .back, back.x + 14 + 9, back.y + pill_h / 2, 18, theme.text);
-        _ = self.fonts.drawText(p, back_words, title_style, back.x + 14 + 18 + 6, baseline(back.y + (pill_h - 13) / 2, 13), theme.text, null);
+        _ = self.fonts.drawText(p, back_words, title_style, back.x + 14 + 18 + 6, centred(back.y + pill_h / 2, 13), theme.text, null);
         self.hit(back, .back);
         if (self.title.len > 0) {
             const max_w = @min(if (narrow) @as(f32, 220) else 420, w - back.x - back.w - 8 - edge);
@@ -815,7 +834,7 @@ pub const Player = struct {
                 const tw = @min(self.fonts.width(self.title, title_style, p.scale), max_w - 28);
                 const tr: Rect = .{ .x = back.x + back.w + 8, .y = edge, .w = tw + 28, .h = pill_h };
                 self.glass(p, tr, pill_h / 2);
-                _ = self.fonts.drawText(p, self.title, title_style, tr.x + 14, baseline(tr.y + (pill_h - 13) / 2, 13), theme.text, tw);
+                _ = self.fonts.drawText(p, self.title, title_style, tr.x + 14, centred(tr.y + pill_h / 2, 13), theme.text, tw);
                 self.hit(tr, .top);
             }
         }
@@ -894,7 +913,7 @@ pub const Player = struct {
         const now_text = progress.clock(&ab, @intFromFloat(@max(self.time, 0)));
         const total_words = std.fmt.bufPrint(&cb2, " / {s}", .{progress.clock(&bb, @intFromFloat(@max(self.duration, 0)))}) catch "";
         const tx = x + 6;
-        const tb = baseline(cy - 14 / 2 - 1, 14);
+        const tb = centred(cy, 14);
         const nw = self.fonts.drawText(p, now_text, time_style, tx, tb, theme.text, null);
         const dw = self.fonts.drawText(p, total_words, time_dim_style, tx + nw, tb, theme.dim, null);
         const time_end = tx + nw + dw;
@@ -908,7 +927,7 @@ pub const Player = struct {
             const room = rx - 8 - (time_end + 16);
             if (name.len > 0 and room > 40) {
                 const cw = @min(self.fonts.width(name, chip_style, p.scale), room);
-                _ = self.fonts.drawText(p, name, chip_style, rx - 8 - cw, baseline(cy - 12 / 2 - 1, 12), theme.dim, room);
+                _ = self.fonts.drawText(p, name, chip_style, rx - 8 - cw, centred(cy, 12), theme.dim, room);
             }
         }
 
@@ -927,7 +946,7 @@ pub const Player = struct {
             const bx = std.math.clamp(pt[0] - ww / 2, 8, w - ww - 8);
             const box: Rect = .{ .x = bx, .y = panel.y - 30, .w = ww, .h = 24 };
             self.glass(p, box, 9);
-            _ = self.fonts.drawText(p, words, tip_style, box.x + 8, baseline(box.y + 6, 11.5), theme.text, null);
+            _ = self.fonts.drawText(p, words, tip_style, box.x + 8, centred(box.y + box.h / 2, 11.5), theme.text, null);
         };
     }
 
