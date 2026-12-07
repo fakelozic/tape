@@ -35,6 +35,8 @@ pub const Paths = struct {
             break :blk state_buf.slice();
         };
         const state = sys.Path.join(&.{ state_root, "tape" }) catch return tooLong();
+        // `stateFile` can't fail later.
+        _ = sys.Path.join(&.{ state.slice(), "state.json" }) catch return tooLong();
         var videos_buf: [4096]u8 = undefined;
         const videos_root = videosFolder(home, config, &videos_buf);
         return .{
@@ -63,11 +65,16 @@ fn xdg(name: []const u8) ?[]const u8 {
 
 /// The Videos folder from `user-dirs.dirs` (it may be translated, like ~/Vidéos), else ~/Videos.
 fn videosFolder(home: []const u8, config: []const u8, buf: *[4096]u8) []const u8 {
-    const fallback = std.fmt.bufPrint(buf, "{s}/Videos", .{home}) catch return home;
-    const path = sys.Path.join(&.{ config, "user-dirs.dirs" }) catch return fallback;
+    // `buf` holds one answer: the file's, else (written only then) ~/Videos.
+    if (videosFromFile(home, config, buf)) |found| return found;
+    return std.fmt.bufPrint(buf, "{s}/Videos", .{home}) catch home;
+}
+
+fn videosFromFile(home: []const u8, config: []const u8, buf: *[4096]u8) ?[]const u8 {
+    const path = sys.Path.join(&.{ config, "user-dirs.dirs" }) catch return null;
     var text_buf: [16 * 1024]u8 = undefined;
-    const text = private_file.read(path.z(), &text_buf) catch return fallback;
-    return parseUserDirs(text, home, buf) orelse fallback;
+    const text = private_file.read(path.z(), &text_buf) catch return null;
+    return parseUserDirs(text, home, buf);
 }
 
 /// `XDG_VIDEOS_DIR="$HOME/Videos"` from the file's text. Only the two forms the spec allows:
@@ -79,17 +86,31 @@ pub fn parseUserDirs(text: []const u8, home: []const u8, buf: *[4096]u8) ?[]cons
         const prefix = "XDG_VIDEOS_DIR=\"";
         if (!std.mem.startsWith(u8, line, prefix) or line.len < prefix.len + 1 or line[line.len - 1] != '"') continue;
         const value = line[prefix.len .. line.len - 1];
-        const resolved = if (std.mem.startsWith(u8, value, "$HOME"))
+        // "$HOME" then "/" or nothing: "$HOMEX/…" is not $HOME (and so not allowed).
+        const at_home = std.mem.startsWith(u8, value, "$HOME") and (value.len == "$HOME".len or value["$HOME".len] == '/');
+        const resolved = if (at_home)
             std.fmt.bufPrint(buf, "{s}{s}", .{ home, value["$HOME".len..] }) catch return null
         else if (value.len > 0 and value[0] == '/')
             std.fmt.bufPrint(buf, "{s}", .{value}) catch return null
         else
             return null;
         const trimmed = std.mem.trimEnd(u8, resolved, "/");
-        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, std.mem.trimEnd(u8, home, "/"))) return null;
+        if (trimmed.len == 0 or samePath(trimmed, home)) return null;
         return trimmed;
     }
     return null;
+}
+
+/// Whether two absolute paths name the same place, written differently ("/a//b/" and "/a/b").
+fn samePath(a: []const u8, b: []const u8) bool {
+    var x = std.mem.tokenizeScalar(u8, a, '/');
+    var y = std.mem.tokenizeScalar(u8, b, '/');
+    while (true) {
+        const one = x.next();
+        const two = y.next();
+        if (one == null or two == null) return one == null and two == null;
+        if (!std.mem.eql(u8, one.?, two.?)) return false;
+    }
 }
 
 /// The programs tape runs.
@@ -173,4 +194,24 @@ test "the Videos folder comes from user-dirs.dirs" {
     try testing.expect(parseUserDirs("XDG_VIDEOS_DIR=\"films\"", "/home/a", &buf) == null);
     try testing.expect(parseUserDirs("XDG_VIDEOS_DIR=$HOME/Videos", "/home/a", &buf) == null);
     try testing.expect(parseUserDirs("", "/home/a", &buf) == null);
+    // "$HOME//" is $HOME too; "$HOMEfoo" isn't $HOME at all.
+    try testing.expect(parseUserDirs("XDG_VIDEOS_DIR=\"$HOME//\"", "/home/a", &buf) == null);
+    try testing.expect(parseUserDirs("XDG_VIDEOS_DIR=\"$HOME\"", "/home/a", &buf) == null);
+    try testing.expect(parseUserDirs("XDG_VIDEOS_DIR=\"$HOMEfoo\"", "/home/a", &buf) == null);
+    try testing.expect(parseUserDirs("XDG_VIDEOS_DIR=\"$HOMEfoo/v\"", "/home/a", &buf) == null);
+    try testing.expectEqualStrings("/home/a//films", parseUserDirs("XDG_VIDEOS_DIR=\"$HOME//films\"", "/home/a", &buf).?);
+}
+
+test "the fallback isn't overwritten by a value that didn't fit" {
+    var buf: [4096]u8 = undefined;
+    // No user-dirs.dirs here: ~/Videos.
+    try testing.expectEqualStrings("/home/a/Videos", videosFolder("/home/a", "/nonexistent/config", &buf));
+}
+
+test "a state folder too long for state.json is refused up front" {
+    // logs/ still fits, state.json doesn't.
+    var home: [4081]u8 = undefined;
+    @memset(&home, 'h');
+    home[0] = '/';
+    try testing.expectError(error.Usage, Paths.fromHome("/h", "/c", &home));
 }

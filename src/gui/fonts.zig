@@ -50,7 +50,9 @@ const FcFontSet = extern struct { nfont: c_int, sfont: c_int, fonts: [*]*FcPatte
 
 const HbApi = struct {
     hb_blob_create_from_file_or_fail: *const fn (path: [*:0]const u8) callconv(.c) ?*Blob,
+    hb_blob_destroy: *const fn (blob: *Blob) callconv(.c) void,
     hb_face_create: *const fn (blob: *Blob, index: c_uint) callconv(.c) *HbFace,
+    hb_face_destroy: *const fn (face: *HbFace) callconv(.c) void,
     hb_face_get_upem: *const fn (face: *HbFace) callconv(.c) c_uint,
     hb_font_create: *const fn (face: *HbFace) callconv(.c) *HbFont,
     hb_font_destroy: *const fn (font: *HbFont) callconv(.c) void,
@@ -61,6 +63,7 @@ const HbApi = struct {
     hb_ot_metrics_get_position: *const fn (font: *HbFont, metrics_tag: u32, position: *i32) callconv(.c) c_int,
     hb_font_get_nominal_glyph: *const fn (font: *HbFont, unicode: u32, glyph: *u32) callconv(.c) c_int,
     hb_buffer_create: *const fn () callconv(.c) *Buffer,
+    hb_buffer_destroy: *const fn (buf: *Buffer) callconv(.c) void,
     hb_buffer_clear_contents: *const fn (buf: *Buffer) callconv(.c) void,
     hb_buffer_add_utf8: *const fn (buf: *Buffer, text: [*]const u8, len: c_int, offset: c_uint, item_len: c_int) callconv(.c) void,
     hb_buffer_guess_segment_properties: *const fn (buf: *Buffer) callconv(.c) void,
@@ -75,12 +78,14 @@ const HbApi = struct {
 
 const RasterApi = struct {
     hb_raster_draw_create_or_fail: *const fn () callconv(.c) ?*Draw,
+    hb_raster_draw_destroy: *const fn (d: *Draw) callconv(.c) void,
     hb_raster_draw_set_scale_factor: *const fn (d: *Draw, x: f32, y: f32) callconv(.c) void,
     hb_raster_draw_set_transform: *const fn (d: *Draw, xx: f32, yx: f32, xy: f32, yy: f32, dx: f32, dy: f32) callconv(.c) void,
     hb_raster_draw_glyph: *const fn (d: *Draw, font: *HbFont, glyph: u32) callconv(.c) void,
     hb_raster_draw_render: *const fn (d: *Draw) callconv(.c) ?*Image,
     hb_raster_draw_recycle_image: *const fn (d: *Draw, img: *Image) callconv(.c) void,
     hb_raster_paint_create_or_fail: *const fn () callconv(.c) ?*Paint,
+    hb_raster_paint_destroy: *const fn (p: *Paint) callconv(.c) void,
     hb_raster_paint_set_scale_factor: *const fn (p: *Paint, x: f32, y: f32) callconv(.c) void,
     hb_raster_paint_set_transform: *const fn (p: *Paint, xx: f32, yx: f32, xy: f32, yy: f32, dx: f32, dy: f32) callconv(.c) void,
     hb_raster_paint_set_foreground: *const fn (p: *Paint, color: u32) callconv(.c) void,
@@ -172,6 +177,8 @@ const Sized = struct {
     y_fit: f32 = 1,
 };
 
+const LoadedFace = struct { path: [:0]const u8, index: u32, hb: *HbFace, color: bool };
+
 const SizedKey = struct { chain: u8, face: u16, px64: u32 };
 
 const GlyphKey = struct { chain: u8, face: u16, px64: u32, glyph: u32, sub: u8 };
@@ -196,6 +203,9 @@ pub const Placed = struct {
     y: f32,
     /// Byte offset in the text where this glyph's cluster starts.
     cluster: u32,
+    /// The pen after this glyph's advance, physical pixels: where it ends, whatever its offset
+    /// (a combining mark drawn back over the letter before it ends where that letter does).
+    pen_end: f32 = 0,
 };
 
 /// Text shaped at one size: glyphs in order, and how wide it is.
@@ -231,6 +241,10 @@ pub const Fonts = struct {
     frame: u64 = 0,
     /// Paths of the chosen faces live here.
     strings: std.heap.ArenaAllocator,
+    /// Every HarfBuzz face loaded, once per file and index: the chains for each weight and
+    /// slant mostly name the same files (Inter's one variable file, the emoji font), and each
+    /// face keeps its own tables and caches.
+    hb_faces: std.ArrayList(LoadedFace) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) why.Error!Fonts {
         const hb = try Hb.get();
@@ -251,12 +265,34 @@ pub const Fonts = struct {
             .buffer = hb.hb_buffer_create(),
             .draw = draw,
             .paint = paint,
-            .alpha = Atlas.init(gpa, 1024, .alpha) catch return why.fail(.library, "out of memory", .{}),
+            .alpha = Atlas.init(gpa, 1024, .alpha, false) catch return why.fail(.library, "out of memory", .{}),
             // Emoji only, and few: a quarter of the text atlas's area (1 MB, not 4), enough for
-            // ~600 at 1x; when full it is emptied and redrawn as needed.
-            .colour = Atlas.init(gpa, 512, .rgba) catch return why.fail(.library, "out of memory", .{}),
+            // ~600 at 1x; when full it is emptied and redrawn as needed. Made (in memory and on
+            // the GPU) with the first emoji: most lists never show one.
+            .colour = Atlas.init(gpa, 512, .rgba, true) catch return why.fail(.library, "out of memory", .{}),
             .strings = .init(gpa),
         };
+    }
+
+    /// Gives back HarfBuzz's fonts, faces and buffers and the atlases' memory (textures go
+    /// with the GL context).
+    pub fn deinit(self: *Fonts) void {
+        var sized = self.sized.valueIterator();
+        while (sized.next()) |s| self.hb.hb_font_destroy(s.font);
+        self.sized.deinit(self.gpa);
+        // The chains' faces are these, shared.
+        for (self.hb_faces.items) |lf| self.hb.hb_face_destroy(lf.hb);
+        self.hb_faces.deinit(self.gpa);
+        var lines = self.lines.valueIterator();
+        while (lines.next()) |l| self.gpa.free(l.line.glyphs);
+        self.lines.deinit(self.gpa);
+        self.glyphs.deinit(self.gpa);
+        self.hb.hb_buffer_destroy(self.buffer);
+        self.raster.hb_raster_draw_destroy(self.draw);
+        self.raster.hb_raster_paint_destroy(self.paint);
+        self.alpha.deinit();
+        self.colour.deinit();
+        self.strings.deinit();
     }
 
     fn chainIndex(weight: Weight, italic: bool) u8 {
@@ -322,18 +358,38 @@ pub const Fonts = struct {
     }
 
     fn face(self: *Fonts, chain_index: u8, face_index: u16) ?*Face {
-        const f = &self.chain(chain_index).faces.items[face_index];
+        // No fonts at all (fontconfig found none): nothing to draw with, not a crash.
+        const faces = self.chain(chain_index).faces.items;
+        if (face_index >= faces.len) return null;
+        const f = &faces[face_index];
         if (f.failed) return null;
         if (f.hb == null) {
-            const blob = self.hb.hb_blob_create_from_file_or_fail(f.path) orelse {
+            const loaded = self.loadFace(f.path, f.index & 0xffff) orelse {
                 f.failed = true;
                 return null;
             };
-            const hf = self.hb.hb_face_create(blob, f.index & 0xffff);
-            f.hb = hf;
-            f.color = self.hb.hb_ot_color_has_paint(hf) != 0 or self.hb.hb_ot_color_has_layers(hf) != 0 or self.hb.hb_ot_color_has_png(hf) != 0;
+            f.hb = loaded.hb;
+            f.color = loaded.color;
         }
         return f;
+    }
+
+    /// The HarfBuzz face for face `index` of the file at `path`, loaded once and shared.
+    fn loadFace(self: *Fonts, path: [:0]const u8, index: u32) ?LoadedFace {
+        for (self.hb_faces.items) |lf| if (lf.index == index and std.mem.eql(u8, lf.path, path)) return lf;
+        self.hb_faces.ensureUnusedCapacity(self.gpa, 1) catch return null;
+        const blob = self.hb.hb_blob_create_from_file_or_fail(path) orelse return null;
+        const hf = self.hb.hb_face_create(blob, index);
+        // The face keeps its own reference to the file's bytes.
+        self.hb.hb_blob_destroy(blob);
+        const lf: LoadedFace = .{
+            .path = path,
+            .index = index,
+            .hb = hf,
+            .color = self.hb.hb_ot_color_has_paint(hf) != 0 or self.hb.hb_ot_color_has_layers(hf) != 0 or self.hb.hb_ot_color_has_png(hf) != 0,
+        };
+        self.hb_faces.appendAssumeCapacity(lf);
+        return lf;
     }
 
     /// The face that has `c`: the first in the chain whose character set holds it.
@@ -427,24 +483,24 @@ pub const Fonts = struct {
         var glyphs: std.ArrayList(Placed) = .empty;
         errdefer glyphs.deinit(self.gpa);
         var pen: f32 = 0;
-        // Ascender and descender of the primary face, so lines line up whatever they contain.
-        var ascender: f32 = style.size * 0.95;
-        var descender: f32 = style.size * 0.25;
+        // Ascender and descender of the primary face, so lines line up whatever they contain
+        // (physical pixels, like the face's own; guessed if there is no face).
+        const px: f32 = @as(f32, @floatFromInt(px64)) / 64.0;
+        var ascender: f32 = px * 0.95;
+        var descender: f32 = px * 0.25;
         const primary = self.primaryFace(ci);
         if (primary) |pf| if (self.sizedFont(ci, pf, px64, style.weight)) |s| {
             ascender = s.ascender;
             descender = s.descender;
         };
-        const safe = std.unicode.Utf8View.init(text) catch return .{ .glyphs = &.{}, .width = 0, .px64 = px64, .ascender = ascender, .descender = descender };
-        // Split into runs of one face.
-        var it = safe.iterator();
+        // Split into runs of one face. Bad UTF-8 (a title cut mid-character by someone) is
+        // read as U+FFFD a byte at a time, as HarfBuzz itself does, not as no text at all.
         var run_start: usize = 0;
         var run_face: ?u16 = null;
         var pos: usize = 0;
         while (true) {
             const at = pos;
-            const cp = it.nextCodepoint();
-            if (cp) |c| pos += std.unicode.utf8CodepointSequenceLength(c) catch 1;
+            const cp: ?u21 = if (pos < text.len) lossy(text, &pos) else null;
             const f: ?u16 = if (cp) |c| blk: {
                 // Marks, joiners and selectors stay with what they follow.
                 if (run_face != null and joins(c)) break :blk run_face;
@@ -480,6 +536,7 @@ pub const Fonts = struct {
                 .x = pen.* + @as(f32, @floatFromInt(p.x_offset)) / 64,
                 .y = -@as(f32, @floatFromInt(p.y_offset)) / 64,
                 .cluster = info.cluster,
+                .pen_end = pen.* + @as(f32, @floatFromInt(p.x_advance)) / 64,
             });
             pen.* += @as(f32, @floatFromInt(p.x_advance)) / 64;
         }
@@ -497,14 +554,24 @@ pub const Fonts = struct {
         if (line.width <= max * scale) return text.len;
         const dots = self.shape("…", style, scale).width;
         const room = max * scale - dots;
-        // The first glyph that ends past the room starts the cut; cut at its cluster.
         var cut: usize = text.len;
-        for (line.glyphs, 0..) |g, i| {
-            const end = if (i + 1 < line.glyphs.len) line.glyphs[i + 1].x else line.width;
-            if (end > room) {
+        if (inLogicalOrder(line.glyphs)) {
+            // The first glyph that ends past the room starts the cut; cut at its cluster.
+            for (line.glyphs) |g| if (g.pen_end > room) {
                 cut = g.cluster;
                 break;
+            };
+        } else {
+            // Right-to-left runs come in visual order: the longest start that fits, measured.
+            var lo: usize = 0;
+            var hi: usize = text.len;
+            while (lo < hi) {
+                var mid = lo + (hi - lo + 1) / 2;
+                while (mid > lo and mid < text.len and (text[mid] & 0xc0) == 0x80) mid -= 1;
+                if (mid == lo) break;
+                if (self.shape(text[0..mid], style, scale).width <= room) lo = mid else hi = mid - 1;
             }
+            cut = lo;
         }
         if (cut > text.len) cut = text.len;
         // Never leave half a character, or a space before the dots.
@@ -557,6 +624,9 @@ pub const Fonts = struct {
         r.hb_raster_image_get_extents(img, &e);
         const atlas = if (s.color) &self.colour else &self.alpha;
         if (e.width == 0 or e.height == 0) return .{ .slot = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, .left = 0, .top = 0, .color = s.color, .generation = atlas.generation, .empty = true };
+        // Bigger than the whole atlas: emptying it would not help, and would throw away every
+        // other glyph each time this one is asked for.
+        if (!atlas.couldHold(e.width, e.height)) return null;
         const slot = atlas.alloc(e.width, e.height) orelse blk: {
             // Full: start again. Glyphs drawn earlier this frame are drawn again next frame.
             atlas.clear();
@@ -641,6 +711,35 @@ pub const Fonts = struct {
     }
 };
 
+/// The next character of `text` at `pos.*` (moved past it); bad UTF-8 is U+FFFD, one byte.
+fn lossy(text: []const u8, pos: *usize) u21 {
+    const start = pos.*;
+    const len = std.unicode.utf8ByteSequenceLength(text[start]) catch {
+        pos.* += 1;
+        return 0xfffd;
+    };
+    if (start + len > text.len) {
+        pos.* += 1;
+        return 0xfffd;
+    }
+    const c = std.unicode.utf8Decode(text[start..][0..len]) catch {
+        pos.* += 1;
+        return 0xfffd;
+    };
+    pos.* += len;
+    return c;
+}
+
+/// Whether the glyphs' clusters never go backwards (no right-to-left run).
+fn inLogicalOrder(glyphs: []const Placed) bool {
+    var last: u32 = 0;
+    for (glyphs) |g| {
+        if (g.cluster < last) return false;
+        last = g.cluster;
+    }
+    return true;
+}
+
 /// Characters that belong to the run before them: combining marks, joiners, variation selectors,
 /// emoji modifiers and tags.
 fn joins(c: u21) bool {
@@ -653,6 +752,27 @@ fn joins(c: u21) bool {
 /// Pictographs that should come from a colour face even when a text face has them.
 fn isEmoji(c: u21) bool {
     return (c >= 0x1F300 and c <= 0x1FAFF) or (c >= 0x2600 and c <= 0x27BF and c != 0x2713 and c != 0x2714) or (c >= 0x1F1E6 and c <= 0x1F1FF);
+}
+
+test "bad UTF-8 is read a byte at a time as U+FFFD" {
+    const t = std.testing;
+    const s = "a\xffé\xe6\x97";
+    var pos: usize = 0;
+    try t.expectEqual(@as(u21, 'a'), lossy(s, &pos));
+    try t.expectEqual(@as(u21, 0xfffd), lossy(s, &pos));
+    try t.expectEqual(@as(usize, 2), pos);
+    try t.expectEqual(@as(u21, 'é'), lossy(s, &pos));
+    // A character cut short at the end: one byte at a time.
+    try t.expectEqual(@as(u21, 0xfffd), lossy(s, &pos));
+    try t.expectEqual(@as(u21, 0xfffd), lossy(s, &pos));
+    try t.expectEqual(s.len, pos);
+}
+
+test "right-to-left glyphs are noticed" {
+    const ltr = [_]Placed{ .{ .chain = 0, .face = 0, .glyph = 1, .x = 0, .y = 0, .cluster = 0 }, .{ .chain = 0, .face = 0, .glyph = 2, .x = 5, .y = 0, .cluster = 1 } };
+    const rtl = [_]Placed{ .{ .chain = 0, .face = 0, .glyph = 1, .x = 0, .y = 0, .cluster = 2 }, .{ .chain = 0, .face = 0, .glyph = 2, .x = 5, .y = 0, .cluster = 0 } };
+    try std.testing.expect(inLogicalOrder(&ltr));
+    try std.testing.expect(!inLogicalOrder(&rtl));
 }
 
 test "x-heights are fitted to whole pixels, gently" {

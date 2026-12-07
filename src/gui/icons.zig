@@ -29,6 +29,9 @@ pub const Icon = enum {
     folder,
     search,
     close,
+    /// Double chevrons, for the player's seek badge.
+    rewind,
+    fast_forward,
 };
 
 const Part = union(enum) {
@@ -66,6 +69,9 @@ fn parts(icon: Icon) []const Part {
             .{ .path = .{ .d = "M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" } },
         },
         .back => &.{.{ .path = .{ .d = "M15 18l-6-6 6-6", .width = 2.2 } }},
+        // Centred on the box: x 5.5..18.5, y 6..18.
+        .rewind => &.{.{ .path = .{ .d = "M11.5 6l-6 6 6 6M18.5 6l-6 6 6 6", .width = 2.4 } }},
+        .fast_forward => &.{.{ .path = .{ .d = "M5.5 6l6 6-6 6M12.5 6l6 6-6 6", .width = 2.4 } }},
         .back10 => &.{.{ .path = .{ .d = "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" } }},
         .forward10 => &.{.{ .path = .{ .d = "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" } }},
         .volume => &.{
@@ -388,6 +394,8 @@ pub const Cache = struct {
         const key: Key = .{ .icon = icon, .size = px };
         const slot = blk: {
             if (self.entries.get(key)) |e| if (e.generation == atlas.generation) break :blk e.slot;
+            // Never fits: don't empty the atlas for it (every frame).
+            if (!atlas.couldHold(px, px)) return;
             const slot = atlas.alloc(px, px) orelse b: {
                 atlas.clear();
                 break :b atlas.alloc(px, px) orelse return;

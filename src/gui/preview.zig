@@ -21,6 +21,9 @@ fn id(s: *const [11]u8) [11]u8 {
 }
 
 pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, scene: Scene) why.Error!void {
+    // NaN, 0 or 1e9 would make no picture, or one too big for memory and for GL.
+    if (!(scale >= 0.5 and scale <= 4)) return why.fail(.usage, "the scale must be between 0.5 and 4", .{});
+    if (w < 200 or h < 150 or w > 8192 or h > 8192) return why.fail(.usage, "the size must be between 200x150 and 8192x8192", .{});
     var gpu = try egl.Gpu.init(egl.platform_surfaceless, null);
     defer gpu.deinit();
     var renderer = try gfx.Renderer.init(null);
@@ -133,7 +136,7 @@ pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, 
     api.glFramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
     if (api.glCheckFramebufferStatus(gl.FRAMEBUFFER) != gl.FRAMEBUFFER_COMPLETE) return why.fail(.library, "can't draw off screen", .{});
     renderer.draw(&painter, sw, sh, gfx.clear);
-    const pixels = gpa.alloc(u8, sw * sh * 4) catch return why.fail(.state, "out of memory", .{});
+    const pixels = gpa.alloc(u8, @as(usize, sw) * sh * 4) catch return why.fail(.state, "out of memory", .{});
     defer gpa.free(pixels);
     api.glPixelStorei(gl.PACK_ALIGNMENT, 1);
     api.glReadPixels(0, 0, @intCast(sw), @intCast(sh), gl.RGBA, gl.UNSIGNED_BYTE, pixels.ptr);

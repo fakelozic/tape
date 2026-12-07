@@ -2,8 +2,8 @@
 //! (its render API, on the window's OpenGL context), and the controls are drawn over it the way
 //! the approved prototype shows: a frosted "‹ List" pill and the title at the top, and a frosted
 //! panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
-//! volume, the time, the chapter's name, subtitles and fullscreen. The controls fade after 2.5 s
-//! without the pointer moving, while playing.
+//! volume, the time, the chapter's name, subtitles and fullscreen. The controls fade after 1.5 s
+//! without the pointer moving, playing or paused (not while the pointer rests on them).
 //!
 //! libmpv is loaded when the first video plays, so the list works without it.
 
@@ -20,6 +20,7 @@ const fonts_mod = @import("fonts.zig");
 const icons = @import("icons.zig");
 const window_mod = @import("window.zig");
 const theme = @import("ui.zig").theme;
+const text_mod = @import("../text.zig");
 
 const Rect = gfx.Rect;
 const Color = gfx.Color;
@@ -46,6 +47,9 @@ const param_api_type = 1;
 const param_opengl_init = 2;
 const param_opengl_fbo = 3;
 const param_flip_y = 4;
+/// MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: 0 so a render never waits for the frame's display
+/// time (the UI thread draws the controls too); paired with `video-timing-offset=0`.
+const param_block_for_target_time = 12;
 
 const format_none = 0;
 const format_string = 1;
@@ -58,6 +62,7 @@ const event_shutdown = 1;
 const event_log = 2;
 const event_end_file = 7;
 const event_file_loaded = 8;
+const event_playback_restart = 21;
 const event_property = 22;
 
 const end_error = 4;
@@ -101,10 +106,19 @@ const edge: f32 = 14;
 const panel_h: f32 = 80;
 const panel_radius: f32 = 20;
 const button: f32 = 34;
-const fade_after_ns: u64 = 2500 * std.time.ns_per_ms;
+const fade_after_ns: u64 = 1500 * std.time.ns_per_ms;
 const fade_ns: f32 = 250 * std.time.ns_per_ms;
 const flash_ns: u64 = 350 * std.time.ns_per_ms;
 const resume_ns: u64 = 4 * std.time.ns_per_s;
+/// A seek mpv hasn't finished: another goes after this long anyway, so dragging stays live.
+const seek_retry_ns: u64 = 250 * std.time.ns_per_ms;
+/// A seek that never reports back (it failed quietly): the knob goes back to mpv's time.
+const seek_lost_ns: u64 = 3 * std.time.ns_per_s;
+/// The ±5 s / ±10 s badge: taps this close together add up; it holds, then fades.
+const nudge_join_ns: u64 = 750 * std.time.ns_per_ms;
+const nudge_hold_ns: u64 = 400 * std.time.ns_per_ms;
+const nudge_fade_ns: u64 = 250 * std.time.ns_per_ms;
+const nudge_h: f32 = 72;
 const narrow_below: f32 = 520;
 const glass_tint = Color.rgba(0x17191a, 0.5);
 const glass_border = Color.white(0.09);
@@ -117,6 +131,7 @@ const time_dim_style: Style = .{ .size = 14, .weight = .medium, .tabular = true 
 const chip_style: Style = .{ .size = 12, .weight = .semibold };
 const tip_style: Style = .{ .size = 11.5, .tabular = true };
 const message_style: Style = .{ .size = 13 };
+const nudge_style: Style = .{ .size = 15, .weight = .semibold, .tabular = true };
 
 fn baseline(top: f32, size: f32) f32 {
     return top + size * 0.97;
@@ -153,6 +168,11 @@ pub const Player = struct {
     fbo: gl.Uint = 0,
     tex_w: u32 = 0,
     tex_h: u32 = 0,
+    /// The frame drawn shows frosted glass (the controls, a badge, the flash): only then are
+    /// the mipmaps it samples needed.
+    glass_used: bool = false,
+    /// mpv drew a frame since the mipmaps were last made.
+    mips_stale: bool = false,
 
     // What mpv says.
     title: []const u8,
@@ -169,7 +189,10 @@ pub const Player = struct {
     sub_tracks: usize = 0,
     /// The track the subtitles button shows.
     sub_track: ?i64 = null,
+    /// A subtitle track shows now.
     subs_on: bool = false,
+    /// The person wants subtitles: kept through a video that has none, for the next one.
+    subs_wanted: bool = false,
     loaded: bool = false,
     /// Why it can't play, if it can't.
     failed: ?[]const u8 = null,
@@ -196,7 +219,21 @@ pub const Player = struct {
     animating: bool = false,
     wants_frame: bool = false,
     cursor_hidden: bool = false,
-    subs_lifted: bool = false,
+    /// The `sub-margin-y` last sent (0: none yet).
+    last_sub_margin: u32 = 0,
+
+    // Seeking. The knob shows `scrub` (where the person asked for) until mpv has got there, so it
+    // never jumps back to a keyframe while dragging. At most one seek is with mpv at a time;
+    // what is asked meanwhile waits in `seek_want` (only the latest counts).
+    scrub: ?f64 = null,
+    seek_want: ?SeekWant = null,
+    /// When the seek with mpv now was sent (0: none).
+    seek_busy_since: u64 = 0,
+    /// The ±5 s / ±10 s badge, after a key seek.
+    nudge: ?Nudge = null,
+
+    const SeekWant = struct { t: f64, exact: bool };
+    const Nudge = struct { forward: bool, seconds: f64, at: u64 };
 
     // -----------------------------------------------------------------------------------------
 
@@ -208,6 +245,10 @@ pub const Player = struct {
             log.warnf("player.no_libmpv", "{f}", .{&why.last});
             return why.fail(.library, "libmpv isn't installed, so videos can't play here. Install it with: sudo dnf install mpv-libs", .{});
         };
+        // Checked before anything is made: nothing below needs undoing by hand.
+        var path_buf: [4200]u8 = undefined;
+        const path_z = std.fmt.bufPrintSentinel(&path_buf, "{s}", .{file}, 0) catch
+            return why.fail(.state, "the file's name is too long", .{});
         const mpv = api.mpv_create() orelse return why.fail(.library, "libmpv couldn't start", .{});
         errdefer api.mpv_terminate_destroy(mpv);
         const wake_fd = sys.eventFd() catch return why.fail(.library, "no eventfd for the player", .{});
@@ -243,6 +284,9 @@ pub const Player = struct {
             .{ "linear-downscaling", "no" },
             .{ "dscale", "catmull_rom" },
             .{ "keep-open", "yes" },
+            // Rendering doesn't wait for a frame's display time (see `render`): mpv's render.h
+            // pairs that with no timing offset.
+            .{ "video-timing-offset", "0" },
             .{ "audio-client-name", "tape" },
             .{ "start", start_z.ptr },
             // As the person left it last time.
@@ -292,7 +336,7 @@ pub const Player = struct {
             .wake_fd = wake_fd,
             .title = gpa.dupe(u8, title) catch "",
             .started_at = start,
-            .subs_on = subs_on,
+            .subs_wanted = subs_on,
             .volume = level,
             .last_motion = sys.monoNs(),
         };
@@ -329,11 +373,6 @@ pub const Player = struct {
         };
         for (watched) |wch| _ = api.mpv_observe_property(mpv, @backingInt(wch[0]), wch[1], wch[2]);
 
-        var path_buf: [4200]u8 = undefined;
-        const path_z = std.fmt.bufPrintSentinel(&path_buf, "{s}", .{file}, 0) catch {
-            self.close();
-            return why.fail(.state, "the file's name is too long", .{});
-        };
         self.command(&.{ "loadfile", path_z.ptr });
         log.eventf("player.open", "start={d:.1}", .{start});
         return self;
@@ -383,31 +422,43 @@ pub const Player = struct {
         Mpv.unload();
     }
 
-    /// Where watching got to, in seconds.
-    /// Where it is, to carry on from next time. Until mpv has said (closed while loading, or a
-    /// file it couldn't open), still where it started: never 0 by mistake.
+    /// Where it is, to carry on from next time, in seconds: where a seek was asked for, even if
+    /// mpv isn't there yet. Until mpv has said (closed while loading, or a file it couldn't
+    /// open), still where it started: never 0 by mistake.
     pub fn position(self: *const Player) f64 {
-        return if (self.time_known) self.time else self.started_at;
+        return self.scrub orelse (if (self.time_known) self.time else self.started_at);
     }
 
-    /// Watched to the end (or to within the last 3 seconds, like the prototype).
+    /// The time the seek bar and the clock show.
+    pub fn shownTime(self: *const Player) f64 {
+        return self.scrub orelse self.time;
+    }
+
+    /// Watched to the end (or to within the last 3 seconds, like the prototype). mpv's own time,
+    /// not a seek it hasn't made: dragging near the end and going back isn't watching it.
     pub fn finished(self: *const Player) bool {
         if (self.eof) return true;
         return self.loaded and self.duration > 0 and self.time >= self.duration - 3;
     }
 
+    /// Whether the person wants subtitles (for the next video), whether or not this one has any.
     pub fn subtitlesOn(self: *const Player) bool {
-        return self.subs_on;
+        return self.subs_wanted;
     }
 
     // -----------------------------------------------------------------------------------------
     // Talking to mpv.
 
     fn command(self: *Player, args: []const [*:0]const u8) void {
+        _ = self.commandOk(args);
+    }
+
+    fn commandOk(self: *Player, args: []const [*:0]const u8) bool {
         var list: [8]?[*:0]const u8 = @splat(null);
         for (args, 0..) |a, i| list[i] = a;
         const rc = self.api.mpv_command(self.mpv, &list);
         if (rc < 0) log.warnf("player.command", "{s}: {s}", .{ args[0], self.api.mpv_error_string(rc) });
+        return rc >= 0;
     }
 
     fn setFlag(self: *Player, name: [*:0]const u8, on: bool) void {
@@ -420,17 +471,65 @@ pub const Player = struct {
         _ = self.api.mpv_set_property(self.mpv, name, format_double, &x);
     }
 
+    /// Seeks to `seconds`: the knob shows it at once, mpv gets there when it can. `exact` for
+    /// the place a drag ends (or a jump), keyframes while dragging (fast).
     fn seekTo(self: *Player, seconds: f64, exact: bool) void {
+        const t = clampSeek(seconds, self.duration);
+        self.scrub = t;
+        self.seek_want = .{ .t = t, .exact = exact };
+        self.pumpSeek(sys.monoNs());
+    }
+
+    /// Sends the seek that waits, if mpv is free (or has taken long, or it is the exact one).
+    fn pumpSeek(self: *Player, now: u64) void {
+        const want = self.seek_want orelse return;
+        if (!seekMayGo(self.seek_busy_since, now, want.exact)) return;
+        self.seek_want = null;
         var buf: [32]u8 = undefined;
-        const z = std.fmt.bufPrintSentinel(&buf, "{d:.3}", .{std.math.clamp(seconds, 0, @max(self.duration - 0.5, 0))}, 0) catch return;
-        self.command(&.{ "seek", z.ptr, if (exact) "absolute+exact" else "absolute+keyframes" });
-        self.time = seconds;
+        const z = std.fmt.bufPrintSentinel(&buf, "{d:.3}", .{want.t}, 0) catch return;
+        if (self.commandOk(&.{ "seek", z.ptr, if (want.exact) "absolute+exact" else "absolute+keyframes" })) {
+            self.seek_busy_since = @max(now, 1);
+        } else {
+            // Nothing to wait for (no file yet, say): show mpv's time again.
+            self.seek_busy_since = 0;
+            if (self.drag != .seek) self.scrub = null;
+        }
+    }
+
+    /// The seek mpv was doing has ended (or the file did): send what waits, and once nothing
+    /// is left to do, the knob follows mpv again.
+    fn seekDone(self: *Player) void {
+        // A newer seek (e.g. the exact one on release) may already be running when an earlier
+        // keyframe seek's restart event arrives: wait for the newer one instead of clearing scrub.
+        if (self.getFlag("seeking")) return;
+        self.seek_busy_since = 0;
+        if (self.getDouble("time-pos")) |t| {
+            self.time = t;
+            self.time_known = true;
+        }
+        self.pumpSeek(sys.monoNs());
+        if (self.drag != .seek and self.seek_want == null and self.seek_busy_since == 0) self.scrub = null;
+    }
+
+    fn forgetSeeks(self: *Player) void {
+        self.scrub = null;
+        self.seek_want = null;
+        self.seek_busy_since = 0;
     }
 
     fn seekBy(self: *Player, seconds: f64) void {
+        // A relative seek starts from mpv's own time: a drag's place no longer counts.
+        self.scrub = null;
+        self.seek_want = null;
         var buf: [32]u8 = undefined;
         const z = std.fmt.bufPrintSentinel(&buf, "{d}", .{seconds}, 0) catch return;
         self.command(&.{ "seek", z.ptr, "relative+exact" });
+    }
+
+    /// A seek from the keyboard: shows the ±seconds badge on its side.
+    fn nudgeBy(self: *Player, seconds: f64) void {
+        self.seekBy(seconds);
+        self.nudge = nextNudge(self.nudge, seconds, sys.monoNs());
     }
 
     fn togglePause(self: *Player) void {
@@ -456,7 +555,8 @@ pub const Player = struct {
 
     fn toggleSubtitles(self: *Player) void {
         if (self.sub_tracks == 0) return;
-        self.showSubtitles(!self.subs_on);
+        self.subs_wanted = !self.subs_on;
+        self.showSubtitles(self.subs_wanted);
     }
 
     /// Shows the best subtitle track (English, then Hindi, then the first), or none.
@@ -481,21 +581,30 @@ pub const Player = struct {
                 event_none => break,
                 event_property => {
                     const prop: *const EventProperty = @ptrCast(@alignCast(ev.data.?));
-                    self.property(@fromBackingInt(@intCast(ev.reply_userdata)), prop);
-                    changed = true;
+                    const which: Watch = @fromBackingInt(@intCast(ev.reply_userdata));
+                    self.property(which, prop);
+                    if (showsChange(which, self.shown)) changed = true;
                 },
                 event_file_loaded => {
                     self.loaded = true;
                     self.loadChapters();
                     self.countTracks();
-                    // Subtitles were on for the last video: on for this one too, if it has any.
-                    if (self.subs_on) self.showSubtitles(true);
+                    // Subtitles were on for the last video: on for this one too, if it has any
+                    // (one without keeps the wish for the next).
+                    if (self.subs_wanted) self.showSubtitles(true);
                     log.eventf("player.loaded", "duration={d:.1} chapters={d} subs={d}", .{ self.duration, self.chapters.items.len, self.sub_tracks });
+                    changed = true;
+                },
+                event_playback_restart => {
+                    self.seekDone();
                     changed = true;
                 },
                 event_end_file => {
                     const end: *const EventEndFile = @ptrCast(@alignCast(ev.data.?));
+                    self.forgetSeeks();
                     if (end.reason == end_error) {
+                        // Nothing to continue from.
+                        self.resume_until = 0;
                         const words = std.fmt.allocPrint(self.gpa, "This video can't be played: {s}.", .{self.api.mpv_error_string(end.err)}) catch null;
                         if (self.failed) |f| self.gpa.free(f);
                         self.failed = words;
@@ -524,6 +633,16 @@ pub const Player = struct {
         return changed;
     }
 
+    /// Whether news of `which` changes what is drawn. The time and the chapter show only on
+    /// the controls: with them gone (`shown` 0), mpv's several reports a second draw nothing new
+    /// (a playing video's own frames draw it anyway).
+    fn showsChange(which: Watch, shown: f32) bool {
+        return switch (which) {
+            .time, .chapter => shown > 0,
+            else => true,
+        };
+    }
+
     fn property(self: *Player, which: Watch, prop: *const EventProperty) void {
         const data = prop.data orelse {
             // Unavailable (no file yet, or none): back to defaults.
@@ -540,7 +659,10 @@ pub const Player = struct {
                 self.time_known = true;
             },
             .duration => self.duration = @as(*const f64, @ptrCast(@alignCast(data))).*,
-            .volume => self.volume = @as(*const f64, @ptrCast(@alignCast(data))).*,
+            // While the person drags it, their place counts (mpv's answers lag behind).
+            .volume => if (self.drag != .volume) {
+                self.volume = @as(*const f64, @ptrCast(@alignCast(data))).*;
+            },
             .pause => self.paused = @as(*const c_int, @ptrCast(@alignCast(data))).* != 0,
             .mute => self.muted = @as(*const c_int, @ptrCast(@alignCast(data))).* != 0,
             .eof => {
@@ -580,6 +702,12 @@ pub const Player = struct {
         var v: i64 = 0;
         if (self.api.mpv_get_property(self.mpv, name, format_int64, &v) < 0) return null;
         return v;
+    }
+
+    fn getFlag(self: *Player, name: [*:0]const u8) bool {
+        var v: c_int = 0;
+        if (self.api.mpv_get_property(self.mpv, name, format_flag, &v) < 0) return false;
+        return v != 0;
     }
 
     fn loadChapters(self: *Player) void {
@@ -639,35 +767,65 @@ pub const Player = struct {
     // -----------------------------------------------------------------------------------------
     // Drawing.
 
-    /// When the app should wake to draw again with nothing else happening (controls fading).
+    /// When the app should wake to draw again with nothing else happening: the soonest of the
+    /// controls fading, "Continuing from" going, a seek to send again, the badge fading.
     pub fn deadline(self: *const Player) ?u64 {
-        if (self.shown > 0 and self.canHide()) return self.last_motion + fade_after_ns;
-        if (self.resume_until != 0) return self.resume_until;
-        return null;
+        var at: ?u64 = null;
+        if (self.shown > 0 and self.canHide()) at = sooner(at, self.last_motion + fade_after_ns);
+        if (self.resume_until != 0) at = sooner(at, self.resume_until);
+        if (self.seek_busy_since != 0) {
+            if (self.seek_want != null) at = sooner(at, self.seek_busy_since + seek_retry_ns);
+            at = sooner(at, self.seek_busy_since + seek_lost_ns);
+        }
+        if (self.nudge) |n| at = sooner(at, n.at + nudge_hold_ns);
+        return at;
     }
 
+    fn sooner(a: ?u64, b: u64) u64 {
+        return if (a) |x| @min(x, b) else b;
+    }
+
+    /// Whether the controls may fade: playing or paused, but not while the pointer rests on
+    /// them, something is dragged, or there is nothing to watch yet.
     fn canHide(self: *const Player) bool {
-        if (self.paused or !self.loaded or self.failed != null or self.drag != .none) return false;
+        if (!self.loaded or self.failed != null or self.drag != .none) return false;
         if (self.pointer) |pt| for (self.hits.items) |h| {
             if ((h.what == .panel or h.what == .top or h.what == .back) and h.rect.contains(pt[0], pt[1])) return false;
         };
         return true;
     }
 
-    /// Draws into the video texture: call after `draw` (which sizes it), before the renderer
-    /// draws the frame.
+    /// Draws into the video texture: call after `draw` (which sizes it, and says whether glass
+    /// shows), before the renderer draws the frame.
     pub fn render(self: *Player, fw: u32, fh: u32) void {
         _ = fw;
         _ = fh;
+        if (self.texture == 0) return;
+        if (self.must_render) self.renderFrame();
+        // The glass samples the mipmaps: made again only when it shows over a new frame. Here,
+        // not with the frame: paused with the controls gone, the next frame drawn (the pointer
+        // moved, a key) shows glass over a picture whose mipmaps were never made.
+        if (mipsNeeded(self.mips_stale, self.glass_used)) {
+            const g = self.renderer.api;
+            g.glActiveTexture(gl.TEXTURE0);
+            g.glBindTexture(gl.TEXTURE_2D, self.texture);
+            g.glGenerateMipmap(gl.TEXTURE_2D);
+            self.mips_stale = false;
+        }
+    }
+
+    fn renderFrame(self: *Player) void {
         const ctx = self.render_ctx orelse return;
-        if (self.texture == 0 or !self.must_render) return;
         self.must_render = false;
         const g = self.renderer.api;
         const fbo: GlFbo = .{ .fbo = @intCast(self.fbo), .w = @intCast(self.tex_w), .h = @intCast(self.tex_h), .internal_format = 0 };
         var flip: c_int = 0;
+        // Never wait here for the frame's time: input and the controls would stall with it.
+        var block: c_int = 0;
         const params = [_]Param{
             .{ .kind = param_opengl_fbo, .data = &fbo },
             .{ .kind = param_flip_y, .data = &flip },
+            .{ .kind = param_block_for_target_time, .data = &block },
             .{ .kind = 0, .data = null },
         };
         _ = self.api.mpv_render_context_render(ctx, &params);
@@ -685,9 +843,7 @@ pub const Player = struct {
         // Software decoding uploads through pixel buffers: unbind, so glyph uploads read memory.
         g.glBindBuffer(pixel_unpack_buffer, 0);
         g.glPixelStorei(unpack_row_length, 0);
-        g.glActiveTexture(gl.TEXTURE0);
-        g.glBindTexture(gl.TEXTURE_2D, self.texture);
-        g.glGenerateMipmap(gl.TEXTURE_2D);
+        self.mips_stale = true;
     }
 
     /// After the frame is on screen: lets mpv time the next one.
@@ -704,6 +860,7 @@ pub const Player = struct {
         self.texture = self.renderer.texture(w, h, .rgba, null);
         g.glBindTexture(gl.TEXTURE_2D, self.texture);
         g.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        // Complete from the start (every level), whether or not glass ever asks for them again.
         g.glGenerateMipmap(gl.TEXTURE_2D);
         g.glBindFramebuffer(gl.FRAMEBUFFER, self.fbo);
         g.glFramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, self.texture, 0);
@@ -736,6 +893,7 @@ pub const Player = struct {
     /// Frosted glass over the video in `r`.
     fn glass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32, corner: gfx.Corner) void {
         if (self.texture != 0 and self.w > 0 and self.h > 0) {
+            self.glass_used = true;
             const uv = [4]f32{ r.x / self.w, r.y / self.h, (r.x + r.w) / self.w, (r.y + r.h) / self.h };
             p.blur(self.texture, r, radius, corner, uv, 4 + std.math.log2(@max(p.scale, 1)));
         }
@@ -750,12 +908,14 @@ pub const Player = struct {
         self.hits.clearRetainingCapacity();
         self.animating = false;
         self.wants_frame = false;
+        self.glass_used = false;
         const full: Rect = .{ .x = 0, .y = 0, .w = w, .h = h };
         const radius: f32 = if (floating) theme.window_radius else 0;
         self.ensureTexture(@intFromFloat(@round(w * p.scale)), @intFromFloat(@round(h * p.scale)));
 
-        p.box(full, radius, .squircle, Color.hex(0x000000));
-        if (self.texture != 0) p.image(self.texture, full, radius, .{ 0, 0, 1, 1 }, 1);
+        // The video fills the window, opaque (black where mpv leaves bands, whatever alpha it
+        // writes there): the window tells the compositor so, and nothing need go under it.
+        if (self.texture != 0) p.opaqueImage(self.texture, full, radius) else p.box(full, radius, .squircle, Color.hex(0x000000));
         if (self.failed) |words| {
             const tw = @min(self.fonts.width(words, message_style, p.scale), w - 48);
             _ = self.fonts.drawText(p, words, message_style, (w - tw) / 2, baseline(h * 0.42, 13), theme.dim, w - 48);
@@ -765,6 +925,14 @@ pub const Player = struct {
             _ = self.fonts.drawText(p, words, message_style, (w - tw) / 2, baseline(h * 0.42, 13), theme.faint, null);
         }
 
+        // A seek mpv took too long over (or never answered): send the next anyway.
+        if (self.seek_busy_since != 0 and now -| self.seek_busy_since >= seek_lost_ns) {
+            self.seek_busy_since = 0;
+            if (self.drag != .seek and self.seek_want == null) self.scrub = null;
+        }
+        self.pumpSeek(now);
+        const shown_time = self.shownTime();
+
         // Show or fade the controls.
         const want: f32 = if (!self.canHide() or now -| self.last_motion < fade_after_ns) 1 else 0;
         if (self.shown != want) {
@@ -772,14 +940,16 @@ pub const Player = struct {
             self.shown = if (want > self.shown) @min(want, self.shown + step) else @max(want, self.shown - step);
             if (self.shown != want) self.animating = true;
         }
-        // Subtitles move up above the panel while it shows (mpv counts in 720ths of the height).
-        const lift = want == 1 and self.subs_on;
-        if (lift != self.subs_lifted and self.loaded and h > 0) {
-            self.subs_lifted = lift;
-            var mb: [16]u8 = undefined;
-            const margin: f32 = if (lift) (panel_h + edge + 10) / h * 720 else 34;
-            const z = std.fmt.bufPrintSentinel(&mb, "{d}", .{@as(u32, @intFromFloat(@round(margin)))}, 0) catch "34";
-            self.command(&.{ "set", "sub-margin-y", z.ptr });
+        // Subtitles move up above the panel while it shows (mpv counts in 720ths of the height,
+        // so the margin changes with the window's height too: fullscreen, T, a resize).
+        if (self.loaded and h > 0) {
+            const margin = subMargin(want == 1 and self.subs_on, h);
+            if (margin != self.last_sub_margin) {
+                self.last_sub_margin = margin;
+                var mb: [16]u8 = undefined;
+                const z = std.fmt.bufPrintSentinel(&mb, "{d}", .{margin}, 0) catch "34";
+                self.command(&.{ "set", "sub-margin-y", z.ptr });
+            }
         }
         const hide_cursor = self.shown == 0 and self.pointer != null;
         if (hide_cursor != self.cursor_hidden) {
@@ -798,6 +968,17 @@ pub const Player = struct {
             ic.draw(&self.fonts.alpha, p, self.flash_icon, cx, cy, 30, theme.text);
             p.opacity = 1;
             self.animating = true;
+        }
+
+        // The ±seconds badge of a key seek, on its side.
+        if (self.nudge) |n| {
+            const age = now -| n.at;
+            if (nudgeAlpha(age)) |k| {
+                p.opacity = k;
+                self.drawNudge(p, ic, n, w, h);
+                p.opacity = 1;
+                if (age >= nudge_hold_ns) self.animating = true;
+            } else self.nudge = null;
         }
 
         const narrow = w < narrow_below;
@@ -865,7 +1046,7 @@ pub const Player = struct {
                 return t.x + @as(f32, @floatCast(std.math.clamp(s / d, 0, 1))) * t.w;
             }
         }.f;
-        const now_x = xOf(track, total, self.time);
+        const now_x = xOf(track, total, shown_time);
         const gap: f32 = 3;
         if (self.chapters.items.len > 1) {
             for (self.chapters.items, 0..) |c, i| {
@@ -917,7 +1098,7 @@ pub const Player = struct {
         var ab: [16]u8 = undefined;
         var bb: [16]u8 = undefined;
         var cb2: [24]u8 = undefined;
-        const now_text = progress.clock(&ab, @intFromFloat(@max(self.time, 0)));
+        const now_text = progress.clock(&ab, @intFromFloat(@max(shown_time, 0)));
         const total_words = std.fmt.bufPrint(&cb2, " / {s}", .{progress.clock(&bb, @intFromFloat(@max(self.duration, 0)))}) catch "";
         const tx = x + 6;
         const tb = centred(cy, 14);
@@ -946,15 +1127,42 @@ pub const Player = struct {
             var lbuf: [120]u8 = undefined;
             const name = self.chapterAt(at);
             const words = if (name.len > 0)
-                std.fmt.bufPrint(&lbuf, "{s} · {s}", .{ progress.clock(&tbuf, @intFromFloat(at)), name[0..@min(name.len, 90)] }) catch ""
+                std.fmt.bufPrint(&lbuf, "{s} · {s}", .{ progress.clock(&tbuf, @intFromFloat(at)), text_mod.utf8Prefix(name, 90) }) catch ""
             else
                 progress.clock(&tbuf, @intFromFloat(at));
-            const ww = self.fonts.width(words, tip_style, p.scale) + 16;
-            const bx = std.math.clamp(pt[0] - ww / 2, 8, w - ww - 8);
+            // Never wider than the window (a long chapter name in a narrow one): cut with "…".
+            const tw = @min(self.fonts.width(words, tip_style, p.scale), @max(20, w - 32));
+            const ww = tw + 16;
+            const bx = std.math.clamp(pt[0] - ww / 2, 8, @max(8, w - ww - 8));
             const box: Rect = .{ .x = bx, .y = panel.y - 30, .w = ww, .h = 24 };
             self.glass(p, box, 9, .squircle);
-            _ = self.fonts.drawText(p, words, tip_style, box.x + 8, centred(box.y + box.h / 2, 11.5), theme.text, null);
+            _ = self.fonts.drawText(p, words, tip_style, box.x + 8, centred(box.y + box.h / 2, 11.5), theme.text, tw);
         };
+    }
+
+    /// The badge: a frosted circle (a capsule when the words need more room) on the left for a
+    /// seek back, on the right for one ahead, the chevrons above the seconds, the two together
+    /// centred in it.
+    fn drawNudge(self: *Player, p: *gfx.Painter, ic: *icons.Cache, n: Nudge, w: f32, h: f32) void {
+        var buf: [32]u8 = undefined;
+        const secs: u32 = @intFromFloat(@min(@round(n.seconds), 99999));
+        const words = std.fmt.bufPrint(&buf, "{s}{d}s", .{ if (n.forward) "+" else "\u{2212}", secs }) catch return;
+        const tw = self.fonts.width(words, nudge_style, p.scale);
+        const bw = @max(nudge_h, tw + 36);
+        const cx = if (n.forward) w * 0.78 else w * 0.22;
+        const cy = h * 0.5;
+        const r: Rect = .{ .x = @round(cx - bw / 2), .y = @round(cy - nudge_h / 2), .w = bw, .h = nudge_h };
+        self.glass(p, r, nudge_h / 2, .round);
+        // The block: the chevrons' ink (half the icon's box: their paths span y 6..18 of 24),
+        // a gap, then the digits' capital height; centred as one.
+        const icon_size: f32 = 26;
+        const ink = icon_size / 2;
+        const gap: f32 = 6;
+        const cap = fonts_mod.cap_height * nudge_style.size;
+        const top = cy - (ink + gap + cap) / 2;
+        const mid = r.x + r.w / 2;
+        ic.draw(&self.fonts.alpha, p, if (n.forward) .fast_forward else .rewind, mid, top + ink / 2, icon_size, theme.text);
+        _ = self.fonts.drawText(p, words, nudge_style, mid - tw / 2, top + ink + gap + cap, theme.text, null);
     }
 
     fn chapterAt(self: *const Player, at: f32) []const u8 {
@@ -1012,8 +1220,12 @@ pub const Player = struct {
     pub fn handle(self: *Player, input: window_mod.Input, window: *Window) Reply {
         switch (input) {
             .motion => |m| {
+                const was_on = if (self.pointer) |pt| self.hitAt(pt[0], pt[1]) else null;
+                const was_hidden = self.cursor_hidden;
                 self.pointer = .{ m.x, m.y };
+                // Always: the controls' fade waits for the pointer to rest (`deadline`).
                 self.woke();
+                const dragging = self.drag != .none;
                 switch (self.drag) {
                     .seek => self.seekTo(self.seekFraction(m.x) * self.duration, false),
                     .volume => self.setVolume(self.volumeAt(m.x)),
@@ -1023,7 +1235,13 @@ pub const Player = struct {
                     },
                     .none => {},
                 }
-                return .redraw;
+                return if (motionShows(.{
+                    .shown = self.shown,
+                    .dragging = dragging,
+                    .was_on = was_on,
+                    .now_on = self.hitAt(m.x, m.y),
+                    .cursor_back = was_hidden,
+                })) .redraw else .none;
             },
             .leave => {
                 self.pointer = null;
@@ -1103,34 +1321,130 @@ pub const Player = struct {
             },
             .key => |k| {
                 if (!k.pressed) return .none;
-                self.woke();
                 const ks = @import("app.zig").keysyms;
-                switch (k.sym) {
-                    ' ', 'k' => if (!k.repeat) self.togglePause(),
-                    ks.Escape => return if (window.states.fullscreen) .fullscreen else .close,
-                    ks.Left => self.seekBy(-5),
-                    ks.Right => self.seekBy(5),
-                    'j' => self.seekBy(-10),
-                    'l' => self.seekBy(10),
-                    ks.Up => self.setVolume(self.volume + 5),
-                    ks.Down => self.setVolume(self.volume - 5),
-                    'f', ks.F11 => if (!k.repeat) return .fullscreen,
-                    't' => if (!k.repeat) return .fit,
-                    'm' => if (!k.repeat) {
-                        self.muted = !self.muted;
-                        self.setFlag("mute", self.muted);
-                    },
-                    'c' => if (!k.repeat) self.toggleSubtitles(),
-                    ks.Home => self.seekTo(0, true),
-                    else => return .none,
+                // Caps Lock (or Shift) gives 'K' for k: the same key.
+                const sym = ks.lower(k.sym);
+                // Single keys only: Ctrl and Alt combinations belong to the desktop.
+                if ((k.ctrl or k.alt) and sym != ks.Escape) return .none;
+                // Seeks show their badge, not the controls: hidden, they stay hidden (the badge
+                // says enough); showing, they stay a while longer.
+                const step: ?f64 = switch (sym) {
+                    ks.Left => -5,
+                    ks.Right => 5,
+                    'j' => -10,
+                    'l' => 10,
+                    else => null,
+                };
+                if (step) |by| {
+                    if (self.shown > 0) self.last_motion = sys.monoNs();
+                    self.nudgeBy(by);
+                    return .redraw;
                 }
-                return .redraw;
+                const reply: Reply = switch (sym) {
+                    ' ', 'k' => blk: {
+                        if (!k.repeat) self.togglePause();
+                        break :blk .redraw;
+                    },
+                    ks.Escape => if (window.states.fullscreen) .fullscreen else .close,
+                    ks.Up => blk: {
+                        self.setVolume(self.volume + 5);
+                        break :blk .redraw;
+                    },
+                    ks.Down => blk: {
+                        self.setVolume(self.volume - 5);
+                        break :blk .redraw;
+                    },
+                    'f', ks.F11 => if (k.repeat) .none else .fullscreen,
+                    't' => if (k.repeat) .none else .fit,
+                    'm' => blk: {
+                        if (!k.repeat) {
+                            self.muted = !self.muted;
+                            self.setFlag("mute", self.muted);
+                        }
+                        break :blk .redraw;
+                    },
+                    'c' => blk: {
+                        if (!k.repeat) self.toggleSubtitles();
+                        break :blk .redraw;
+                    },
+                    ks.Home => blk: {
+                        self.seekTo(0, true);
+                        break :blk .redraw;
+                    },
+                    else => return .none,
+                };
+                // Only a key that did something shows the controls.
+                self.woke();
+                return reply;
             },
             .focus, .resized => return .redraw,
             .text, .close => return .none,
         }
     }
 };
+
+/// What a pointer move changed, for `motionShows`.
+const Motion = struct {
+    /// The controls' opacity before it.
+    shown: f32,
+    dragging: bool,
+    /// What it was over before, and is now.
+    was_on: ?What,
+    now_on: ?What,
+    /// The cursor was hidden (it shows again).
+    cursor_back: bool,
+};
+
+/// Whether a pointer move needs a frame: the controls come back (or fade still), something is
+/// dragged, the pointer goes onto or off a control (its hover), or moves along the seek bar (the
+/// time under it). Elsewhere, over the video or the panel, it changes nothing drawn.
+fn motionShows(m: Motion) bool {
+    if (m.shown < 1 or m.dragging or m.cursor_back) return true;
+    if (m.was_on != m.now_on) return true;
+    return m.now_on == .seek;
+}
+
+/// Whether the mipmaps must be made now: mpv drew a frame they don't have yet, and the frame
+/// about to be drawn shows glass, which blurs from them.
+fn mipsNeeded(stale: bool, glass_used: bool) bool {
+    return stale and glass_used;
+}
+
+/// Where a seek may go: not past half a second before the end (mpv would end the file).
+fn clampSeek(seconds: f64, duration: f64) f64 {
+    if (std.math.isNan(seconds)) return 0;
+    const last = if (std.math.isNan(duration)) 0 else @max(duration - 0.5, 0);
+    return std.math.clamp(seconds, 0, last);
+}
+
+/// Whether a seek can be sent now: mpv is free, it is the exact one that ends a drag, or the
+/// one before has taken long enough.
+fn seekMayGo(busy_since: u64, now: u64, exact: bool) bool {
+    return busy_since == 0 or exact or now -| busy_since >= seek_retry_ns;
+}
+
+/// The badge after a key seek of `seconds` at `now`: taps the same way soon after each other
+/// add up; the other way starts again.
+fn nextNudge(prev: ?Player.Nudge, seconds: f64, now: u64) Player.Nudge {
+    const forward = seconds > 0;
+    if (prev) |n| if (n.forward == forward and now -| n.at < nudge_join_ns) {
+        return .{ .forward = forward, .seconds = n.seconds + @abs(seconds), .at = now };
+    };
+    return .{ .forward = forward, .seconds = @abs(seconds), .at = now };
+}
+
+/// How opaque the badge is `age` ns after its last tap; null once it is gone.
+fn nudgeAlpha(age: u64) ?f32 {
+    if (age >= nudge_hold_ns + nudge_fade_ns) return null;
+    if (age < nudge_hold_ns) return 1;
+    return 1 - @as(f32, @floatFromInt(age - nudge_hold_ns)) / @as(f32, @floatFromInt(nudge_fade_ns));
+}
+
+/// mpv's `sub-margin-y` (720ths of the height): above the panel while it shows, else low.
+fn subMargin(lift: bool, h: f32) u32 {
+    const margin: f32 = if (lift) (panel_h + edge + 10) / h * 720 else 34;
+    return @intFromFloat(std.math.clamp(@round(margin), 1, 720));
+}
 
 const Named = struct { name: []const u8, sponsor: bool };
 
@@ -1146,6 +1460,107 @@ fn chapterName(title: []const u8) Named {
         return .{ .name = rest, .sponsor = paid };
     }
     return .{ .name = title, .sponsor = false };
+}
+
+test "a pointer move draws only when something it is over changes" {
+    const t = std.testing;
+    const still: Motion = .{ .shown = 1, .dragging = false, .was_on = .panel, .now_on = .panel, .cursor_back = false };
+    try t.expect(!motionShows(still));
+    var m = still;
+    m.was_on = null;
+    m.now_on = null;
+    try t.expect(!motionShows(m));
+    m = still;
+    m.now_on = .play;
+    try t.expect(motionShows(m));
+    m = still;
+    m.was_on = .seek;
+    m.now_on = .seek;
+    try t.expect(motionShows(m));
+    m = still;
+    m.shown = 0;
+    try t.expect(motionShows(m));
+    m = still;
+    m.shown = 0.5;
+    try t.expect(motionShows(m));
+    m = still;
+    m.dragging = true;
+    try t.expect(motionShows(m));
+    m = still;
+    m.cursor_back = true;
+    try t.expect(motionShows(m));
+}
+
+test "mipmaps are made only for glass over a new frame" {
+    const t = std.testing;
+    try t.expect(mipsNeeded(true, true));
+    try t.expect(!mipsNeeded(true, false));
+    try t.expect(!mipsNeeded(false, true));
+}
+
+test "with the controls gone, time and chapter news draws nothing" {
+    const t = std.testing;
+    try t.expect(!Player.showsChange(.time, 0));
+    try t.expect(!Player.showsChange(.chapter, 0));
+    try t.expect(Player.showsChange(.time, 0.3));
+    try t.expect(Player.showsChange(.time, 1));
+    try t.expect(Player.showsChange(.eof, 0));
+    try t.expect(Player.showsChange(.pause, 0));
+}
+
+test "a seek stays inside the video" {
+    const t = std.testing;
+    try t.expectEqual(@as(f64, 0), clampSeek(-3, 100));
+    try t.expectEqual(@as(f64, 99.5), clampSeek(500, 100));
+    try t.expectEqual(@as(f64, 42), clampSeek(42, 100));
+    // Not known yet: only the start.
+    try t.expectEqual(@as(f64, 0), clampSeek(42, 0));
+    try t.expectEqual(@as(f64, 0), clampSeek(std.math.nan(f64), 100));
+}
+
+test "one seek at a time, unless it is the exact one or the last took long" {
+    const ms = std.time.ns_per_ms;
+    try std.testing.expect(seekMayGo(0, 1000 * ms, false));
+    try std.testing.expect(!seekMayGo(1000 * ms, 1100 * ms, false));
+    try std.testing.expect(seekMayGo(1000 * ms, 1100 * ms, true));
+    try std.testing.expect(seekMayGo(1000 * ms, 1250 * ms, false));
+}
+
+test "key seeks add up the same way, start again the other way" {
+    const t = std.testing;
+    const ms = std.time.ns_per_ms;
+    var n = nextNudge(null, 5, 1000 * ms);
+    try t.expect(n.forward);
+    try t.expectEqual(@as(f64, 5), n.seconds);
+    n = nextNudge(n, 5, 1300 * ms);
+    try t.expectEqual(@as(f64, 10), n.seconds);
+    n = nextNudge(n, 10, 1900 * ms);
+    try t.expectEqual(@as(f64, 20), n.seconds);
+    // Too late: a new one.
+    n = nextNudge(n, 5, 3000 * ms);
+    try t.expectEqual(@as(f64, 5), n.seconds);
+    // The other way: switches side, fresh.
+    n = nextNudge(n, -10, 3100 * ms);
+    try t.expect(!n.forward);
+    try t.expectEqual(@as(f64, 10), n.seconds);
+}
+
+test "the badge holds, fades, then is gone" {
+    const t = std.testing;
+    const ms = std.time.ns_per_ms;
+    try t.expectEqual(@as(?f32, 1), nudgeAlpha(0));
+    try t.expectEqual(@as(?f32, 1), nudgeAlpha(399 * ms));
+    try t.expectApproxEqAbs(@as(f32, 0.5), nudgeAlpha(525 * ms).?, 0.001);
+    try t.expectEqual(@as(?f32, null), nudgeAlpha(650 * ms));
+}
+
+test "subtitles rise above the panel at any height" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 34), subMargin(false, 600));
+    // Taller window: a smaller share of it.
+    try t.expect(subMargin(true, 1080) < subMargin(true, 600));
+    try t.expect(subMargin(true, 600) > 34);
+    try t.expect(subMargin(true, 1) <= 720);
 }
 
 test "SponsorBlock chapter titles" {

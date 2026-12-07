@@ -152,13 +152,22 @@ pub const Window = struct {
     int_scale: i32 = 1,
     buffer_w: i32 = 0,
     buffer_h: i32 = 0,
-    /// The blur and input regions need sending again.
+    /// The blur, opaque and input regions need sending again.
     regions_stale: bool = true,
     blur_available: bool = false,
+    /// Every pixel of the window is drawn opaque (the player): no blur behind it, and the
+    /// compositor is told so it can skip what is under the window.
+    opaque_now: bool = false,
     /// The compositor is KWin (it offers its own globals): see sendRegions.
     kwin: bool = false,
 
     frame_pending: bool = false,
+    /// The frame callback asked for with the last frame, until it is done.
+    frame_cb: ?*Proxy = null,
+    /// `prepare` claimed the display's fd for reading: `dispatch` reads or cancels.
+    read_prepared: bool = false,
+    /// What we wrote didn't all go (the socket was full): poll for writing too.
+    want_write: bool = false,
     closed: bool = false,
     /// The compositor went away or a protocol error happened.
     broken: bool = false,
@@ -201,8 +210,9 @@ pub const Window = struct {
     selection: ?*Offer = null,
     drag: ?*Offer = null,
     drag_serial: u32 = 0,
-    /// The read end of a clipboard transfer in progress.
-    reading: ?struct { fd: sys.fd_t, dropped: bool } = null,
+    /// The read end of a clipboard transfer in progress. A drop keeps its offer until the
+    /// text is all in: then it is finished (as the protocol asks) and forgotten.
+    reading: ?struct { fd: sys.fd_t, dropped: bool, offer: ?*Offer = null } = null,
     incoming: std.ArrayList(u8) = .empty,
 
     pub const States = struct {
@@ -217,6 +227,9 @@ pub const Window = struct {
         const c = try wl.Client.get();
         const display = c.api.wl_display_connect(null) orelse
             return why.fail(.library, "can't reach the Wayland compositor (is WAYLAND_DISPLAY set?)", .{});
+        // On failure, everything below goes in reverse; the connection last, so nothing more
+        // is dispatched to the `self` that is freed.
+        errdefer c.api.wl_display_disconnect(display);
         const self = gpa.create(Window) catch return why.fail(.library, "out of memory", .{});
         self.* = .{ .gpa = gpa, .c = c, .display = display, .registry = undefined };
         errdefer gpa.destroy(self);
@@ -230,10 +243,13 @@ pub const Window = struct {
         if (self.xkb) |x| self.xkb_context = x.xkb_context_new(0);
 
         self.surface = p.wl_compositor.create_surface(c, compositor) catch return why.fail(.library, "out of memory", .{});
+        errdefer p.wl_surface.destroy(c, self.surface);
         c.listen(self.surface, p.wl_surface, self, onSurface);
         self.xdg_surface = p.xdg_wm_base.get_xdg_surface(c, wm_base, self.surface) catch return why.fail(.library, "out of memory", .{});
+        errdefer p.xdg_surface.destroy(c, self.xdg_surface);
         c.listen(self.xdg_surface, p.xdg_surface, self, onXdgSurface);
         self.toplevel = p.xdg_surface.get_toplevel(c, self.xdg_surface) catch return why.fail(.library, "out of memory", .{});
+        errdefer p.xdg_toplevel.destroy(c, self.toplevel);
         c.listen(self.toplevel, p.xdg_toplevel, self, onToplevel);
         p.xdg_toplevel.set_title(c, self.toplevel, title);
         p.xdg_toplevel.set_app_id(c, self.toplevel, app_id);
@@ -250,10 +266,14 @@ pub const Window = struct {
         if (self.effect_manager) |em| {
             self.effect = p.ext_background_effect_manager_v1.get_background_effect(c, em, self.surface) catch null;
         }
+        errdefer self.destroyExtras();
         // The first commit has no buffer: the compositor answers with the first configure.
         p.wl_surface.commit(c, self.surface);
         while (!self.configured and !self.broken) {
-            if (c.api.wl_display_dispatch_pending(display) < 0) break;
+            if (c.api.wl_display_dispatch_pending(display) < 0) {
+                self.broken = true;
+                break;
+            }
             if (self.configured) break;
             if (c.api.wl_display_roundtrip(display) < 0) {
                 self.broken = true;
@@ -263,24 +283,44 @@ pub const Window = struct {
         if (self.broken) return why.fail(.library, "the compositor hung up before showing the window", .{});
 
         self.gpu = try egl.Gpu.init(egl.platform_wayland, display);
+        errdefer self.gpu.deinit();
         self.resizeBuffer();
         self.egl_window = self.wl_egl.wl_egl_window_create(self.surface, self.buffer_w, self.buffer_h) orelse
             return why.fail(.library, "can't make an EGL window", .{});
+        errdefer {
+            self.wl_egl.wl_egl_window_destroy(self.egl_window.?);
+            self.egl_window = null;
+        }
         self.egl_surface = try self.gpu.windowSurface(self.egl_window.?);
         return self;
     }
 
-    pub fn close(self: *Window) void {
+    /// The surface's add-ons (blur, scaling, decoration), made in `open` after the toplevel.
+    fn destroyExtras(self: *Window) void {
         const c = self.c;
-        if (self.reading) |r| sys.close(r.fd);
-        _ = self.gpu.egl.eglMakeCurrent(self.gpu.display, null, null, null);
-        if (self.egl_surface) |s| _ = self.gpu.egl.eglDestroySurface(self.gpu.display, s);
-        if (self.egl_window) |w| self.wl_egl.wl_egl_window_destroy(w);
-        self.gpu.deinit();
         if (self.effect) |e| p.ext_background_effect_surface_v1.destroy(c, e);
         if (self.viewport) |v| p.wp_viewport.destroy(c, v);
         if (self.fractional) |f| p.wp_fractional_scale_v1.destroy(c, f);
         if (self.decoration) |d| p.zxdg_toplevel_decoration_v1.destroy(c, d);
+        self.effect = null;
+        self.viewport = null;
+        self.fractional = null;
+        self.decoration = null;
+    }
+
+    pub fn close(self: *Window) void {
+        const c = self.c;
+        if (self.read_prepared) c.api.wl_display_cancel_read(self.display);
+        self.read_prepared = false;
+        if (self.reading) |r| {
+            sys.close(r.fd);
+            self.reading = null;
+        }
+        _ = self.gpu.egl.eglMakeCurrent(self.gpu.display, null, null, null);
+        if (self.egl_surface) |s| _ = self.gpu.egl.eglDestroySurface(self.gpu.display, s);
+        if (self.egl_window) |w| self.wl_egl.wl_egl_window_destroy(w);
+        self.gpu.deinit();
+        self.destroyExtras();
         p.xdg_toplevel.destroy(c, self.toplevel);
         p.xdg_surface.destroy(c, self.xdg_surface);
         p.wl_surface.destroy(c, self.surface);
@@ -337,27 +377,60 @@ pub const Window = struct {
     // -----------------------------------------------------------------------------------------
     // The loop's side.
 
-    /// Reads and handles whatever the compositor sent. Call when `fd()` is readable (or with
-    /// `readable` false to only send what is queued).
-    pub fn dispatch(self: *Window, readable: bool) void {
+    /// Before polling (libwayland's way): handles what is already queued (EGL may have read
+    /// our events while swapping, so the fd says nothing of them), claims the fd for reading,
+    /// and sends what we wrote. Then poll `fd()` for `pollEvents()`, then `dispatch`. Nothing
+    /// else may read the display in between. Input may have arrived: look at `next` before
+    /// sleeping.
+    pub fn prepare(self: *Window) void {
+        if (self.broken or self.read_prepared) return;
         const api = self.c.api;
-        if (readable) {
-            if (api.wl_display_prepare_read(self.display) == 0) {
-                if (api.wl_display_read_events(self.display) < 0) self.broken = true;
+        while (api.wl_display_prepare_read(self.display) != 0) {
+            if (api.wl_display_dispatch_pending(self.display) < 0) {
+                self.broken = true;
+                return;
             }
+        }
+        self.read_prepared = true;
+        self.want_write = false;
+        if (api.wl_display_flush(self.display) < 0) {
+            // EAGAIN: the socket is full; the rest goes when poll says it can.
+            if (std.c._errno().* == @backingInt(linux.E.AGAIN)) {
+                self.want_write = true;
+            } else {
+                self.broken = true;
+                api.wl_display_cancel_read(self.display);
+                self.read_prepared = false;
+            }
+        }
+    }
+
+    /// What to poll `fd()` for after `prepare`.
+    pub fn pollEvents(self: *const Window) i16 {
+        return linux.POLL.IN | (if (self.want_write) @as(i16, linux.POLL.OUT) else 0);
+    }
+
+    /// After polling: reads what came (or gives the fd back) and handles it. `revents` is what
+    /// poll said of `fd()`.
+    pub fn dispatch(self: *Window, revents: i16) void {
+        const api = self.c.api;
+        if (self.read_prepared) {
+            self.read_prepared = false;
+            if (revents & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP) != 0) {
+                if (api.wl_display_read_events(self.display) < 0) self.broken = true;
+            } else api.wl_display_cancel_read(self.display);
+        }
+        if (self.broken) return;
+        if (revents & linux.POLL.OUT != 0) {
+            if (api.wl_display_flush(self.display) < 0 and std.c._errno().* != @backingInt(linux.E.AGAIN)) self.broken = true;
         }
         if (api.wl_display_dispatch_pending(self.display) < 0) self.broken = true;
         if (api.wl_display_get_error(self.display) != 0) self.broken = true;
     }
 
-    /// Before polling: handles what is already queued and sends what we wrote.
-    pub fn flush(self: *Window) void {
-        const api = self.c.api;
-        if (api.wl_display_dispatch_pending(self.display) < 0) self.broken = true;
-        if (api.wl_display_flush(self.display) < 0) {
-            // EAGAIN is fine: the rest goes next time.
-            if (std.c._errno().* != @backingInt(linux.E.AGAIN)) self.broken = true;
-        }
+    /// Whether input is waiting in `next`: then the loop mustn't sleep.
+    pub fn hasInput(self: *const Window) bool {
+        return self.events.items.len > 0;
     }
 
     /// The next input, if any. A `.text`'s bytes stay good until the next call.
@@ -388,6 +461,7 @@ pub const Window = struct {
         if (cb) |cbp| {
             c.listen(cbp, p.wl_callback, self, onFrame);
             self.frame_pending = true;
+            self.frame_cb = cbp;
         }
         if (self.viewport) |v| {
             p.wp_viewport.set_destination(c, v, self.surfaceWidth(), self.surfaceHeight());
@@ -402,7 +476,19 @@ pub const Window = struct {
         }
         if (!self.gpu.swap(self.egl_surface)) {
             log.warnf("window.swap_failed", "0x{x}", .{self.gpu.egl.eglGetError()});
+            // Nothing was committed, so that callback never comes: without this, no frame
+            // would ever be drawn again.
+            if (self.frame_cb) |f| c.destroy(f);
+            self.frame_cb = null;
+            self.frame_pending = false;
         }
+    }
+
+    /// The player shows (or no longer does): see `opaque_now`.
+    pub fn setOpaque(self: *Window, on: bool) void {
+        if (on == self.opaque_now) return;
+        self.opaque_now = on;
+        self.regions_stale = true;
     }
 
     fn sendRegions(self: *Window, radius: f32) void {
@@ -416,6 +502,16 @@ pub const Window = struct {
             p.wl_surface.set_input_region(c, self.surface, input);
             p.wl_region.destroy(c, input);
         } else |_| {}
+        const r: i32 = if (self.floating()) @intFromFloat(@ceil(radius)) else 0;
+        // Opaque: the window's shape in surface coordinates (past the shadow margin; only the blur
+        // has KWin's quirk below). None when the list shows: its glass lets the desktop through.
+        if (!self.opaque_now) {
+            p.wl_surface.set_opaque_region(c, self.surface, null);
+        } else if (p.wl_compositor.create_region(c, compositor)) |solid| {
+            addShape(c, solid, m, m, self.width, self.height, r, true);
+            p.wl_surface.set_opaque_region(c, self.surface, solid);
+            p.wl_region.destroy(c, solid);
+        } else |_| {}
         // Blur: the window's shape, a strip per row where the corners curve. KWin (6.8) reads this
         // region from the window's own top-left (its window geometry), not the surface's as the
         // protocol says, and cuts it to the window: given with the shadow margin, the blur moved
@@ -423,24 +519,32 @@ pub const Window = struct {
         // bottom-right corner. tests/window/kwin_blur.py checks it on a real KWin. Elsewhere, as
         // the protocol says: from the surface's corner, so past the margin.
         const effect = self.effect orelse return;
+        // Behind the opaque video it would be blurred for nothing, every frame: none.
+        if (self.opaque_now) return p.ext_background_effect_surface_v1.set_blur_region(c, effect, null);
         const o: i32 = if (self.kwin) 0 else m;
         const region = p.wl_compositor.create_region(c, compositor) catch return;
         defer p.wl_region.destroy(c, region);
-        const r: i32 = if (self.floating()) @intFromFloat(@ceil(radius)) else 0;
-        const w = self.width;
-        const h = self.height;
-        if (r == 0) {
-            p.wl_region.add(c, region, o, o, w, h);
-        } else {
-            p.wl_region.add(c, region, o, o + r, w, h - 2 * r);
-            var y: i32 = 0;
-            while (y < r) : (y += 1) {
-                const inset = cornerInset(@floatFromInt(r), @as(f32, @floatFromInt(y)) + 0.5);
-                p.wl_region.add(c, region, o + inset, o + y, w - 2 * inset, 1);
-                p.wl_region.add(c, region, o + inset, o + h - 1 - y, w - 2 * inset, 1);
-            }
-        }
+        addShape(c, region, o, o, self.width, self.height, r, false);
         p.ext_background_effect_surface_v1.set_blur_region(c, effect, region);
+    }
+
+    /// Adds the window's squircle (`w`×`h` at `x`, `y`, corners of radius `r`) to `region`, a
+    /// strip per row where the corners curve. `solid`: only what is certainly opaque, so a pixel
+    /// in from a rounded window's edge (anti-aliased, at any scale) and each corner row as narrow
+    /// as its top edge (the curve's widest point in it); otherwise the row's middle.
+    fn addShape(c: wl.Client, region: *Proxy, x: i32, y: i32, w: i32, h: i32, r: i32, solid: bool) void {
+        const e: i32 = if (solid and r > 0) 1 else 0;
+        if (w - 2 * e <= 0 or h - 2 * r <= 0) return;
+        if (r == 0) return p.wl_region.add(c, region, x, y, w, h);
+        p.wl_region.add(c, region, x + e, y + r, w - 2 * e, h - 2 * r);
+        var row: i32 = e;
+        while (row < r) : (row += 1) {
+            const at: f32 = @as(f32, @floatFromInt(row)) + (if (solid) @as(f32, 0) else 0.5);
+            const inset = cornerInset(@floatFromInt(r), at) + e;
+            if (w - 2 * inset <= 0) continue;
+            p.wl_region.add(c, region, x + inset, y + row, w - 2 * inset, 1);
+            p.wl_region.add(c, region, x + inset, y + h - 1 - row, w - 2 * inset, 1);
+        }
     }
 
     /// Asks the compositor to move the window with the pointer (after a press on empty space).
@@ -497,15 +601,35 @@ pub const Window = struct {
     }
 
     fn receive(self: *Window, offer: *Offer, mime: [:0]const u8, dropped: bool) void {
-        if (self.reading) |r| sys.close(r.fd);
-        self.reading = null;
+        self.endTransfer();
         var fds: [2]i32 = undefined;
-        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return;
+        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) {
+            if (dropped) self.finishDrop(offer);
+            return;
+        }
         p.wl_data_offer.receive(self.c, offer.proxy, mime, fds[1]);
         _ = self.c.api.wl_display_flush(self.display);
         sys.close(fds[1]);
-        self.reading = .{ .fd = fds[0], .dropped = dropped };
+        self.reading = .{ .fd = fds[0], .dropped = dropped, .offer = if (dropped) offer else null };
         self.incoming.clearRetainingCapacity();
+    }
+
+    /// Ends the transfer under way, if any (a drop's offer is finished and forgotten).
+    fn endTransfer(self: *Window) void {
+        const r = self.reading orelse return;
+        self.reading = null;
+        sys.close(r.fd);
+        if (r.offer) |o| self.finishDrop(o);
+    }
+
+    /// A drop's text is all in (or can't come): tell the source, and forget the offer.
+    fn finishDrop(self: *Window, offer: *Offer) void {
+        if (offer.mime != null and self.c.version(offer.proxy) >= 3) p.wl_data_offer.finish(self.c, offer.proxy);
+        if (offer != self.selection and offer != self.drag) self.forget(offer);
+    }
+
+    fn readingOffer(self: *const Window) ?*Offer {
+        return if (self.reading) |r| r.offer else null;
     }
 
     /// The clipboard transfer's descriptor, to poll, if one is under way.
@@ -526,8 +650,7 @@ pub const Window = struct {
             // Links are short; a huge clipboard is cut.
             if (self.incoming.items.len < 256 * 1024) self.incoming.appendSlice(self.gpa, buf[0..n]) catch break;
         }
-        sys.close(r.fd);
-        self.reading = null;
+        self.endTransfer();
         self.text_buf.clearRetainingCapacity();
         self.text_buf.appendSlice(self.gpa, self.incoming.items) catch return;
         self.push(.{ .text = .{ .bytes = self.text_buf.items, .dropped = r.dropped } });
@@ -572,6 +695,8 @@ pub const Window = struct {
                 };
                 for (wants, 0..) |want, i| {
                     if (!std.mem.eql(u8, name, want[0])) continue;
+                    // One seat is enough; a second one bound would only leak.
+                    if (i == 2 and self.seat != null) continue;
                     const version = @min(g.version, want[2]);
                     const proxy = p.wl_registry.bind(c, registry, g.name, want[1], version) catch return;
                     switch (i) {
@@ -695,6 +820,7 @@ pub const Window = struct {
         switch (event) {
             .done => {
                 self.frame_pending = false;
+                if (self.frame_cb == cb) self.frame_cb = null;
                 self.c.destroy(cb);
             },
         }
@@ -706,6 +832,23 @@ pub const Window = struct {
             .capabilities => |e| {
                 const has_pointer = e.capabilities & p.wl_seat.Capability.pointer != 0;
                 const has_keyboard = e.capabilities & p.wl_seat.Capability.keyboard != 0;
+                // A mouse or keyboard unplugged: let go of it, so plugging one in again binds
+                // afresh.
+                if (!has_pointer) if (self.pointer) |ptr| {
+                    if (self.cursor_device) |d| p.wp_cursor_shape_device_v1.destroy(c, d);
+                    self.cursor_device = null;
+                    if (c.version(ptr) >= 3) p.wl_pointer.release(c, ptr) else c.destroy(ptr);
+                    self.pointer = null;
+                    if (self.pointer_inside) self.push(.leave);
+                    self.pointer_inside = false;
+                };
+                if (!has_keyboard) if (self.keyboard) |kb| {
+                    if (c.version(kb) >= 3) p.wl_keyboard.release(c, kb) else c.destroy(kb);
+                    self.keyboard = null;
+                    self.repeat_key = null;
+                    if (self.focused) self.push(.{ .focus = false });
+                    self.focused = false;
+                };
                 if (has_pointer and self.pointer == null) {
                     self.pointer = p.wl_seat.get_pointer(c, seat) catch null;
                     if (self.pointer) |ptr| {
@@ -850,6 +993,8 @@ pub const Window = struct {
         switch (event) {
             .keymap => |e| {
                 defer sys.close(e.fd);
+                // A held key's code may mean another key in the new map.
+                self.repeat_key = null;
                 const x = self.xkb orelse return;
                 const ctx = self.xkb_context orelse return;
                 if (e.format != p.wl_keyboard.KeymapFormat.xkb_v1 or e.size == 0) return;
@@ -904,7 +1049,9 @@ pub const Window = struct {
             },
             .repeat_info => |e| {
                 self.repeat_rate = e.rate;
-                self.repeat_delay = e.delay;
+                self.repeat_delay = @max(0, e.delay);
+                // Rate 0: keys don't repeat.
+                if (e.rate <= 0) self.repeat_key = null;
             },
         }
     }
@@ -928,11 +1075,14 @@ pub const Window = struct {
             .selection => |e| {
                 const old = self.selection;
                 self.selection = if (e.id) |id| self.offerOf(id) else null;
-                if (old) |o| if (o != self.selection and o != self.drag) self.forget(o);
+                if (old) |o| if (o != self.selection and o != self.drag and o != self.readingOffer()) self.forget(o);
             },
             .enter => |e| {
                 self.drag_serial = e.serial;
+                const old = self.drag;
                 self.drag = if (e.id) |id| self.offerOf(id) else null;
+                // An enter without a leave before it: the old offer is done with.
+                if (old) |o| if (o != self.drag and o != self.selection and o != self.readingOffer()) self.forget(o);
                 if (self.drag) |d| {
                     p.wl_data_offer.accept(c, d.proxy, e.serial, if (d.mime) |m| m.ptr else null);
                     if (self.c.version(d.proxy) >= 3) {
@@ -944,13 +1094,14 @@ pub const Window = struct {
             .motion => {},
             .leave => if (self.drag) |d| {
                 self.drag = null;
-                if (d != self.selection) self.forget(d);
+                if (d != self.selection and d != self.readingOffer()) self.forget(d);
             },
             .drop => if (self.drag) |d| {
-                if (d.mime) |m| self.receive(d, m, true);
-                if (self.c.version(d.proxy) >= 3) p.wl_data_offer.finish(c, d.proxy);
                 self.drag = null;
-                if (d != self.selection) self.forget(d);
+                // Finished (and forgotten) once its text is all read: see `endTransfer`.
+                if (d.mime) |m| {
+                    self.receive(d, m, true);
+                } else if (d != self.selection) self.forget(d);
             },
         }
     }

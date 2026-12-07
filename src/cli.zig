@@ -268,6 +268,20 @@ fn numberOf(view: *const View, row: *const Row) usize {
     return (@intFromPtr(row) - @intFromPtr(view.rows.ptr)) / @sizeOf(Row) + 1;
 }
 
+/// `id`'s number in `view` (as tape list shows it), if it is listed.
+fn numberOfId(view: *const View, id: youtube.Id) ?usize {
+    for (view.rows, 1..) |r, i| if (std.mem.eql(u8, &r.id, &id)) return i;
+    return null;
+}
+
+/// Columns for the list's numbers: two at least, more for a long list (1000 and up).
+fn numberWidth(rows: usize) usize {
+    var digits: usize = 1;
+    var n = rows;
+    while (n >= 10) : (n /= 10) digits += 1;
+    return @max(digits, 2);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Details from YouTube.
 
@@ -292,7 +306,14 @@ const Sink = struct {
 
 /// Asks YouTube for the details of `ids`, then records them. False if Ctrl-C stopped it.
 fn getDetails(ctx: *Ctx, view: *View, ids: []const youtube.Id) why.Error!bool {
-    if (ids.len == 0) return true;
+    return (try getDetailsCounted(ctx, view, ids)).complete;
+}
+
+const Asked = struct { complete: bool, answered: []const ?ytdlp.Fetched };
+
+/// `getDetails`, saying which came back (null where Ctrl-C stopped it first).
+fn getDetailsCounted(ctx: *Ctx, view: *View, ids: []const youtube.Id) why.Error!Asked {
+    if (ids.len == 0) return .{ .complete = true, .answered = &.{} };
     const tools = try config.Tools.find(ctx.paths.home.slice());
     if (tools.node == null) log.warn("tools.no_node", "no Node found; yt-dlp may get fewer formats");
     const results = ctx.arena.alloc(?ytdlp.Fetched, ids.len) catch return oom();
@@ -311,7 +332,7 @@ fn getDetails(ctx: *Ctx, view: *View, ids: []const youtube.Id) why.Error!bool {
     // Record them on the newest records: a download may have finished meanwhile.
     const lib = try model.recordDetails(ctx.arena, &ctx.paths, ids, results);
     view.* = try makeView(ctx, view.links, lib, view.cleaned);
-    return !stopped;
+    return .{ .complete = !stopped, .answered = results };
 }
 
 fn missingDetails(ctx: *Ctx, view: *const View, force: bool) []youtube.Id {
@@ -353,7 +374,7 @@ fn printList(ctx: *Ctx, view: *const View) why.Error!void {
     const busy = library.downloading(ctx.paths.state.slice(), &downloading_buf);
 
     // Columns: number, title, channel, length, size, state. The title takes what is left.
-    const num_w: usize = if (view.rows.len >= 100) 3 else 2;
+    const num_w: usize = numberWidth(view.rows.len);
     const chan_w: usize = if (ctx.cols >= 110) 18 else if (ctx.cols >= 80) 14 else 0;
     // "1:02:05" plus the gap after the channel.
     const len_w: usize = 8;
@@ -442,8 +463,8 @@ fn printState(ctx: *Ctx, v: *const Video, busy: ?[]const u8, watched: bool, cols
     if (watched) {
         ctx.style(.dim);
         const words: []const u8 = if (v.file != null) blk: {
-            const left = library.keep_days * library.day_seconds - (ctx.now - v.watched.?);
-            const days = @max(@divFloor(left + library.day_seconds - 1, library.day_seconds), 0);
+            const left = (v.fileDeadline() orelse ctx.now) -| ctx.now;
+            const days = @max(@divFloor(left +| (library.day_seconds - 1), library.day_seconds), 0);
             // Narrow terminals get the short form, so the number isn't cut off.
             const short = cols < 20;
             if (days <= 1) break :blk if (short) "file: 1 day" else "file goes in a day";
@@ -698,23 +719,28 @@ fn noRoom(ctx: *Ctx, size: u64) why.Error {
 fn download(ctx: *Ctx, which: []const u8, speed_once: ?library.Speed) why.Error!u8 {
     var view = try refresh(ctx);
     const row = try resolve(&view, which);
-    const n = numberOf(&view, row);
-    var video = view.lib.find(&row.id).?;
+    var n = numberOf(&view, row);
+    const id = row.id;
+    var video = view.lib.find(&id).?;
     if (video.file) |f| {
         ctx.w().print("Already downloaded: {s}\n", .{f}) catch {};
         return 0;
     }
     // Details first: the title to show, the size to check the disk for, and whether it can be had.
     if (video.needsDetails(ctx.now) or video.problem != null) {
-        if (!try getDetails(ctx, &view, &.{row.id})) return interrupted;
-        video = view.lib.find(&row.id).?;
+        if (!try getDetails(ctx, &view, &.{id})) return interrupted;
+        // A new view: the records changed (another tape may have removed it meanwhile), and the
+        // list's order with them (grouped by channel, a channel just learnt).
+        video = view.lib.find(&id) orelse return why.fail(.usage, "that video isn't in the list any more", .{});
+        if (video.missing != null) return why.fail(.usage, "that video was removed from the list", .{});
+        n = numberOfId(&view, id) orelse n;
     }
     if (video.problem) |p| {
         if (!video.transient) return why.fail(.refused, "YouTube says: {s}", .{p});
     }
     if (video.live) return why.fail(.refused, "it is live or hasn't started yet; download it after it ends", .{});
 
-    const lock = try library.lockDownload(ctx.paths.state.slice(), row.id);
+    const lock = try library.lockDownload(ctx.paths.state.slice(), id);
     defer sys.close(lock);
     sys.makePath(ctx.paths.videos.slice(), 0o755) catch |err|
         return why.fail(.download, "{s}: {s}", .{ ctx.paths.videos.slice(), sys.describe(err) });
@@ -724,7 +750,7 @@ fn download(ctx: *Ctx, which: []const u8, speed_once: ?library.Speed) why.Error!
     const limit = view.lib.limit(speed);
 
     ctx.style(.bold);
-    _ = text.fit(ctx.w(), if (video.title.len > 0) video.title else &row.id, ctx.cols -| 2) catch 0;
+    _ = text.fit(ctx.w(), if (video.title.len > 0) video.title else &id, ctx.cols -| 2) catch 0;
     ctx.style(.reset);
     ctx.w().writeAll("\n") catch {};
     if (limit) |bytes| {
@@ -735,9 +761,9 @@ fn download(ctx: *Ctx, which: []const u8, speed_once: ?library.Speed) why.Error!
     }
     ctx.flush();
 
-    log.eventf("download.start", "{s} n={d} limit={?d}", .{ &row.id, n, limit });
+    log.eventf("download.start", "{s} n={d} limit={?d}", .{ &id, n, limit });
     var view_progress: Progress = .{ .ctx = ctx, .started = sys.monoNs() };
-    const outcome = ytdlp.download(ctx.arena, &tools, row.id, ctx.paths.videos.slice(), limit, ctx.stop, &view_progress) catch |err| switch (err) {
+    const outcome = ytdlp.download(ctx.arena, &tools, id, ctx.paths.videos.slice(), limit, ctx.stop, &view_progress) catch |err| switch (err) {
         error.NotStarted => return why.fail(.tool, "{s} can't be started: {s}", .{ tools.ytdlp.slice(), @tagName(sys.last) }),
         error.OutOfMemory => return oom(),
         else => return why.fail(.download, "{s}", .{sys.describe(err)}),
@@ -748,7 +774,7 @@ fn download(ctx: *Ctx, which: []const u8, speed_once: ?library.Speed) why.Error!
     // Record the result on the newest records.
     var buf: [24]u8 = undefined;
     var clock_buf: [16]u8 = undefined;
-    switch (try model.recordDownload(ctx.arena, &ctx.paths, row.id, outcome, limit != null)) {
+    switch (try model.recordDownload(ctx.arena, &ctx.paths, id, outcome, limit != null)) {
         .done => |size| {
             ctx.style(.accent);
             ctx.w().print("Downloaded {s} in {s}.", .{ progress.size(&buf, size), progress.clock(&clock_buf, seconds) }) catch {};
@@ -869,13 +895,21 @@ fn fetch(ctx: *Ctx) why.Error!u8 {
         ctx.w().writeAll("Every video has its details already.\n") catch {};
         return 0;
     }
-    const complete = try getDetails(ctx, &view, ids);
+    const asked = try getDetailsCounted(ctx, &view, ids);
+    // Only what came back counts: after Ctrl-C the rest wasn't asked about.
+    var answered: usize = 0;
     var problems: usize = 0;
-    for (ids) |id| if (view.lib.find(&id)) |v| {
-        problems += @intFromBool(v.problem != null);
-    };
-    ctx.w().print("Asked about {d} video{s}: {d} fine, {d} with a problem (tape list shows which).\n", .{ ids.len, plural(ids.len), ids.len - problems, problems }) catch {};
-    return if (complete) 0 else interrupted;
+    for (ids, asked.answered) |id, got| {
+        if (got == null) continue;
+        answered += 1;
+        if (view.lib.find(&id)) |v| problems += @intFromBool(v.problem != null);
+    }
+    if (asked.complete) {
+        ctx.w().print("Asked about {d} video{s}: {d} fine, {d} with a problem (tape list shows which).\n", .{ ids.len, plural(ids.len), answered - problems, problems }) catch {};
+        return 0;
+    }
+    ctx.w().print("Stopped after {d} of {d} video{s}: {d} fine, {d} with a problem. Run tape fetch again for the rest.\n", .{ answered, ids.len, plural(ids.len), answered - problems, problems }) catch {};
+    return interrupted;
 }
 
 fn clean(ctx: *Ctx) why.Error!u8 {
@@ -886,13 +920,14 @@ fn clean(ctx: *Ctx) why.Error!u8 {
     var next: ?i64 = null;
     var count: usize = 0;
     for (view.lib.videos.items) |v| {
-        const at = if (v.missing) |m| m else if (v.watched != null and v.file != null) v.watched.? else continue;
+        // Only files wait (a removed video without one just leaves the bin).
+        if (v.file == null) continue;
+        const due = if (v.missing) |m| m +| library.keep_days * library.day_seconds else if (v.deleted == null) v.fileDeadline() orelse continue else continue;
         count += 1;
-        const due = at + library.keep_days * library.day_seconds;
         next = if (next) |n| @min(n, due) else due;
     }
     if (next) |due| {
-        const days = @max(@divFloor(due - ctx.now + library.day_seconds - 1, library.day_seconds), 0);
+        const days = @max(@divFloor((due -| ctx.now) +| (library.day_seconds - 1), library.day_seconds), 0);
         ctx.w().print("{d} video{s} waiting; the next file goes in {d} day{s}.\n", .{ count, plural(count), days, plural(@intCast(days)) }) catch {};
     }
     return 0;
@@ -921,6 +956,14 @@ test "commands and their arguments" {
     try testing.expectError(error.Usage, parse(&.{"add"}));
     try testing.expectError(error.Usage, parse(&.{"3"}));
     try testing.expectError(error.Usage, parse(&.{ "list", "x" }));
+}
+
+test "list numbers get the columns they need" {
+    try testing.expectEqual(@as(usize, 2), numberWidth(0));
+    try testing.expectEqual(@as(usize, 2), numberWidth(99));
+    try testing.expectEqual(@as(usize, 3), numberWidth(100));
+    try testing.expectEqual(@as(usize, 4), numberWidth(1000));
+    try testing.expectEqual(@as(usize, 4), numberWidth(5000));
 }
 
 test "finishing stages read as words" {

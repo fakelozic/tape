@@ -29,6 +29,9 @@ pub const View = struct {
     removed: []Row = &.{},
     /// Things that went wrong on the way, as sentences, that didn't stop anything.
     warnings: []const []const u8 = &.{},
+    /// The versions of the files this view was made from (or wrote): a change seen later that
+    /// leaves both as they are is this view's own.
+    seen: Seen = .{},
 
     pub fn video(self: *const View, row: *const Row) *Video {
         return self.videoOf(row).?;
@@ -59,6 +62,17 @@ pub const Row = struct {
     item: order.Item,
 };
 
+pub const Seen = struct {
+    links: sys.Version = .unknown,
+    state: sys.Version = .unknown,
+
+    /// Whether both files are still the versions seen.
+    pub fn current(self: Seen, paths: *const config.Paths) bool {
+        const state_file = paths.stateFile();
+        return self.links.same(sys.versionAt(paths.links.z())) and self.state.same(sys.versionAt(state_file.z()));
+    }
+};
+
 fn oom() why.Error {
     return why.fail(.state, "out of memory", .{});
 }
@@ -67,23 +81,29 @@ fn oom() why.Error {
 /// files deleted by hand are noticed, and what the 14-day rule says is due is deleted.
 pub fn refresh(arena: std.mem.Allocator, paths: *const config.Paths, now: i64) why.Error!View {
     var warnings: std.ArrayList([]const u8) = .empty;
+    var seen: Seen = .{};
+    // What is only compared or written (the records' bytes, twice; what is due) goes when this
+    // returns, not with the view: a long list's records are megabytes.
+    var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
     // First, so making the links file can't race a `tape add`.
     const lock = try library.lockState(paths.state.slice());
     defer sys.close(lock);
-    var loaded = try links_mod.load(arena, paths.links.slice());
+    var loaded = try links_mod.loadSeen(arena, paths.links.slice(), &seen.links);
     if (!loaded.exists) {
         // The first run makes the file, so there is something to find and edit.
         var none: [0]links_mod.Added = .{};
-        try links_mod.add(arena, paths.links.slice(), &.{}, &none);
-        loaded = try links_mod.load(arena, paths.links.slice());
+        try links_mod.add(scratch, paths.links.slice(), &.{}, &none);
+        loaded = try links_mod.loadSeen(arena, paths.links.slice(), &seen.links);
         log.eventf("links.created", "{s}", .{paths.links.slice()});
     }
     const state_file = paths.stateFile();
-    var lib = try Library.load(arena, state_file.slice());
+    var lib = try Library.loadSeen(arena, state_file.slice(), &seen.state);
     if (lib.reset) |aside| {
         warnings.append(arena, std.fmt.allocPrint(arena, "tape's records were damaged; they were moved to {s} and tape started afresh.", .{aside}) catch return oom()) catch return oom();
     }
-    const before = lib.encode() catch return oom();
+    const before = lib.encodeIn(scratch) catch return oom();
     lib.reconcile(&loaded.links, now) catch return oom();
     for (lib.videos.items) |*v| if (v.file) |f| if (!library.fileThere(f)) {
         log.eventf("library.file_gone", "{s} {s}", .{ v.id, f });
@@ -103,10 +123,11 @@ pub fn refresh(arena: std.mem.Allocator, paths: *const config.Paths, now: i64) w
         lib.applyDue(d, now);
         done.append(arena, d) catch return oom();
     }
-    const after = lib.encode() catch return oom();
-    if (!std.mem.eql(u8, before, after)) try lib.save(state_file.slice());
+    const after = lib.encodeIn(scratch) catch return oom();
+    if (!std.mem.eql(u8, before, after)) try Library.saveEncoded(state_file.slice(), after, &seen.state);
     var view = try makeView(arena, loaded, lib, done.items);
     view.warnings = warnings.items;
+    view.seen = seen;
     return view;
 }
 
@@ -156,6 +177,10 @@ pub fn forget(arena: std.mem.Allocator, paths: *const config.Paths, id: youtube.
     var lib = try Library.load(arena, state_file.slice());
     const v = lib.find(&id) orelse return null;
     if (v.missing == null) return null;
+    // The records may not have seen the latest links file yet: a link put back meanwhile
+    // (another tape, an editor) keeps it.
+    const links = try links_mod.load(arena, paths.links.slice());
+    if (links.links.find(id) != null) return null;
     const gone = library.deleteFiles(paths.videos.slice(), id) catch |err|
         return why.fail(.state, "couldn't delete its files: {s}", .{sys.describe(err)});
     lib.applyDue(.{ .id = id, .reason = .removed }, library.clock());

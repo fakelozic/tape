@@ -123,12 +123,76 @@ pub fn fstat(fd: fd_t) Error!Stat {
     return statOf(&s);
 }
 
+/// Which version of a file this is. Replacing a file (write a new one, rename it over) gives a
+/// new inode; an edit in place a new size or time. Equal ones: the same bytes, as far as can tell.
+pub const Fingerprint = struct { ino: u64, size: u64, mtime_ns: i64, ctime_ns: i64 };
+
+/// What was last read (or written) of a file, to tell later whether it has changed since.
+pub const Version = union(enum) {
+    /// Not known (it couldn't be read): never the same as anything.
+    unknown,
+    absent,
+    file: Fingerprint,
+
+    pub fn same(a: Version, b: Version) bool {
+        return switch (a) {
+            .unknown => false,
+            .absent => b == .absent,
+            .file => |fa| b == .file and std.meta.eql(fa, b.file),
+        };
+    }
+};
+
+fn fingerprintOf(s: *const linux.Statx) Fingerprint {
+    const ns = struct {
+        fn of(t: linux.statx_timestamp) i64 {
+            return t.sec *| std.time.ns_per_s +| t.nsec;
+        }
+    }.of;
+    return .{ .ino = s.ino, .size = s.size, .mtime_ns = ns(s.mtime), .ctime_ns = ns(s.ctime) };
+}
+
+const fingerprint_mask: linux.STATX = .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true, .MTIME = true, .CTIME = true };
+
+/// `fstat` and the open file's fingerprint, in one call.
+pub fn fstatFingerprint(fd: fd_t) Error!struct { Stat, Fingerprint } {
+    var s: linux.Statx = undefined;
+    _ = try check(linux.statx(fd, "", linux.AT.EMPTY_PATH, fingerprint_mask, &s));
+    return .{ statOf(&s), fingerprintOf(&s) };
+}
+
+/// The version of the file at `path` now (links followed).
+pub fn versionAt(path: [*:0]const u8) Version {
+    var s: linux.Statx = undefined;
+    _ = check(linux.statx(linux.AT.FDCWD, path, 0, fingerprint_mask, &s)) catch |err| return switch (err) {
+        error.NotFound => .absent,
+        else => .unknown,
+    };
+    return .{ .file = fingerprintOf(&s) };
+}
+
 /// Like `stat`, or `lstat` with `follow` false.
 pub fn stat(path: [*:0]const u8, follow: bool) Error!Stat {
     var s: linux.Statx = undefined;
     const flags: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
     _ = try check(linux.statx(linux.AT.FDCWD, path, flags, .{ .TYPE = true, .MODE = true, .SIZE = true }, &s));
     return statOf(&s);
+}
+
+/// What a directory entry is. Some filesystems don't say in the entry (DT_UNKNOWN): then it is
+/// looked up, links not followed.
+pub fn entryKind(dir: fd_t, name: [*:0]const u8, dtype: u8) Kind {
+    return switch (dtype) {
+        linux.DT.REG => .file,
+        linux.DT.DIR => .directory,
+        linux.DT.LNK => .link,
+        linux.DT.UNKNOWN => {
+            var s: linux.Statx = undefined;
+            _ = check(linux.statx(dir, name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true }, &s)) catch return .other;
+            return statOf(&s).kind;
+        },
+        else => .other,
+    };
 }
 
 pub fn open(path: [*:0]const u8, flags: linux.O, mode: linux.mode_t) Error!fd_t {
@@ -165,7 +229,10 @@ pub fn fsync(fd: fd_t) Error!void {
 
 /// Creates a folder and its parents, owner-only. Ones already there are fine.
 pub fn makePath(path: []const u8, mode: linux.mode_t) Error!void {
-    var p = Path.from(path) catch return error.Failed;
+    var p = Path.from(path) catch {
+        last = .NAMETOOLONG;
+        return error.Failed;
+    };
     var i: usize = 1;
     while (i <= p.len) : (i += 1) {
         if (i < p.len and p.buf[i] != '/') continue;

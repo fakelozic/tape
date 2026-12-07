@@ -176,7 +176,13 @@ check("time moves on", player()["time"] > t0 + 0.8, (t0, player()["time"]))
 desk.save_png(d.shot(), f"{OUT}/10-player.png")
 
 # --- Controls fade, and come back with the pointer.
-check("the controls fade after 2.5 s", wait_for(lambda: player()["shown"] == 0, 6))
+wake_controls()
+wait_for(lambda: player()["shown"] == 1, 2)
+t_still = time.time()
+faded = wait_for(lambda: player()["shown"] == 0, 6, 0.02)
+took = time.time() - t_still
+# 1.5 s still, then a short fade (the hits are written as frames are drawn).
+check("the controls fade after 1.5 s", faded and 1.2 <= took <= 2.6, round(took, 2))
 wake_controls()
 check("…and come back when the pointer moves", wait_for(lambda: player()["shown"] == 1, 2))
 desk.save_png(d.shot(), f"{OUT}/11-controls.png")
@@ -188,9 +194,25 @@ desk.save_png(d.shot(), f"{OUT}/11-pause-flash.png")  # the round flash, fading
 t0 = player()["time"]
 time.sleep(1)
 check("…and time stands still", abs(player()["time"] - t0) < 0.05)
-check("paused, the controls stay", (time.sleep(3) or True) and player()["shown"] == 1)
+check("paused, the controls fade too", wait_for(lambda: player()["shown"] == 0, 4))
 d.key(57)
 check("Space plays again", wait_for(lambda: not player()["paused"], 2))
+
+# --- Keyboard seeks: a badge on one side, taps adding up, the controls left hidden.
+# Back first: the clip is only 30 s, and forward from here would reach its end.
+wait_for(lambda: player()["shown"] == 0, 4)
+t0 = player()["mpv_time"]
+d.key(105)  # Left
+check("← shows a −5 badge", wait_for(lambda: player()["nudge"] == -5, 1), player()["nudge"])
+d.key(105)
+check("…a second tap adds up to −10", wait_for(lambda: player()["nudge"] == -10, 1), player()["nudge"])
+check("…without waking the controls", player()["shown"] == 0, player()["shown"])
+check("…and mpv gets there", wait_for(lambda: player()["mpv_time"] <= t0 - 8, 3), (t0, player()["mpv_time"]))
+check("the badge goes by itself", wait_for(lambda: player()["nudge"] == 0, 2), player()["nudge"])
+time.sleep(0.8)  # past the time taps join
+d.key(106)  # Right
+check("→ shows +5, on its own", wait_for(lambda: player()["nudge"] == 5, 1), player()["nudge"])
+wait_for(lambda: player()["nudge"] == 0, 2)
 wake_controls()
 check("a click on the seek bar jumps there", click("player_seek", at=0.5) and wait_for(lambda: 13.5 <= player()["time"] <= 17.5, 3),
       player()["time"])
@@ -212,7 +234,7 @@ check("the speaker button mutes", click("player_mute") and wait_for(lambda: play
 check("…and unmutes", click("player_mute") and wait_for(lambda: not player()["muted"], 2))
 wake_controls()
 check("the subtitles button turns them on", click("player_subtitles") and wait_for(lambda: player()["subs_on"], 2))
-time.sleep(3.5)  # let the controls fade, so only the subtitle is light at the bottom
+time.sleep(2.5)  # let the controls fade, so only the subtitle is light at the bottom
 
 
 def subtitle_shown():

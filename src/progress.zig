@@ -6,7 +6,9 @@ const std = @import("std");
 /// The parts of one download: usually a video stream and an audio stream.
 pub const Parts = struct {
     const most = 4;
-    ids: [most][8]u8 = undefined,
+    /// Format ids: "399" usually, but some are long ("hls-1080p-5036", "dash-video=1234567").
+    const id_most = 32;
+    ids: [most][id_most]u8 = undefined,
     id_lens: [most]u8 = @splat(0),
     totals: [most]u64 = @splat(0),
     done: [most]u64 = @splat(0),
@@ -14,7 +16,7 @@ pub const Parts = struct {
 
     fn index(self: *Parts, id: []const u8) ?usize {
         for (0..self.count) |i| if (std.mem.eql(u8, self.ids[i][0..self.id_lens[i]], id)) return i;
-        if (self.count == most or id.len > 8) return null;
+        if (self.count == most or id.len > id_most) return null;
         const i = self.count;
         @memcpy(self.ids[i][0..id.len], id);
         self.id_lens[i] = @intCast(id.len);
@@ -137,6 +139,18 @@ pub fn size(buf: []u8, bytes: u64) []const u8 {
 }
 
 const testing = std.testing;
+
+test "long format ids count too" {
+    var parts: Parts = .{};
+    parts.announce("hls-1080p-5036", 1000);
+    parts.announce("251", 100);
+    parts.report("hls-1080p-5036", 500, null);
+    try std.testing.expectEqual(@as(u64, 1100), parts.totalBytes());
+    try std.testing.expectEqual(@as(u64, 500), parts.doneBytes());
+    // Longer than any real one: ignored, never cut to match another.
+    parts.announce("x" ++ "0123456789" ++ "0123456789" ++ "0123456789" ++ "01", 7);
+    try std.testing.expectEqual(@as(u64, 1100), parts.totalBytes());
+}
 
 test "one bar for picture and sound together" {
     var parts: Parts = .{};

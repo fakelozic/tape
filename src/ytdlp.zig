@@ -14,6 +14,7 @@ const config = @import("config.zig");
 const youtube = @import("youtube.zig");
 const progress = @import("progress.zig");
 const log = @import("log.zig");
+const text_mod = @import("text.zig");
 const linux = std.os.linux;
 
 /// At most 1080p (the screen's size; 1440p looked the same to the person).
@@ -88,8 +89,10 @@ pub fn downloadArgs(arena: std.mem.Allocator, tools: *const config.Tools, id: yo
         try args.add("--limit-rate");
         try args.add(try std.fmt.allocPrint(arena, "{d}", .{@max(bytes, 100_000)}));
     }
-    const output = try std.fmt.allocPrint(arena, "{s}/%(channel,uploader|Unknown)s/%(title).150B [%(id)s].%(ext)s", .{videos});
+    // The folder goes in -P, not in the template: a `%` in its name would be read as a field.
+    const output = "%(channel,uploader|Unknown)s/%(title).150B [%(id)s].%(ext)s";
     for ([_][]const u8{
+        "-P",                    videos,
         "-f",                    format,
         "-S",                    sort,
         "--merge-output-format", "mkv",
@@ -333,6 +336,8 @@ const Child = struct {
     started: u64,
     /// Last time it printed anything.
     heard: u64,
+    /// How it ended, once reaped: stopping it again does nothing.
+    ended: ?spawn.Exit = null,
 
     fn start(args: []const [*:0]const u8) spawn.Error!Child {
         var out: [2]sys.fd_t = undefined;
@@ -341,11 +346,12 @@ const Child = struct {
         errdefer for (out) |fd| sys.close(fd);
         _ = try sys.check(linux.pipe2(&err, .{ .CLOEXEC = true }));
         errdefer for (err) |fd| sys.close(fd);
+        // Everything that can fail comes before the child starts: after it, nothing may.
+        try sys.setNonblocking(out[0], true);
+        try sys.setNonblocking(err[0], true);
         const pid = try spawn.spawn(args[0], args, .{ .stdout = out[1], .stderr = err[1], .own_group = true, .set = &child_env });
         sys.close(out[1]);
         sys.close(err[1]);
-        try sys.setNonblocking(out[0], true);
-        try sys.setNonblocking(err[0], true);
         const now = sys.monoNs();
         return .{ .pid = pid, .out = out[0], .err = err[0], .started = now, .heard = now };
     }
@@ -354,8 +360,9 @@ const Child = struct {
         return self.out_open or self.err_open;
     }
 
-    /// Reads what is there into `into` (up to `cap` bytes; more is dropped). False at the end.
-    fn drain(fd: sys.fd_t, into: *std.ArrayList(u8), arena: std.mem.Allocator, cap: usize) bool {
+    /// Reads what is there into `into`, keeping its last `cap` bytes (the end is where a
+    /// failure says why). Adds the bytes read to `got`. False at the end.
+    fn drain(fd: sys.fd_t, into: *std.ArrayList(u8), arena: std.mem.Allocator, cap: usize, got: *usize) bool {
         var buf: [16 * 1024]u8 = undefined;
         while (true) {
             const n = sys.read(fd, &buf) catch |e| switch (e) {
@@ -364,8 +371,8 @@ const Child = struct {
                 else => return false,
             };
             if (n == 0) return false;
-            const room = cap -| into.items.len;
-            into.appendSlice(arena, buf[0..@min(n, room)]) catch return true;
+            got.* += n;
+            keepTail(into, arena, buf[0..n], cap) catch return true;
         }
     }
 
@@ -382,6 +389,7 @@ const Child = struct {
     /// Stops it and everything it started: SIGINT first (yt-dlp then keeps its .part file),
     /// SIGKILL if it hasn't gone after `grace_ns`. Always reaps it.
     fn stop(self: *Child, grace_ns: u64) spawn.Exit {
+        if (self.ended) |exit| return exit;
         spawn.signalGroup(self.pid, .INT);
         const deadline = sys.monoNs() + grace_ns;
         while (sys.monoNs() < deadline) {
@@ -398,13 +406,30 @@ const Child = struct {
         spawn.signalGroup(self.pid, .KILL);
         self.closeOut();
         self.closeErr();
+        self.ended = exit;
         return exit;
     }
 };
 
-/// What a program printed (stdout and stderr together, the last 16 KB) and how it ended.
+/// Appends `bytes` to `into`, then keeps only its last `cap` bytes.
+fn keepTail(into: *std.ArrayList(u8), arena: std.mem.Allocator, bytes: []const u8, cap: usize) !void {
+    if (bytes.len >= cap) {
+        into.clearRetainingCapacity();
+        try into.appendSlice(arena, bytes[bytes.len - cap ..]);
+        return;
+    }
+    const over = (into.items.len + bytes.len) -| cap;
+    if (over > 0) {
+        std.mem.copyForwards(u8, into.items[0 .. into.items.len - over], into.items[over..]);
+        into.shrinkRetainingCapacity(into.items.len - over);
+    }
+    try into.appendSlice(arena, bytes);
+}
+
+/// What a program printed (the last 16 KB of each) and how it ended.
 pub const Ran = struct {
-    output: []const u8,
+    stdout: []const u8,
+    stderr: []const u8,
     exit: spawn.Exit,
     timed_out: bool = false,
 };
@@ -413,41 +438,40 @@ pub const Ran = struct {
 /// (error.Interrupted then). Always reaps it.
 pub fn run(arena: std.mem.Allocator, args: []const [*:0]const u8, timeout_ns: u64, stop_fd: sys.fd_t) !Ran {
     var child = try Child.start(args);
+    errdefer _ = child.stop(2 * std.time.ns_per_s);
     var out: std.ArrayList(u8) = .empty;
+    var err: std.ArrayList(u8) = .empty;
     const cap = 16 * 1024;
     const deadline = child.started + timeout_ns;
     while (child.open()) {
         const now = sys.monoNs();
-        if (now >= deadline) return .{ .output = out.items, .exit = child.stop(2 * std.time.ns_per_s), .timed_out = true };
+        if (now >= deadline) return .{ .stdout = out.items, .stderr = err.items, .exit = child.stop(2 * std.time.ns_per_s), .timed_out = true };
         var fds = [_]linux.pollfd{
             .{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = if (child.out_open) child.out else -1, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = if (child.err_open) child.err else -1, .events = linux.POLL.IN, .revents = 0 },
         };
         try sys.poll(&fds, @min(deadline - now, 500 * std.time.ns_per_ms));
-        if (fds[0].revents != 0) {
-            _ = child.stop(2 * std.time.ns_per_s);
-            return error.Interrupted;
-        }
-        // Only the end is kept: that is where a failure says why.
-        if (out.items.len > cap) {
-            const keep = out.items[out.items.len - cap / 2 ..];
-            std.mem.copyForwards(u8, out.items[0..keep.len], keep);
-            out.shrinkRetainingCapacity(keep.len);
-        }
-        if (child.out_open and fds[1].revents != 0 and !Child.drain(child.out, &out, arena, cap * 2)) child.closeOut();
-        if (child.err_open and fds[2].revents != 0 and !Child.drain(child.err, &out, arena, cap * 2)) child.closeErr();
+        if (fds[0].revents != 0) return error.Interrupted;
+        var got: usize = 0;
+        if (child.out_open and fds[1].revents != 0 and !Child.drain(child.out, &out, arena, cap, &got)) child.closeOut();
+        if (child.err_open and fds[2].revents != 0 and !Child.drain(child.err, &err, arena, cap, &got)) child.closeErr();
+        if (got > 0) child.heard = now;
     }
     const exit = spawn.wait(child.pid) catch spawn.Exit{ .signal = 9 };
-    return .{ .output = out.items, .exit = child.finish(exit) };
+    return .{ .stdout = out.items, .stderr = err.items, .exit = child.finish(exit) };
 }
 
-/// yt-dlp's version ("2026.11.23"), or null if it doesn't answer.
-pub fn version(arena: std.mem.Allocator, tools: *const config.Tools, stop_fd: sys.fd_t) ?[]const u8 {
+/// yt-dlp's version ("2026.11.23") from what it prints on stdout, or null if it doesn't
+/// answer. error.Interrupted if `stop_fd` was signalled.
+pub fn version(arena: std.mem.Allocator, tools: *const config.Tools, stop_fd: sys.fd_t) error{Interrupted}!?[]const u8 {
     const args = [_][*:0]const u8{ tools.ytdlp.z(), "--version" };
-    const ran = run(arena, &args, 30 * std.time.ns_per_s, stop_fd) catch return null;
+    const ran = run(arena, &args, 30 * std.time.ns_per_s, stop_fd) catch |err| switch (err) {
+        error.Interrupted => return error.Interrupted,
+        else => return null,
+    };
     if (!ran.exit.success()) return null;
-    const line = std.mem.trim(u8, ran.output, " \t\r\n");
+    const line = std.mem.trim(u8, ran.stdout, " \t\r\n");
     if (line.len == 0 or line.len > 40 or std.mem.findScalar(u8, line, '\n') != null) return null;
     return line;
 }
@@ -482,7 +506,7 @@ pub const Update = union(enum) {
 
 /// Brings yt-dlp up to date the way it was installed. Takes a while (it downloads).
 pub fn update(arena: std.mem.Allocator, tools: *const config.Tools, home: []const u8, stop_fd: sys.fd_t) !Update {
-    const before = version(arena, tools, stop_fd) orelse "";
+    const before = try version(arena, tools, stop_fd) orelse "";
     var real_buf: [4096]u8 = undefined;
     const real = realPath(tools.ytdlp.slice(), &real_buf) orelse tools.ytdlp.slice();
     const how = installedBy(real);
@@ -511,10 +535,10 @@ pub fn update(arena: std.mem.Allocator, tools: *const config.Tools, home: []cons
     const ran = try run(arena, args[0..n], 5 * 60 * std.time.ns_per_s, stop_fd);
     if (ran.timed_out) return .{ .failed = "it took over 5 minutes, so it was stopped" };
     if (!ran.exit.success()) {
-        log.errf("ytdlp.update_failed", "{f} {s}", .{ ran.exit, ran.output });
-        return .{ .failed = lastLine(ran.output) orelse "the updater failed without saying why" };
+        log.errf("ytdlp.update_failed", "{f} {s} {s}", .{ ran.exit, ran.stdout, ran.stderr });
+        return .{ .failed = lastLine(ran.stderr) orelse lastLine(ran.stdout) orelse "the updater failed without saying why" };
     }
-    const after = version(arena, tools, stop_fd) orelse return .{ .failed = "yt-dlp doesn't start after the update" };
+    const after = try version(arena, tools, stop_fd) orelse return .{ .failed = "yt-dlp doesn't start after the update" };
     log.eventf("ytdlp.updated", "{s} -> {s}", .{ before, after });
     if (std.mem.eql(u8, before, after)) return .{ .newest = after };
     return .{ .updated = .{ .from = before, .to = after } };
@@ -528,7 +552,7 @@ fn lastLine(text: []const u8) ?[]const u8 {
         for ([_][]const u8{ "ERROR: ", "error: ", "Error: " }) |prefix| {
             if (std.mem.startsWith(u8, line, prefix)) line = line[prefix.len..];
         }
-        if (line.len > 0) return line[0..@min(line.len, 200)];
+        if (line.len > 0) return text_mod.utf8Prefix(line, 200);
     }
     return null;
 }
@@ -550,20 +574,29 @@ const most_at_once = 4;
 const details_timeout_ns = 90 * std.time.ns_per_s;
 
 /// Asks for the details of every id, `most_at_once` at a time. `sink.got(index, fetched)` is
-/// called as each finishes, and `sink.idle()` (if it has one) at least twice a second. Returns error.Interrupted if a signal came on `stop_fd`; every
-/// child is stopped and reaped before returning, either way.
+/// called as each finishes, and `sink.idle()` (if it has one) at least twice a second. Returns
+/// error.Interrupted if a signal came on `stop_fd`; every child is stopped and reaped before
+/// returning, either way. What `fetched` holds is in `arena`; what yt-dlp printed is read into
+/// buffers of each slot's own, used again for the next video and freed at the end, so a batch of
+/// hundreds doesn't leave hundreds of them in the arena.
 pub fn fetchDetails(arena: std.mem.Allocator, tools: *const config.Tools, ids: []const youtube.Id, stop_fd: sys.fd_t, sink: anytype) !void {
-    const Slot = struct { child: Child, index: usize, out: std.ArrayList(u8) = .empty, err: std.ArrayList(u8) = .empty };
+    const Slot = struct { child: Child, index: usize };
+    const Output = struct { out: std.ArrayList(u8) = .empty, err: std.ArrayList(u8) = .empty };
+    // Big blocks, given back whole: page-mapped, so freeing them returns the memory.
+    const heap = std.heap.page_allocator;
     var slots: [most_at_once]?Slot = @splat(null);
+    var outputs: [most_at_once]Output = @splat(.{});
     var next: usize = 0;
     var running: usize = 0;
-    defer for (&slots) |*slot| if (slot.*) |*s| {
-        _ = s.child.stop(0);
+    defer for (&slots, &outputs) |*slot, *o| {
+        if (slot.*) |*s| _ = s.child.stop(0);
         slot.* = null;
+        o.out.deinit(heap);
+        o.err.deinit(heap);
     };
     while (next < ids.len or running > 0) {
         // Start as many as there is room for.
-        for (&slots) |*slot| {
+        for (&slots, &outputs) |*slot, *o| {
             if (slot.* != null or next >= ids.len) continue;
             const index = next;
             next += 1;
@@ -572,6 +605,10 @@ pub fn fetchDetails(arena: std.mem.Allocator, tools: *const config.Tools, ids: [
                 log.errf("details.start_failed", "{s}", .{sys.describe(err)});
                 return error.NotStarted;
             };
+            // The last video's output went; a rare huge one doesn't stay for the rest.
+            for ([_]*std.ArrayList(u8){ &o.out, &o.err }) |list| {
+                if (list.capacity > kept_output) list.clearAndFree(heap) else list.clearRetainingCapacity();
+            }
             slot.* = .{ .child = child, .index = index };
             running += 1;
         }
@@ -591,21 +628,26 @@ pub fn fetchDetails(arena: std.mem.Allocator, tools: *const config.Tools, ids: [
         try sys.poll(fds[0..count], 500 * std.time.ns_per_ms);
         if (fds[0].revents != 0) return error.Interrupted;
         const now = sys.monoNs();
-        for (&slots) |*slot| {
+        for (&slots, &outputs) |*slot, *o| {
             const s: *Slot = if (slot.*) |*x| x else continue;
-            if (s.child.out_open and !Child.drain(s.child.out, &s.out, arena, 1024 * 1024)) s.child.closeOut();
-            if (s.child.err_open and !Child.drain(s.child.err, &s.err, arena, 64 * 1024)) s.child.closeErr();
+            var got: usize = 0;
+            if (s.child.out_open and !Child.drain(s.child.out, &o.out, heap, 1024 * 1024, &got)) s.child.closeOut();
+            if (s.child.err_open and !Child.drain(s.child.err, &o.err, heap, 64 * 1024, &got)) s.child.closeErr();
             const timed_out = now - s.child.started > details_timeout_ns;
             if (s.child.open() and !timed_out) continue;
             const exit = if (timed_out) s.child.stop(0) else s.child.finish(spawn.wait(s.child.pid) catch spawn.Exit{ .code = 255 });
             const fetched: Fetched = blk: {
                 if (timed_out) break :blk .{ .problem = .{ .text = "YouTube took too long to answer. Try again.", .transient = true } };
-                if (exit.success()) if (parseDetails(arena, s.out.items)) |d| break :blk .{ .details = d };
-                if (problemFrom(s.err.items)) |p| break :blk .{ .problem = p };
-                log.warnf("details.odd_exit", "{f} stderr={s}", .{ exit, s.err.items[0..@min(s.err.items.len, 300)] });
+                // Its strings are made in the arena (`parseDetails` copies them).
+                if (exit.success()) if (parseDetails(arena, o.out.items)) |d| break :blk .{ .details = d };
+                if (problemFrom(o.err.items)) |p| {
+                    // Words cut from the slot's buffer, which the next video reuses: copied.
+                    break :blk .{ .problem = .{ .text = arena.dupe(u8, p.text) catch "yt-dlp failed", .transient = p.transient } };
+                }
+                log.warnf("details.odd_exit", "{f} stderr={s}", .{ exit, o.err.items[0..@min(o.err.items.len, 300)] });
                 break :blk .{ .problem = .{ .text = "yt-dlp failed without saying why", .transient = true } };
             };
-            if (fetched == .problem) log.notef("details.problem", "{s}: {s}", .{ &ids[s.index], s.err.items[0..@min(s.err.items.len, 400)] });
+            if (fetched == .problem) log.notef("details.problem", "{s}: {s}", .{ &ids[s.index], o.err.items[0..@min(o.err.items.len, 400)] });
             sink.got(s.index, fetched);
             slot.* = null;
             running -= 1;
@@ -613,6 +655,9 @@ pub fn fetchDetails(arena: std.mem.Allocator, tools: *const config.Tools, ids: [
         if (@hasDecl(@TypeOf(sink.*), "idle")) sink.idle();
     }
 }
+
+/// What a slot's output buffers may keep between videos (one video's is a few KB).
+const kept_output = 256 * 1024;
 
 /// How a download ended.
 pub const Outcome = union(enum) {
@@ -659,6 +704,8 @@ pub fn download(arena: std.mem.Allocator, tools: *const config.Tools, id: youtub
         log.errf("download.start_failed", "{s}", .{sys.describe(err)});
         return error.NotStarted;
     };
+    // Whatever fails below, yt-dlp doesn't run on unwatched.
+    errdefer _ = child.stop(5 * std.time.ns_per_s);
     var parts: progress.Parts = .{};
     var speed: progress.Speed = .{};
     var finishing: ?[]const u8 = null;
@@ -685,10 +732,11 @@ pub fn download(arena: std.mem.Allocator, tools: *const config.Tools, id: youtub
             log.eventf("download.stopped", "{s} {f}", .{ &id, exit });
             return .{ .stopped = stoppedAt(&parts) };
         }
-        const before = pending.items.len + err.items.len;
-        if (child.out_open and !Child.drain(child.out, &pending, arena, 1024 * 1024)) child.closeOut();
-        if (child.err_open and !Child.drain(child.err, &err, arena, 256 * 1024)) child.closeErr();
-        if (pending.items.len + err.items.len != before) child.heard = now;
+        var got: usize = 0;
+        if (child.out_open and !Child.drain(child.out, &pending, arena, 1024 * 1024, &got)) child.closeOut();
+        if (child.err_open and !Child.drain(child.err, &err, arena, 256 * 1024, &got)) child.closeErr();
+        // Bytes read, not the buffers' lengths: those stop growing once full.
+        if (got > 0) child.heard = now;
         // Whole lines only; a partial one waits for the rest.
         var changed = false;
         while (std.mem.findScalar(u8, pending.items, '\n')) |nl| {
@@ -886,7 +934,8 @@ test "the arguments spell everything out" {
         "|-f|bv*[height<=1080]+ba/b[height<=1080]|",
         "|--limit-rate|3000000|",
         "|--sponsorblock-mark|all|",
-        "|-o|/home/a/Videos/tape/%(channel,uploader|Unknown)s/%(title).150B [%(id)s].%(ext)s|",
+        "|-P|/home/a/Videos/tape|",
+        "|-o|%(channel,uploader|Unknown)s/%(title).150B [%(id)s].%(ext)s|",
         "|--|https://www.youtube.com/watch?v=Mq7_Tz2-Lw4|",
     }) |want| if (std.mem.find(u8, all, want) == null) {
         std.debug.print("missing {s} in {s}\n", .{ want, all });
@@ -909,8 +958,43 @@ test "how yt-dlp was installed, from where it really is" {
     try testing.expectEqual(Installed.own, installedBy("/home/a/bin/yt-dlp"));
 }
 
+test "output keeps its tail, however it comes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var into: std.ArrayList(u8) = .empty;
+    try keepTail(&into, a, "abc", 5);
+    try keepTail(&into, a, "def", 5);
+    try testing.expectEqualStrings("bcdef", into.items);
+    try keepTail(&into, a, "0123456789", 5);
+    try testing.expectEqualStrings("56789", into.items);
+    try keepTail(&into, a, "x", 5);
+    try testing.expectEqualStrings("6789x", into.items);
+}
+
+test "a run keeps stdout and stderr apart, and its tails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var fds: [2]sys.fd_t = undefined;
+    _ = try sys.check(linux.pipe2(&fds, .{ .CLOEXEC = true }));
+    defer sys.close(fds[0]);
+    defer sys.close(fds[1]);
+    // 40 KB of noise, then the words that matter: only the last 16 KB is kept.
+    const ran = try run(arena.allocator(), &.{ "/bin/sh", "-c", "head -c 40000 /dev/zero | tr '\\0' x >&2; echo >&2; echo 'ERROR: the end' >&2; echo 2026.11.23" }, 10 * std.time.ns_per_s, fds[0]);
+    try testing.expect(ran.exit.success());
+    try testing.expectEqualStrings("2026.11.23\n", ran.stdout);
+    try testing.expectEqual(@as(usize, 16 * 1024), ran.stderr.len);
+    try testing.expectEqualStrings("the end", lastLine(ran.stderr).?);
+}
+
 test "a failed update says why in its last words" {
     try testing.expectEqualStrings("network unreachable", lastLine("Resolving…\nerror: network unreachable\n\n").?);
     try testing.expectEqualStrings("You installed yt-dlp with pip", lastLine("ERROR: You installed yt-dlp with pip").?);
     try testing.expect(lastLine(" \n\n") == null);
+    // Cut to 200 bytes, never inside a character.
+    var long: [300]u8 = undefined;
+    for (0..150) |i| long[i * 2 ..][0..2].* = "é".*;
+    const cut = lastLine(&long).?;
+    try testing.expectEqual(@as(usize, 200), cut.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut));
 }

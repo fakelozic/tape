@@ -14,6 +14,7 @@ pub const BLEND: Enum = 0x0BE2;
 pub const SCISSOR_TEST: Enum = 0x0C11;
 pub const ONE: Enum = 1;
 pub const ONE_MINUS_SRC_ALPHA: Enum = 0x0303;
+pub const FUNC_ADD: Enum = 0x8006;
 pub const COLOR_BUFFER_BIT: Uint = 0x4000;
 pub const ARRAY_BUFFER: Enum = 0x8892;
 pub const STREAM_DRAW: Enum = 0x88E0;
@@ -104,6 +105,10 @@ pub const Api = struct {
     glEnable: *const fn (cap: Enum) callconv(.c) void,
     glDisable: *const fn (cap: Enum) callconv(.c) void,
     glBlendFunc: *const fn (src: Enum, dst: Enum) callconv(.c) void,
+    glBlendEquation: *const fn (mode: Enum) callconv(.c) void,
+    glColorMask: *const fn (r: u8, g: u8, b: u8, a: u8) callconv(.c) void,
+    glBindSampler: *const fn (unit: Uint, sampler: Uint) callconv(.c) void,
+    glDeleteVertexArrays: *const fn (n: Sizei, ids: [*]const Uint) callconv(.c) void,
     glGetError: *const fn () callconv(.c) Enum,
     glGetIntegerv: *const fn (name: Enum, out: *Int) callconv(.c) void,
     glReadPixels: *const fn (x: Int, y: Int, w: Sizei, h: Sizei, format: Enum, kind: Enum, out: *anyopaque) callconv(.c) void,

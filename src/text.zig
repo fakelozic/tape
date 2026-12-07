@@ -61,6 +61,15 @@ pub fn width(s: []const u8) usize {
 
 /// `s` made safe and cut to at most `cols` columns, ending in "…" if cut. Returns the columns used.
 pub fn fit(w: *std.Io.Writer, s: []const u8, cols: usize) std.Io.Writer.Error!usize {
+    return fitTo(w, s, cols);
+}
+
+/// The columns `fit` would use: fewer than `cols` when a wide character doesn't fit before "…".
+pub fn fitWidth(s: []const u8, cols: usize) usize {
+    return fitTo(null, s, cols) catch unreachable;
+}
+
+fn fitTo(w: ?*std.Io.Writer, s: []const u8, cols: usize) std.Io.Writer.Error!usize {
     if (cols == 0) return 0;
     const total = width(s);
     const room = if (total <= cols) cols else cols - 1;
@@ -69,11 +78,11 @@ pub fn fit(w: *std.Io.Writer, s: []const u8, cols: usize) std.Io.Writer.Error!us
     while (it.next()) |ch| {
         const cw = columns(ch.c);
         if (used + cw > room) break;
-        try w.writeAll(ch.bytes);
+        if (w) |out| try out.writeAll(ch.bytes);
         used += cw;
     }
     if (total > cols) {
-        try w.writeAll("…");
+        if (w) |out| try out.writeAll("…");
         used += 1;
     }
     return used;
@@ -82,13 +91,34 @@ pub fn fit(w: *std.Io.Writer, s: []const u8, cols: usize) std.Io.Writer.Error!us
 /// `s` fitted into exactly `cols` columns: cut, or padded with spaces.
 pub fn column(w: *std.Io.Writer, s: []const u8, cols: usize, side: enum { left, right }) std.Io.Writer.Error!void {
     if (side == .right) {
-        const used = @min(width(s), cols);
-        try w.splatByteAll(' ', cols - used);
+        // The width once cut ("日…" is 3 columns of 4), so the right edge lines up.
+        try w.splatByteAll(' ', cols - fitWidth(s, cols));
         _ = try fit(w, s, cols);
         return;
     }
     const used = try fit(w, s, cols);
     try w.splatByteAll(' ', cols - used);
+}
+
+/// At most `max` bytes of `s`, never ending inside a UTF-8 character.
+pub fn utf8Prefix(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var cut = max;
+    while (cut > 0 and (s[cut] & 0xc0) == 0x80) cut -= 1;
+    return s[0..cut];
+}
+
+/// Formats into `buf`; what doesn't fit is cut on a character boundary and ends in "...",
+/// so a long title never makes the whole message vanish (or end in half a character).
+pub fn printCut(buf: []u8, comptime fmt: []const u8, args: anytype) []u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.print(fmt, args) catch {
+        if (buf.len < 3) return buf[0..0];
+        const keep = utf8Prefix(buf[0..w.end], buf.len - 3).len;
+        @memcpy(buf[keep..][0..3], "...");
+        return buf[0 .. keep + 3];
+    };
+    return w.buffered();
 }
 
 /// `s` made safe, uncut.
@@ -148,4 +178,36 @@ test "columns pad or cut to the exact width" {
     try column(&w, "3:29", 6, .right);
     try column(&w, "日本語", 4, .left);
     try testing.expectEqualStrings("ab    3:29日… ", w.buffered());
+}
+
+test "a right-aligned column cut before a wide character still ends at the edge" {
+    init();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try column(&w, "日本語", 4, .right);
+    try column(&w, "|", 1, .left);
+    // "日…" is 3 columns: one space before it, not none.
+    try testing.expectEqualStrings(" 日…|", w.buffered());
+    try testing.expectEqual(@as(usize, 3), fitWidth("日本語", 4));
+    try testing.expectEqual(@as(usize, 2), fitWidth("ab", 4));
+}
+
+test "cutting text never splits a character" {
+    try testing.expectEqualStrings("ab", utf8Prefix("abc", 2));
+    try testing.expectEqualStrings("abc", utf8Prefix("abc", 9));
+    // "é" is 2 bytes: cut inside it, it goes whole.
+    try testing.expectEqualStrings("a", utf8Prefix("aé", 2));
+    try testing.expectEqualStrings("", utf8Prefix("日本", 2));
+    try testing.expectEqualStrings("日", utf8Prefix("日本", 4));
+}
+
+test "a message too long for its buffer is cut with dots, not lost" {
+    var buf: [10]u8 = undefined;
+    try testing.expectEqualStrings("hi 5", printCut(&buf, "hi {d}", .{5}));
+    try testing.expectEqualStrings("Done: a...", printCut(&buf, "Done: {s}", .{"abcdefgh"}));
+    // The cut lands inside "日" (3 bytes): it goes whole.
+    const out = printCut(&buf, "Done:{s}", .{"日本語"});
+    try testing.expect(std.unicode.utf8ValidateSlice(out));
+    try testing.expect(std.mem.endsWith(u8, out, "..."));
+    try testing.expectEqualStrings("Done:...", out);
 }

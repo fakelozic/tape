@@ -23,6 +23,7 @@ const progress = @import("../progress.zig");
 const order = @import("../order.zig");
 const private_file = @import("../private_file.zig");
 const signals = @import("../signals.zig");
+const text_mod = @import("../text.zig");
 const window_mod = @import("window.zig");
 const gfx = @import("gfx.zig");
 const fonts_mod = @import("fonts.zig");
@@ -65,11 +66,7 @@ const DownloadEnd = struct {
     ok: bool,
 
     fn set(self: *DownloadEnd, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.words, fmt, args) catch blk: {
-            @memcpy(self.words[self.words.len - 3 ..], "...");
-            break :blk self.words[0..];
-        };
-        self.len = s.len;
+        self.len = text_mod.printCut(&self.words, fmt, args).len;
     }
 };
 
@@ -87,7 +84,8 @@ const Snapshot = struct {
 };
 
 const Undo = union(enum) {
-    watched: Id,
+    /// Moved to Watched: back to To watch, at the place it had.
+    watched: struct { id: Id, position: f64 },
     unwatched: struct { id: Id, at: i64 },
     removed: struct { id: Id, before: []const u8 },
 };
@@ -103,13 +101,11 @@ const ToolsOut = struct {
     say_len: usize = 0,
 
     fn setLine(self: *ToolsOut, comptime fmt: []const u8, args: anytype) void {
-        const done: []const u8 = std.fmt.bufPrint(&self.line, fmt, args) catch "";
-        self.line_len = done.len;
+        self.line_len = text_mod.printCut(&self.line, fmt, args).len;
     }
 
     fn setSay(self: *ToolsOut, comptime fmt: []const u8, args: anytype) void {
-        const done: []const u8 = std.fmt.bufPrint(&self.say, fmt, args) catch "";
-        self.say_len = done.len;
+        self.say_len = text_mod.printCut(&self.say, fmt, args).len;
     }
 };
 
@@ -135,6 +131,12 @@ pub const App = struct {
     // The model, rebuilt on every change in a fresh arena.
     arena: std.heap.ArenaAllocator,
     view: ?model.View = null,
+    /// Counts the views made: what was worked out from one (a search's rows) is for it only.
+    view_gen: u64 = 0,
+    /// The versions of the files the view was made from: a change inotify reports that leaves
+    /// them as they are (tape's own write, seen already) needs no reload.
+    seen: model.Seen = .{},
+    search_cache: SearchCache,
     problem: ?[]const u8 = null,
     tab: ui_mod.Tab = .to_watch,
     /// The search box is open; what is typed in it.
@@ -169,6 +171,9 @@ pub const App = struct {
     download_thread: ?std.Thread = null,
     download_stop: sys.fd_t = -1,
     download_queue: std.ArrayList(Id) = .empty,
+    /// The download running, as the main thread knows it (only it reads and writes this; the
+    /// worker changes `snapshot`, under its lock).
+    downloading_id: ?Id = null,
     snapshot_lock: sync.Mutex = .{},
     snapshot: ?Snapshot = null,
     thumb_thread: ?std.Thread = null,
@@ -193,7 +198,7 @@ pub const App = struct {
     thumbs_left: bool = false,
 
     toast: ?ui_mod.Toast = null,
-    toast_buf: [256]u8 = undefined,
+    toast_buf: [512]u8 = undefined,
     undo: ?Undo = null,
     undo_arena: std.heap.ArenaAllocator,
     /// Programs started for the person (xdg-open), reaped when they end.
@@ -204,10 +209,15 @@ pub const App = struct {
     /// The window's size before T fitted it to the video: T again, or closing the video, goes
     /// back to it.
     fit_from: ?[2]i32 = null,
+    /// The video closed while fullscreen: `fit_from` waits for the window to float again.
+    fit_back_pending: bool = false,
     /// Subtitles stay on from one video to the next, once turned on.
     subs_on: bool = false,
-    /// When the place in the playing video was last written down.
+    /// When the place in the playing video was last written down, and what was written (or
+    /// read when it opened).
     last_saved: u64 = 0,
+    last_saved_pos: f64 = 0,
+    last_saved_vol: f64 = 100,
 
     // -----------------------------------------------------------------------------------------
 
@@ -240,7 +250,8 @@ pub const App = struct {
         // Formatted aside first: the arguments may be the toast showing now (copying a buffer
         // onto itself is a crash).
         var buf: [self.toast_buf.len]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..0];
+        // Too long (a long title in it): cut, never lost.
+        const formatted = text_mod.printCut(&buf, fmt, args);
         @memcpy(self.toast_buf[0..formatted.len], formatted);
         const words = self.toast_buf[0..formatted.len];
         self.toast = .{ .words = words, .undo = undo != null, .since = sys.monoNs() };
@@ -271,8 +282,12 @@ pub const App = struct {
         self.last_refresh = sys.monoNs();
         var next = std.heap.ArenaAllocator.init(self.gpa);
         const now = library.clock();
+        // Whatever this finds, any reload that was waiting is done by it.
+        self.refresh_due = null;
         const view = model.refresh(next.allocator(), &self.paths, now) catch {
             next.deinit();
+            // Not known what is on disk now: the next change reported reloads.
+            self.seen = .{};
             const words = std.fmt.allocPrint(self.arena.allocator(), "{f}", .{&why.last}) catch "Can't read the list.";
             log.warnf("window.refresh_failed", "{s}", .{words});
             // Keep showing what there was; say what is wrong.
@@ -280,9 +295,13 @@ pub const App = struct {
             self.say("{s}", .{words}, null);
             return;
         };
+        // Rows worked out from the old view point into its arena, which goes now.
+        self.search_cache.clear();
+        self.view_gen +%= 1;
         self.arena.deinit();
         self.arena = next;
         self.view = view;
+        self.seen = view.seen;
         self.problem = null;
         self.offset = order.utcOffset(now);
         for (view.warnings) |w| self.say("{s}", .{w}, null);
@@ -295,9 +314,14 @@ pub const App = struct {
         self.wantThumbs();
     }
 
+    /// yt-dlp is being updated: nothing else may run it until that ends (`toolsDone`).
+    fn updating(self: *const App) bool {
+        return self.tools_thread != null and self.tools_job == .update;
+    }
+
     fn fetchMissing(self: *App, force: bool) void {
         const view = self.view orelse return;
-        if (self.details_thread != null) return;
+        if (self.details_thread != null or self.updating()) return;
         const all = model.missingDetails(self.arena.allocator(), &view, library.clock(), force);
         const now = sys.monoNs();
         var ids: std.ArrayList(Id) = .empty;
@@ -310,7 +334,7 @@ pub const App = struct {
     }
 
     fn startDetails(self: *App, ids: []const Id) void {
-        if (self.details_thread != null) return;
+        if (self.details_thread != null or self.updating()) return;
         const owned = self.gpa.dupe(Id, ids) catch return;
         const now = sys.monoNs();
         for (owned) |id| {
@@ -341,10 +365,11 @@ pub const App = struct {
             arena: std.mem.Allocator,
             ids: []const Id,
             // What came back and isn't written yet. Each write is the whole list, synced to
-            // disk: for a long list arriving many a second, they go together twice a second.
+            // disk (and read again by the window): the first soon, so the list fills in at once,
+            // then together every 2 s for a long list arriving many a second.
             got_ids: std.ArrayList(Id) = .empty,
             got_details: std.ArrayList(?ytdlp.Fetched) = .empty,
-            written_at: u64 = 0,
+            pace: WritePace = .{},
 
             pub fn got(sink: *@This(), index: usize, fetched: ytdlp.Fetched) void {
                 sink.got_ids.append(sink.arena, sink.ids[index]) catch return;
@@ -352,11 +377,12 @@ pub const App = struct {
                     _ = sink.got_ids.pop();
                     return;
                 };
+                if (sink.pace.waiting_since == null) sink.pace.waiting_since = sys.monoNs();
                 sink.idle();
             }
 
             pub fn idle(sink: *@This()) void {
-                if (sys.monoNs() -| sink.written_at >= write_every_ns) sink.write();
+                if (sink.pace.due(sys.monoNs())) sink.write();
             }
 
             fn write(sink: *@This()) void {
@@ -364,7 +390,7 @@ pub const App = struct {
                 defer {
                     sink.got_ids.clearRetainingCapacity();
                     sink.got_details.clearRetainingCapacity();
-                    sink.written_at = sys.monoNs();
+                    sink.pace.wrote(sys.monoNs());
                 }
                 // Its own arena: the whole records are read and written each time, and a batch
                 // of hundreds would otherwise keep every copy until it ends.
@@ -376,8 +402,6 @@ pub const App = struct {
                 };
                 sink.app.post(.reload);
             }
-
-            const write_every_ns = 500 * std.time.ns_per_ms;
         };
         var sink: Sink = .{ .app = self, .arena = arena, .ids = ids };
         // What came before a stop is kept too.
@@ -434,7 +458,8 @@ pub const App = struct {
                 .{ .fd = self.thumb_stop, .events = linux.POLL.IN, .revents = 0 },
                 .{ .fd = self.thumb_queue.wake_fd, .events = linux.POLL.IN, .revents = 0 },
             };
-            sys.poll(&fds, std.time.ns_per_s) catch {};
+            // Both are eventfds: nothing to do until one of them is written.
+            sys.poll(&fds, std.math.maxInt(u64)) catch {};
             if (fds[0].revents != 0) return;
             sys.drain(self.thumb_queue.wake_fd);
             while (self.thumb_queue.pop()) |id| {
@@ -452,12 +477,20 @@ pub const App = struct {
     // -----------------------------------------------------------------------------------------
     // Downloads.
 
+    fn isDownloading(self: *const App, id: Id) bool {
+        const d = self.downloading_id orelse return false;
+        return std.mem.eql(u8, &d, &id);
+    }
+
     fn download(self: *App, id: Id) void {
-        if (self.snapshot) |s| {
-            if (std.mem.eql(u8, &s.id, &id)) return;
+        if (self.downloading_id != null or self.updating()) {
+            if (self.isDownloading(id)) return;
             for (self.download_queue.items) |q| if (std.mem.eql(u8, &q, &id)) return;
             self.download_queue.append(self.gpa, id) catch return;
-            self.say("Waiting: it starts after the current download.", .{}, null);
+            if (self.updating())
+                self.say("Waiting: it starts once yt-dlp is updated.", .{}, null)
+            else
+                self.say("Waiting: it starts after the current download.", .{}, null);
             return;
         }
         self.startDownload(id);
@@ -465,16 +498,23 @@ pub const App = struct {
 
     fn startDownload(self: *App, id: Id) void {
         const view = self.view orelse return;
+        // yt-dlp is being replaced: it starts when that ends.
+        if (self.updating()) {
+            self.download_queue.insert(self.gpa, 0, id) catch {};
+            return;
+        }
         const lib = view.lib;
         self.snapshot_lock.lock();
         self.snapshot = .{ .id = id, .started = sys.monoNs() };
         self.snapshot_lock.unlock();
+        self.downloading_id = id;
         sys.drain(self.download_stop);
-        const half = lib.speed == .half;
         const limit = lib.limit(lib.speed);
-        _ = half;
         self.download_thread = std.Thread.spawn(.{}, downloadMain, .{ self, id, limit }) catch {
+            self.snapshot_lock.lock();
             self.snapshot = null;
+            self.snapshot_lock.unlock();
+            self.downloading_id = null;
             self.say("Can't start the download: no thread.", .{}, null);
             return;
         };
@@ -535,6 +575,10 @@ pub const App = struct {
             end.set("That video isn't in the list any more.", .{});
             return;
         }).*;
+        if (v.missing != null) {
+            end.set("That video was removed from the list.", .{});
+            return;
+        }
         if (v.needsDetails(library.clock()) or v.problem != null) {
             const Sink = struct {
                 got_one: ?ytdlp.Fetched = null,
@@ -557,7 +601,14 @@ pub const App = struct {
                 return;
             };
             self.post(.reload);
-            v = lib.find(&id).?.*;
+            v = (lib.find(&id) orelse {
+                end.set("That video isn't in the list any more.", .{});
+                return;
+            }).*;
+            if (v.missing != null) {
+                end.set("That video was removed from the list.", .{});
+                return;
+            }
         }
         if (v.problem) |p| if (!v.transient) {
             end.set("Can't download it. YouTube says: {s}", .{p});
@@ -595,7 +646,7 @@ pub const App = struct {
         switch (recorded) {
             .done => |size| {
                 end.ok = true;
-                end.set("Downloaded ({s}): {s}", .{ progress.size(&a, size), v.title[0..@min(v.title.len, 120)] });
+                end.set("Downloaded ({s}): {s}", .{ progress.size(&a, size), text_mod.utf8Prefix(v.title, 120) });
             },
             .stopped => |f| {
                 end.ok = true;
@@ -613,7 +664,7 @@ pub const App = struct {
             self.dirty = true;
             return;
         };
-        if (self.snapshot) |s| if (std.mem.eql(u8, &s.id, &id)) sys.wake(self.download_stop);
+        if (self.isDownloading(id)) sys.wake(self.download_stop);
     }
 
     fn downloadEnded(self: *App, end: DownloadEnd) void {
@@ -622,6 +673,7 @@ pub const App = struct {
         self.snapshot_lock.lock();
         self.snapshot = null;
         self.snapshot_lock.unlock();
+        self.downloading_id = null;
         self.say("{s}", .{end.words[0..end.len]}, null);
         self.refresh();
         if (self.download_queue.items.len > 0 and self.running) {
@@ -713,8 +765,17 @@ pub const App = struct {
         return std.mem.trim(u8, self.search_buf[0..self.search_len], " ");
     }
 
+    /// `matching`, kept until the view, the tab or the words change: every frame (a hover, a
+    /// download's progress) would otherwise score and sort the whole list again.
+    fn found(self: *App, view: *const model.View, list: []const model.Row, q: []const u8) []const model.Row {
+        if (self.search_cache.get(self.view_gen, self.tab, q)) |kept| return kept;
+        const made = matching(self.search_cache.begin(), view, list, q) catch return &.{};
+        self.search_cache.put(self.view_gen, self.tab, q, made);
+        return made;
+    }
+
     /// The rows of `list` that match `q`, best first (in the list's order when as good).
-    fn matching(arena: std.mem.Allocator, view: *const model.View, list: []const model.Row, q: []const u8) []const model.Row {
+    fn matching(arena: std.mem.Allocator, view: *const model.View, list: []const model.Row, q: []const u8) ![]const model.Row {
         const Scored = struct {
             row: model.Row,
             score: u32,
@@ -722,17 +783,17 @@ pub const App = struct {
                 return a.score > b.score;
             }
         };
-        var found: std.ArrayList(Scored) = .empty;
+        var hits: std.ArrayList(Scored) = .empty;
         for (list) |*row| {
             const v = view.videoOf(row) orelse continue;
             const note = if (row.entry) |e| e.note else "";
             const s = fuzzy.score(q, &.{ v.title, v.channel, note, &row.id }) orelse continue;
-            found.append(arena, .{ .row = row.*, .score = s }) catch return &.{};
+            try hits.append(arena, .{ .row = row.*, .score = s });
         }
         // A stable sort: equally good ones keep the list's order.
-        std.mem.sort(Scored, found.items, {}, Scored.better);
-        const out = arena.alloc(model.Row, found.items.len) catch return &.{};
-        for (found.items, out) |f, *o| o.* = f.row;
+        std.mem.sort(Scored, hits.items, {}, Scored.better);
+        const out = try arena.alloc(model.Row, hits.items.len);
+        for (hits.items, out) |f, *o| o.* = f.row;
         return out;
     }
 
@@ -756,8 +817,7 @@ pub const App = struct {
     }
 
     fn setYtdlpWords(self: *App, comptime fmt: []const u8, args: anytype) void {
-        const done: []const u8 = std.fmt.bufPrint(&self.ytdlp_words, fmt, args) catch "";
-        self.ytdlp_words_len = done.len;
+        self.ytdlp_words_len = text_mod.printCut(&self.ytdlp_words, fmt, args).len;
     }
 
     fn toolsMain(self: *App, job: ToolsJob) void {
@@ -781,7 +841,7 @@ pub const App = struct {
             .own => "yt-dlp's own build",
         };
         switch (job) {
-            .version => if (ytdlp.version(arena, &tools, self.tools_stop)) |v|
+            .version => if (ytdlp.version(arena, &tools, self.tools_stop) catch return) |v|
                 out.setLine("Version {s} · {s}", .{ v, by })
             else
                 out.setLine("It doesn't answer: {s}", .{tools.ytdlp.slice()}),
@@ -802,7 +862,7 @@ pub const App = struct {
                         out.setSay("yt-dlp is already the newest ({s}).", .{v});
                     },
                     .failed => |words| {
-                        const v = ytdlp.version(arena, &tools, self.tools_stop) orelse "?";
+                        const v = (ytdlp.version(arena, &tools, self.tools_stop) catch return) orelse "?";
                         out.setLine("Version {s} · {s}", .{ v, by });
                         out.setSay("Couldn't update yt-dlp: {s}", .{words});
                     },
@@ -818,6 +878,13 @@ pub const App = struct {
         self.setYtdlpWords("{s}", .{out.line[0..out.line_len]});
         if (out.say_len > 0) self.say("{s}", .{out.say[0..out.say_len]}, null);
         self.dirty = true;
+        if (!self.running) return;
+        // What waited for the update: details, and downloads asked for meanwhile.
+        self.fetchMissing(false);
+        if (self.downloading_id == null and self.download_queue.items.len > 0) {
+            const next = self.download_queue.orderedRemove(0);
+            self.startDownload(next);
+        }
     }
 
     fn showTab(self: *App, tab: ui_mod.Tab) void {
@@ -830,8 +897,10 @@ pub const App = struct {
         const Change = struct {
             watched: bool,
             had: ?i64 = null,
+            position: f64 = 0,
             fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
                 c.had = v.watched;
+                c.position = v.position;
                 if (c.watched) {
                     if (v.watched == null) v.watched = library.clock();
                     v.position = 0;
@@ -848,14 +917,16 @@ pub const App = struct {
         if (speak) {
             const v = lib.find(&id);
             if (watched) {
-                if (v != null and v.?.file != null) self.say("Moved to Watched. The file is kept 14 days.", .{}, .{ .watched = id }) else self.say("Moved to Watched.", .{}, .{ .watched = id });
+                // Undo brings back the place it had (if it was in To watch).
+                const undo: ?Undo = if (ch.had == null) .{ .watched = .{ .id = id, .position = ch.position } } else null;
+                if (v != null and v.?.file != null) self.say("Moved to Watched. The file is kept 14 days.", .{}, undo) else self.say("Moved to Watched.", .{}, undo);
             } else self.say("Back in To watch.", .{}, if (ch.had) |at| Undo{ .unwatched = .{ .id = id, .at = at } } else null);
         }
         self.refresh();
     }
 
     fn deleteFile(self: *App, id: Id) void {
-        if (self.snapshot) |s| if (std.mem.eql(u8, &s.id, &id)) return self.say("It is downloading; stop it first.", .{}, null);
+        if (self.isDownloading(id)) return self.say("It is downloading; stop it first.", .{}, null);
         const gone = library.deleteFiles(self.paths.videos.slice(), id) catch |err| return self.say("Couldn't delete the file: {s}", .{sys.describe(err)}, null);
         const Change = struct {
             fn apply(_: void, _: *library.Library, v: *library.Video) void {
@@ -874,7 +945,7 @@ pub const App = struct {
     }
 
     fn remove(self: *App, id: Id) void {
-        if (self.snapshot) |s| if (std.mem.eql(u8, &s.id, &id)) sys.wake(self.download_stop);
+        if (self.isDownloading(id)) sys.wake(self.download_stop);
         for (self.download_queue.items, 0..) |q, i| if (std.mem.eql(u8, &q, &id)) {
             _ = self.download_queue.orderedRemove(i);
             break;
@@ -913,7 +984,7 @@ pub const App = struct {
 
     /// Forgets a removed video now: its files are deleted and it leaves the bin.
     fn forget(self: *App, id: Id) void {
-        if (self.snapshot) |s| if (std.mem.eql(u8, &s.id, &id)) return self.say("It is still stopping; try again in a moment.", .{}, null);
+        if (self.isDownloading(id)) return self.say("It is still stopping; try again in a moment.", .{}, null);
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const gone = model.forget(scratch.allocator(), &self.paths, id) catch return self.sayError();
@@ -926,7 +997,21 @@ pub const App = struct {
         self.undo = null;
         self.toast = null;
         switch (u) {
-            .watched => |id| self.setWatched(id, false, false),
+            .watched => |w| {
+                const Change = struct {
+                    position: f64,
+                    fn apply(c: *@This(), _: *library.Library, v: *library.Video) void {
+                        v.watched = null;
+                        v.deleted = null;
+                        v.position = c.position;
+                    }
+                };
+                var ch: Change = .{ .position = w.position };
+                var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                defer scratch.deinit();
+                _ = model.change(scratch.allocator(), &self.paths, w.id, &ch, Change.apply) catch return self.sayError();
+                self.refresh();
+            },
             .unwatched => |w| {
                 const Change = struct {
                     at: i64,
@@ -965,7 +1050,7 @@ pub const App = struct {
         defer scratch.deinit();
         const lib = model.changeSettings(scratch.allocator(), &self.paths, {}, Change.apply) catch return self.sayError();
         var a: [24]u8 = undefined;
-        const running = if (self.snapshot != null) " The download running now keeps its speed." else "";
+        const running = if (self.downloading_id != null) " The download running now keeps its speed." else "";
         switch (lib.speed) {
             .full => self.say("Full speed: as fast as the connection goes.{s}", .{running}, null),
             .half => self.say("Half speed: up to {s}/s, leaving room for everything else.{s}", .{ progress.size(&a, lib.limit(.half).?), running }, null),
@@ -1059,6 +1144,10 @@ pub const App = struct {
         };
         self.playing_id = id;
         self.last_saved = sys.monoNs();
+        self.last_saved_pos = v.position;
+        self.last_saved_vol = self.view.?.lib.volume;
+        // The video covers the window: no blur behind it, and nothing under it drawn.
+        self.window.setOpaque(true);
         _ = self.ui.leave();
         self.window.setAppCursor(.default);
         self.dirty = true;
@@ -1068,12 +1157,15 @@ pub const App = struct {
     /// it stays on the screen. T again goes back.
     fn fitToVideo(self: *App, p: *player_mod.Player) void {
         const win = self.window;
+        // Fullscreen, maximized or snapped, the desktop decides the size: T does nothing (and
+        // the size to go back to is kept for when it floats again).
+        if (!win.floating()) return;
         if (self.fit_from) |size| {
             self.fit_from = null;
+            self.fit_back_pending = false;
             _ = win.setSize(size[0], size[1]);
             return;
         }
-        if (!win.floating()) return;
         const v = p.videoSize() orelse return;
         const w = win.width;
         const h = win.height;
@@ -1083,6 +1175,7 @@ pub const App = struct {
         if (size[0] == w and size[1] == h) return;
         if (win.setSize(size[0], size[1])) {
             self.fit_from = .{ w, h };
+            self.fit_back_pending = false;
             log.eventf("window.fit", "{d}x{d} -> {d}x{d} video={d}x{d}", .{ w, h, win.width, win.height, v[0], v[1] });
         }
     }
@@ -1101,15 +1194,28 @@ pub const App = struct {
         _ = malloc_trim(0);
         self.player = null;
         self.playing_id = null;
-        if (self.window.states.fullscreen) self.window.setFullscreen(false);
-        if (self.fit_from) |size| _ = self.window.setSize(size[0], size[1]);
-        self.fit_from = null;
+        self.window.setOpaque(false);
+        // Closing down (or the compositor is gone): record the place, ask nothing of the window.
+        const live = self.running and !self.window.broken;
+        if (live) {
+            if (self.window.states.fullscreen) {
+                self.window.setFullscreen(false);
+                // T's size before the video comes back once the window floats again.
+                self.fit_back_pending = self.fit_from != null;
+            } else if (self.fit_from) |size| {
+                _ = self.window.setSize(size[0], size[1]);
+            }
+        }
+        if (!self.fit_back_pending) self.fit_from = null;
         const Change = struct {
             position: f64,
             finished: bool,
             volume: f64,
+            /// Whether it was in To watch before (only then is "Finished" news, with an undo).
+            was_new: bool = false,
             fn apply(c: *@This(), lib: *library.Library, v: *library.Video) void {
                 lib.setVolume(c.volume);
+                c.was_new = v.watched == null;
                 if (c.finished) {
                     v.position = 0;
                     if (v.watched == null) v.watched = library.clock();
@@ -1120,13 +1226,26 @@ pub const App = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         _ = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch return self.sayError();
-        if (finished) {
-            self.say("Finished: moved to Watched. The file is kept 14 days.", .{}, .{ .watched = id });
-        } else if (position > 5) {
+        if (!live) return;
+        if (finished and ch.was_new) {
+            self.say("Finished: moved to Watched. The file is kept 14 days.", .{}, .{ .watched = .{ .id = id, .position = position } });
+        } else if (!finished and position > 5) {
             var buf: [16]u8 = undefined;
             self.say("Saved your place: {s}", .{progress.clock(&buf, @intFromFloat(position))}, null);
         }
         self.refresh();
+    }
+
+    /// After a resize: the window floats again after the video closed fullscreen, so the size
+    /// it had before T comes back now.
+    fn fitBack(self: *App) void {
+        if (!self.fit_back_pending or !self.window.floating()) return;
+        self.fit_back_pending = false;
+        const size = self.fit_from orelse return;
+        self.fit_from = null;
+        // T fits again in a new video: that fit is the one to undo, not this.
+        if (self.player != null) return;
+        _ = self.window.setSize(size[0], size[1]);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1146,10 +1265,10 @@ pub const App = struct {
         const now = library.clock();
         const q = self.query();
         // A search looks through To watch and Watched together (the bin on its own).
-        if (self.tab == .removed) return self.removedRows(arena, &view, if (q.len > 0) matching(arena, &view, view.removed, q) else view.removed);
+        if (self.tab == .removed) return self.removedRows(arena, &view, if (q.len > 0) self.found(&view, view.removed, q) else view.removed);
         const first = if (self.tab == .watched) view.to_watch else 0;
         const last = if (self.tab == .watched) view.rows.len else view.to_watch;
-        const list: []const model.Row = if (q.len > 0) matching(arena, &view, view.rows, q) else view.rows[first..last];
+        const list: []const model.Row = if (q.len > 0) self.found(&view, view.rows, q) else view.rows[first..last];
         var out: std.ArrayList(ui_mod.Row) = .empty;
         var previous: ?order.Heading = null;
         const other = self.otherDownload();
@@ -1177,19 +1296,21 @@ pub const App = struct {
             const is_current = if (snap) |s| std.mem.eql(u8, &s.id, &row.id) else false;
             var queued = false;
             for (self.download_queue.items) |waiting| queued = queued or std.mem.eql(u8, &waiting, &row.id);
-            if (watched) {
+            // A download (running or waiting) shows first, whatever else the row is: its Stop
+            // must stay reachable.
+            if (is_current) {
+                const s = snap.?;
+                r.body = .{ .progress = .{ .fraction = if (s.total > 0) @floatCast(@as(f64, @floatFromInt(s.done)) / @as(f64, @floatFromInt(s.total))) else 0, .words = progressWords(arena, s) } };
+                buttons.append(arena, .{ .icon = .stop, .tip = "Stop download", .action = .{ .stop = row.id } }) catch {};
+            } else if (queued) {
+                r.body = .{ .words = if (self.updating()) "Waiting: starts once yt-dlp is updated" else "Waiting: starts after the current download" };
+                buttons.append(arena, .{ .icon = .stop, .tip = "Take off the queue", .action = .{ .stop = row.id } }) catch {};
+            } else if (watched) {
                 r.dim = true;
                 if (v.file != null) {
                     buttons.append(arena, .{ .icon = .play, .tip = "Play again", .action = .{ .play = row.id } }) catch {};
                 } else buttons.append(arena, .{ .icon = .down, .tip = "Download again", .action = .{ .download = row.id } }) catch {};
                 buttons.append(arena, more) catch {};
-            } else if (is_current) {
-                const s = snap.?;
-                r.body = .{ .progress = .{ .fraction = if (s.total > 0) @floatCast(@as(f64, @floatFromInt(s.done)) / @as(f64, @floatFromInt(s.total))) else 0, .words = progressWords(arena, s) } };
-                buttons.append(arena, .{ .icon = .stop, .tip = "Stop download", .action = .{ .stop = row.id } }) catch {};
-            } else if (queued) {
-                r.body = .{ .words = "Waiting: starts after the current download" };
-                buttons.append(arena, .{ .icon = .stop, .tip = "Take off the queue", .action = .{ .stop = row.id } }) catch {};
             } else if (other != null and std.mem.eql(u8, other.?, &row.id)) {
                 r.body = .{ .words = "Downloading in a terminal (tape download)…" };
             } else if (self.fetching.contains(row.id) and !v.hasDetails()) {
@@ -1231,11 +1352,18 @@ pub const App = struct {
                 buttons.append(arena, .{ .icon = .down, .tip = tip, .action = .{ .download = row.id } }) catch {};
             }
             r.buttons = buttons.items;
-            // The ⋯ menu.
+            // The ⋯ menu: only the open one is drawn, so only it is made.
+            if (!self.menuOpenFor(row.id)) {
+                out.append(arena, r) catch {};
+                continue;
+            }
             var menu: std.ArrayList(ui_mod.MenuItem) = .empty;
             if (watched) {
                 menu.append(arena, .{ .words = "Back to To watch", .action = .{ .unwatch = row.id } }) catch {};
-            } else menu.append(arena, .{ .words = "Mark as watched", .action = .{ .mark_watched = row.id } }) catch {};
+            } else if (!is_current and !queued) {
+                // Not while it downloads: Watched would hide the row with the download's Stop.
+                menu.append(arena, .{ .words = "Mark as watched", .action = .{ .mark_watched = row.id } }) catch {};
+            }
             if (v.file != null) menu.append(arena, .{ .words = "Delete the file now", .action = .{ .delete_file = row.id } }) catch {};
             // YouTube's answers change (a video made public again, a refusal that passed).
             if (v.problem != null) menu.append(arena, .{ .words = "Ask YouTube again", .action = .{ .retry = row.id } }) catch {};
@@ -1275,6 +1403,10 @@ pub const App = struct {
             buttons.append(arena, .{ .icon = .undo, .kind = .primary, .tip = back_tip, .action = .{ .put_back = row.id } }) catch {};
             buttons.append(arena, .{ .icon = .dots, .kind = .plain, .tip = "More", .action = .{ .menu = row.id } }) catch {};
             r.buttons = buttons.items;
+            if (!self.menuOpenFor(row.id)) {
+                out.append(arena, r) catch {};
+                continue;
+            }
             var menu: std.ArrayList(ui_mod.MenuItem) = .empty;
             menu.append(arena, .{ .words = back_tip, .action = .{ .put_back = row.id } }) catch {};
             if (v.file != null) menu.append(arena, .{ .words = "Delete the file now", .action = .{ .delete_file = row.id } }) catch {};
@@ -1284,6 +1416,11 @@ pub const App = struct {
             out.append(arena, r) catch {};
         }
         return out.items;
+    }
+
+    fn menuOpenFor(self: *const App, id: Id) bool {
+        const open_for = self.ui.menu_for orelse return false;
+        return std.mem.eql(u8, &open_for, &id);
     }
 
     /// "removed today", "removed yesterday", "removed 3 days ago".
@@ -1302,8 +1439,8 @@ pub const App = struct {
             const at = v.watched.?;
             parts.append(arena, ago(arena, "watched", now - at)) catch {};
             if (v.file != null) {
-                const left = library.keep_days * library.day_seconds - (now - at);
-                const left_days = @max(@divFloor(left + library.day_seconds - 1, library.day_seconds), 0);
+                const left = (library.fileDeadline(v) orelse now) -| now;
+                const left_days = @max(@divFloor(left +| (library.day_seconds - 1), library.day_seconds), 0);
                 parts.append(arena, if (left_days <= 1) "file goes in a day" else std.fmt.allocPrint(arena, "file goes in {d} days", .{left_days}) catch "") catch {};
             } else if (v.deleted != null) parts.append(arena, "file deleted") catch {};
         } else {
@@ -1378,6 +1515,9 @@ pub const App = struct {
 
     fn draw(self: *App) void {
         self.trim_at = sys.monoNs() + 2 * std.time.ns_per_s;
+        // Every frame, the player's too: lines it shaped (its clock, the seek bar's tooltip) are
+        // forgotten once unused, not kept until the list draws again.
+        self.fonts.nextFrame();
         const generations = self.fonts.alpha.generation +% self.fonts.colour.generation;
         const frame = self.window.begin();
         _ = self.frame_arena.reset(.retain_capacity);
@@ -1417,10 +1557,10 @@ pub const App = struct {
         // A glyph atlas filled up and was emptied while drawing: glyphs drawn before that came
         // out wrong. Draw once more (not again and again, if a frame can never fit).
         const emptied = self.fonts.alpha.generation +% self.fonts.colour.generation != generations;
-        if (emptied and !self.redrew_for_atlas) self.dirty = true;
+        const again = emptied and !self.redrew_for_atlas;
         self.redrew_for_atlas = emptied;
         const animating = if (self.player) |p| p.animating else self.ui.animating;
-        self.dirty = animating;
+        self.dirty = animating or again;
     }
 
     /// For the window tests: where every button is, as JSON lines, after each frame.
@@ -1442,7 +1582,10 @@ pub const App = struct {
         for (p.hits.items) |hit| {
             out.print(arena, "{{\"action\":\"player_{s}\",\"id\":\"\",\"x\":{d:.1},\"y\":{d:.1},\"w\":{d:.1},\"h\":{d:.1}}}\n", .{ @tagName(hit.what), hit.rect.x, hit.rect.y, hit.rect.w, hit.rect.h }) catch return;
         }
-        out.print(arena, "{{\"action\":\"player_state\",\"id\":\"\",\"time\":{d:.2},\"duration\":{d:.2},\"paused\":{},\"loaded\":{},\"chapters\":{d},\"subs\":{d},\"subs_on\":{},\"volume\":{d:.1},\"muted\":{},\"shown\":{d:.2},\"failed\":{},\"x\":0,\"y\":0,\"w\":0,\"h\":0}}\n", .{ p.time, p.duration, p.paused, p.loaded, p.chapters.items.len, p.sub_tracks, p.subs_on, p.volume, p.muted, p.shown, p.failed != null }) catch return;
+        // `time` is what the seek bar shows (a seek's place until mpv is there), `mpv_time` mpv's;
+        // `nudge` the seconds on the ±badge (negative: back), 0 when none shows.
+        const nudge: f64 = if (p.nudge) |n| (if (n.forward) n.seconds else -n.seconds) else 0;
+        out.print(arena, "{{\"action\":\"player_state\",\"id\":\"\",\"time\":{d:.2},\"mpv_time\":{d:.2},\"duration\":{d:.2},\"paused\":{},\"loaded\":{},\"chapters\":{d},\"subs\":{d},\"subs_on\":{},\"volume\":{d:.1},\"muted\":{},\"shown\":{d:.2},\"failed\":{},\"nudge\":{d:.0},\"x\":0,\"y\":0,\"w\":0,\"h\":0}}\n", .{ p.shownTime(), p.time, p.duration, p.paused, p.loaded, p.chapters.items.len, p.sub_tracks, p.subs_on, p.volume, p.muted, p.shown, p.failed != null, nudge }) catch return;
         private_file.replace(path, out.items) catch {};
     }
 
@@ -1451,11 +1594,14 @@ pub const App = struct {
             .button => |b| log.eventf("test.button", "{d} {s} at {d:.0},{d:.0} player={}", .{ b.button, if (b.pressed) "down" else "up", b.x, b.y, self.player != null }),
             else => {},
         };
-        // Ctrl+Q and Ctrl+W close the window from anywhere, the player too.
-        if (input == .key and input.key.pressed and input.key.ctrl and (input.key.sym == 'q' or input.key.sym == 'w')) {
+        // Ctrl+Q and Ctrl+W close the window from anywhere, the player too (Caps Lock or not).
+        if (input == .key and input.key.pressed and input.key.ctrl and
+            (keysyms.lower(input.key.sym) == 'q' or keysyms.lower(input.key.sym) == 'w'))
+        {
             self.running = false;
             return;
         }
+        if (input == .resized) self.fitBack();
         if (self.player) |p| {
             switch (p.handle(input, self.window)) {
                 .none => {},
@@ -1477,7 +1623,7 @@ pub const App = struct {
             .button => |b| {
                 if (b.button == window_mod.button_back and b.pressed) {
                     if (self.tab != .to_watch) {
-                        self.tab = .to_watch;
+                        self.showTab(.to_watch);
                         self.dirty = true;
                     }
                     return;
@@ -1506,10 +1652,12 @@ pub const App = struct {
     fn key(self: *App, k: window_mod.Key) void {
         const xk = keysyms;
         self.dirty = true;
-        if (k.ctrl and (k.sym == 'f' or k.sym == 'F')) return self.openSearch();
+        // Letters as lowercase: Caps Lock mustn't turn the shortcuts off.
+        const sym = xk.lower(k.sym);
+        if (k.ctrl and sym == 'f') return self.openSearch();
         if (self.search_open and !k.alt) {
             const text = self.search_buf[0..self.search_len];
-            if (k.ctrl and (k.sym == 'u' or k.sym == 'U' or k.sym == xk.BackSpace)) return self.setSearch("");
+            if (k.ctrl and (sym == 'u' or sym == xk.BackSpace)) return self.setSearch("");
             if (!k.ctrl and k.sym == xk.BackSpace) {
                 // One character back (UTF-8: past its continuation bytes).
                 var n = text.len;
@@ -1527,15 +1675,15 @@ pub const App = struct {
                 return self.setSearch(self.search_buf[0 .. self.search_len + len]);
             }
         } else if (!k.ctrl and !k.alt and k.sym == '/') return self.openSearch();
-        if (k.ctrl and (k.sym == 'v' or k.sym == 'V')) {
+        if (k.ctrl and sym == 'v') {
             if (!k.repeat) self.act(.paste);
             return;
         }
-        if (k.ctrl and (k.sym == 'q' or k.sym == 'w')) {
+        if (k.ctrl and (sym == 'q' or sym == 'w')) {
             self.running = false;
             return;
         }
-        if (k.ctrl and k.sym == 'r' or k.sym == xk.F5) {
+        if ((k.ctrl and sym == 'r') or sym == xk.F5) {
             self.refresh();
             self.fetchMissing(true);
             return;
@@ -1567,7 +1715,11 @@ pub const App = struct {
                 self.fetching.clearRetainingCapacity();
                 self.refresh();
             },
-            .progress => self.dirty = true,
+            // Drawn only where it shows: the downloading row in the list (nothing else shows the
+            // progress), not behind the player or scrolled away.
+            .progress => if (self.player == null) if (self.downloading_id) |id| if (self.ui.shows(id)) {
+                self.dirty = true;
+            },
             .download_done => |end| self.downloadEnded(end),
             .thumb => |t| {
                 defer if (self.thumbs_left) self.wantThumbs();
@@ -1668,7 +1820,9 @@ pub const App = struct {
                 self.dirty = true;
             };
             if (self.dirty and self.window.canDraw()) self.draw();
-            self.window.flush();
+            // Handles what is already queued, claims the Wayland fd for reading and sends what
+            // we wrote: `dispatch` after poll reads or gives it back.
+            self.window.prepare();
 
             // How long to sleep. Animation is paced by the compositor's frame callbacks (on the
             // Wayland fd), not by a timer; a time already past only asks for a frame, so the
@@ -1690,7 +1844,11 @@ pub const App = struct {
             if (self.player == null) if (self.ui.tipDeadline()) |t| Wake.at(self, &deadline, t, now);
             if (self.player == null) if (self.ui.wake_at) |t| Wake.at(self, &deadline, t, now);
             if (self.window.repeatDeadline()) |t| deadline = @min(deadline, t);
-            if (self.refresh_due) |t| deadline = @min(deadline, t);
+            // Not while a video plays: closing it reloads anyway (and a due time left in the
+            // past must not make the poll spin).
+            if (self.player == null) if (self.refresh_due) |t| {
+                deadline = @min(deadline, t);
+            };
             if (self.toast) |t| {
                 // Gone after 7 s (it has faded out by then): forget it, or its time would stay
                 // a deadline in the past and the loop would spin.
@@ -1702,9 +1860,12 @@ pub const App = struct {
             }
             if (self.player) |p| if (p.deadline()) |t| Wake.at(self, &deadline, t, now);
             if (self.dirty and self.window.canDraw()) deadline = now;
+            // `prepare` may have queued input (a frame-callback wait inside EGL can read it):
+            // the fd won't say so, so don't sleep on it.
+            if (self.window.hasInput()) deadline = now;
             var fds: [6]linux.pollfd = undefined;
             var n: usize = 0;
-            fds[n] = .{ .fd = self.window.fd(), .events = linux.POLL.IN, .revents = 0 };
+            fds[n] = .{ .fd = self.window.fd(), .events = self.window.pollEvents(), .revents = 0 };
             n += 1;
             fds[n] = .{ .fd = self.queue.wake_fd, .events = linux.POLL.IN, .revents = 0 };
             n += 1;
@@ -1721,7 +1882,7 @@ pub const App = struct {
                 n += 1;
             }
             sys.poll(fds[0..n], if (deadline > now) deadline - now else 0) catch {};
-            self.window.dispatch(fds[0].revents != 0);
+            self.window.dispatch(fds[0].revents);
             if (fds[1].revents != 0) {
                 sys.drain(self.queue.wake_fd);
                 while (self.queue.pop()) |m| self.handleMessage(m);
@@ -1744,12 +1905,16 @@ pub const App = struct {
             if (self.player == null) if (self.ui.tipDeadline()) |t| if (later >= t) {
                 self.dirty = true;
             };
-            if (self.refresh_due) |t| if (later >= t) {
-                self.refresh_due = null;
-                self.refresh();
-            };
-            // The day changes, files reach 14 days: look again now and then.
-            if (later -| self.last_refresh > 10 * 60 * std.time.ns_per_s) self.refresh();
+            if (self.player == null) {
+                if (self.refresh_due) |t| if (later >= t) {
+                    self.refresh_due = null;
+                    // Both files as the view last saw them (tape's own write, reported after
+                    // the reload that followed it): nothing to do.
+                    if (!self.seen.current(&self.paths)) self.refresh();
+                };
+                // The day changes, files reach 14 days: look again now and then.
+                if (later -| self.last_refresh > 10 * 60 * std.time.ns_per_s) self.refresh();
+            }
             self.reap();
         }
     }
@@ -1764,7 +1929,8 @@ pub const App = struct {
         const p = self.player orelse return;
         const id = self.playing_id orelse return;
         self.last_saved = sys.monoNs();
-        if (!p.loaded or p.time < 1) return;
+        const at = p.position();
+        if (!p.loaded or at < 1) return;
         const Change = struct {
             position: f64,
             volume: f64,
@@ -1773,10 +1939,14 @@ pub const App = struct {
                 lib.setVolume(c.volume);
             }
         };
-        var ch: Change = .{ .position = p.time, .volume = p.volume };
+        // Paused, or nothing new: no write (each is the whole records, synced to disk).
+        if (!placeMoved(self.last_saved_pos, self.last_saved_vol, at, p.volume)) return;
+        var ch: Change = .{ .position = at, .volume = p.volume };
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        _ = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch {};
+        _ = model.change(scratch.allocator(), &self.paths, id, &ch, Change.apply) catch return;
+        self.last_saved_pos = at;
+        self.last_saved_vol = p.volume;
     }
 
     fn shutdown(self: *App) void {
@@ -1808,7 +1978,95 @@ pub const App = struct {
             else => {},
         };
     }
+
+    /// Frees what the app holds, after `shutdown` (the workers have ended). The window's GL
+    /// context is still there.
+    fn deinit(self: *App) void {
+        _ = self.window.begin();
+        var it = self.thumbs.valueIterator();
+        while (it.next()) |t| if (t.texture != 0) self.renderer.deleteTexture(t.texture);
+        self.thumbs.deinit(self.gpa);
+        self.fetching.deinit(self.gpa);
+        self.asked.deinit(self.gpa);
+        self.download_queue.deinit(self.gpa);
+        self.children.deinit(self.gpa);
+        self.arena.deinit();
+        self.search_cache.arena.deinit();
+        self.undo_arena.deinit();
+        self.frame_arena.deinit();
+        for ([_]sys.fd_t{ self.queue.wake_fd, self.thumb_queue.wake_fd, self.details_stop, self.tools_stop, self.download_stop, self.thumb_stop, self.inotify }) |fd| {
+            if (fd >= 0) sys.close(fd);
+        }
+        self.fonts.deinit();
+        self.renderer.deinit();
+    }
 };
+
+/// The rows a search found, kept while what they came from stays: the view (`gen`), the tab
+/// and the words. They point into the view's arena, so a new view clears them (`clear`).
+const SearchCache = struct {
+    arena: std.heap.ArenaAllocator,
+    gen: u64 = 0,
+    tab: ui_mod.Tab = .to_watch,
+    words: [200]u8 = undefined,
+    words_len: usize = 0,
+    rows: ?[]const model.Row = null,
+
+    fn get(self: *const SearchCache, gen: u64, tab: ui_mod.Tab, q: []const u8) ?[]const model.Row {
+        const kept = self.rows orelse return null;
+        if (self.gen != gen or self.tab != tab or !std.mem.eql(u8, self.words[0..self.words_len], q)) return null;
+        return kept;
+    }
+
+    /// Where to make new rows: the kept ones go.
+    fn begin(self: *SearchCache) std.mem.Allocator {
+        self.rows = null;
+        _ = self.arena.reset(.retain_capacity);
+        return self.arena.allocator();
+    }
+
+    fn put(self: *SearchCache, gen: u64, tab: ui_mod.Tab, q: []const u8, made: []const model.Row) void {
+        if (q.len > self.words.len) return;
+        @memcpy(self.words[0..q.len], q);
+        self.words_len = q.len;
+        self.gen = gen;
+        self.tab = tab;
+        self.rows = made;
+    }
+
+    fn clear(self: *SearchCache) void {
+        self.rows = null;
+        _ = self.arena.reset(.free_all);
+    }
+};
+
+/// How the details of a batch are written: the first soon after it comes back (the list fills
+/// in at once), then at most every 2 s (each write is all the records, synced to disk).
+const WritePace = struct {
+    /// When the oldest result not yet written came.
+    waiting_since: ?u64 = null,
+    written_at: ?u64 = null,
+
+    const first_ns = 500 * std.time.ns_per_ms;
+    const every_ns = 2 * std.time.ns_per_s;
+
+    fn due(self: WritePace, now: u64) bool {
+        const since = self.waiting_since orelse return false;
+        if (self.written_at) |at| return now -| at >= every_ns;
+        return now -| since >= first_ns;
+    }
+
+    fn wrote(self: *WritePace, now: u64) void {
+        self.waiting_since = null;
+        self.written_at = now;
+    }
+};
+
+/// Whether the place in a video (or its volume) moved enough since the last write to be worth
+/// another: a second or more, or any change of volume.
+fn placeMoved(saved_pos: f64, saved_vol: f64, pos: f64, vol: f64) bool {
+    return !(@abs(pos - saved_pos) < 1.0) or vol != saved_vol;
+}
 
 fn clockText(arena: std.mem.Allocator, seconds: u64) []const u8 {
     var buf: [16]u8 = undefined;
@@ -1872,7 +2130,62 @@ pub const keysyms = struct {
     pub const End: u32 = 0xff57;
     pub const F5: u32 = 0xffc2;
     pub const F11: u32 = 0xffc8;
+
+    /// A letter's lowercase keysym: Caps Lock (or Shift) turns k into K, the same shortcut.
+    pub fn lower(sym: u32) u32 {
+        return if (sym >= 'A' and sym <= 'Z') sym + ('a' - 'A') else sym;
+    }
 };
+
+test "a search's rows are kept for the same view, tab and words only" {
+    const t = std.testing;
+    var cache: SearchCache = .{ .arena = .init(t.allocator) };
+    defer cache.arena.deinit();
+    try t.expect(cache.get(1, .to_watch, "boats") == null);
+    const a = cache.begin();
+    const made = try a.alloc(model.Row, 2);
+    for (made) |*r| r.* = .{ .entry = null, .id = "Mq7_Tz2-Lw4".*, .item = .{ .when = 0, .line = 0, .channel = "" } };
+    cache.put(1, .to_watch, "boats", made);
+    try t.expectEqual(@as(usize, 2), cache.get(1, .to_watch, "boats").?.len);
+    try t.expect(cache.get(1, .to_watch, "boat") == null);
+    try t.expect(cache.get(1, .removed, "boats") == null);
+    // A new view (a refresh): its rows point into the arena that went.
+    try t.expect(cache.get(2, .to_watch, "boats") == null);
+    cache.clear();
+    try t.expect(cache.get(1, .to_watch, "boats") == null);
+}
+
+test "details are written soon at first, then every 2 s, never with nothing new" {
+    const t = std.testing;
+    const ms = std.time.ns_per_ms;
+    var pace: WritePace = .{};
+    try t.expect(!pace.due(10_000 * ms));
+    pace.waiting_since = 1000 * ms;
+    try t.expect(!pace.due(1400 * ms));
+    try t.expect(pace.due(1500 * ms));
+    pace.wrote(1500 * ms);
+    try t.expect(!pace.due(5000 * ms));
+    pace.waiting_since = 1600 * ms;
+    try t.expect(!pace.due(3000 * ms));
+    try t.expect(pace.due(3500 * ms));
+}
+
+test "a paused video's place isn't written again" {
+    const t = std.testing;
+    try t.expect(!placeMoved(42, 80, 42, 80));
+    try t.expect(!placeMoved(42, 80, 42.9, 80));
+    try t.expect(placeMoved(42, 80, 43.1, 80));
+    try t.expect(placeMoved(42, 80, 30, 80));
+    try t.expect(placeMoved(42, 80, 42, 70));
+    try t.expect(placeMoved(42, 80, std.math.nan(f64), 80));
+}
+
+test "shortcuts work with Caps Lock on" {
+    try std.testing.expectEqual(@as(u32, 'q'), keysyms.lower('Q'));
+    try std.testing.expectEqual(@as(u32, 'q'), keysyms.lower('q'));
+    try std.testing.expectEqual(keysyms.Escape, keysyms.lower(keysyms.Escape));
+    try std.testing.expectEqual(@as(u32, '/'), keysyms.lower('/'));
+}
 
 /// Opens the window and runs until it closes. Returns the exit code.
 pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
@@ -1908,10 +2221,13 @@ pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
         .ui = undefined,
         .painter = .{ .gpa = gpa },
         .arena = .init(gpa),
+        .search_cache = .{ .arena = .init(gpa) },
         .undo_arena = .init(gpa),
         .frame_arena = .init(gpa),
     };
     // Its helpers start below: in tape's unit, so after the move.
+    // Last, before the window goes (its GL context is needed): see `deinit`.
+    defer app.deinit();
     if (asking) |pid| if (!scope.finish(pid, std.time.ns_per_s)) app.children.append(gpa, pid) catch {};
     app.fonts.attach(&app.renderer);
     app.ui = ui_mod.Ui.init(gpa, &app.fonts);

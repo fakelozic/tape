@@ -159,7 +159,10 @@ def download(vid, video, argv, entry):
         log(entry)
         fail("[youtube] %s: %s" % (vid, video["error"]))
     template = value_after(argv, "-o")
-    final = fill(template, video, vid, "mkv")
+    # Like yt-dlp: a relative template is filled in inside -P's folder, which is never a
+    # template itself.
+    folder = value_after(argv, "-P") or ""
+    final = os.path.join(folder, fill(template, video, vid, "mkv"))
     os.makedirs(os.path.dirname(final), exist_ok=True)
     total = int(video.get("size", 2_000_000))
     sizes = {VIDEO: total * 9 // 10, AUDIO: total - total * 9 // 10}
@@ -167,7 +170,7 @@ def download(vid, video, argv, entry):
     limit = value_after(argv, "--limit-rate")
     if limit:
         speed = min(speed, float(limit))
-    parts = {f: fill(template, video, vid, "f%s.webm" % f) + ".part" for f in sizes}
+    parts = {f: os.path.join(folder, fill(template, video, vid, "f%s.webm" % f)) + ".part" for f in sizes}
     entry["resumed_from"] = {f: os.path.getsize(p) if os.path.exists(p) else 0 for f, p in parts.items()}
     entry["speed"] = speed
     log(entry)

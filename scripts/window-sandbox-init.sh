@@ -5,7 +5,15 @@ set -eu
 grep -q "^Max core file size *1 *1 " /proc/self/limits || { echo "refusing: crash dumps would reach the desktop" >&2; exit 1; }
 [ ! -e /dev/snd ] || { echo "refusing: sound devices are visible" >&2; exit 1; }
 [ ! -e /dev/dri ] || [ "${TAPE_GPU:-}" = 1 ] || { echo "refusing: the GPU is visible" >&2; exit 1; }
-[ "$XDG_RUNTIME_DIR" = /sandbox/run ] && [ "$HOME" = /sandbox/home ] || { echo "refusing: not in the sandbox" >&2; exit 1; }
+[ "${XDG_RUNTIME_DIR:-}" = /sandbox/run ] && [ "${HOME:-}" = /sandbox/home ] || { echo "refusing: not in the sandbox" >&2; exit 1; }
+[ $# -ge 1 ] || { echo "nothing to run" >&2; exit 2; }
+# Set by window-sandbox.sh; the same defaults if this runs some other way.
+TAPE_SCREEN=${TAPE_SCREEN:-1600x1000}
+TAPE_COMPOSITOR=${TAPE_COMPOSITOR:-mutter}
+case $TAPE_SCREEN in
+  [0-9]*x[0-9]*) ;;
+  *) echo "TAPE_SCREEN must be WIDTHxHEIGHT, not $TAPE_SCREEN" >&2; exit 2 ;;
+esac
 # No service folders, so this bus can't start portals or anything else.
 cat > /tmp/bus.conf <<'CONF'
 <busconfig>
@@ -28,7 +36,7 @@ sleep 1
 wireplumber -p policy > /out/wireplumber.log 2>&1 &
 sleep 1
 pipewire-pulse > /out/pipewire-pulse.log 2>&1 &
-if [ "${TAPE_COMPOSITOR:-mutter}" = kwin ]; then
+if [ "$TAPE_COMPOSITOR" = kwin ]; then
   # KWin's blur, for checking the frosted glass. Its screenshot service answers anyone here.
   export KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1
   kwin_wayland --virtual --socket tape-mutter --width "${TAPE_SCREEN%x*}" --height "${TAPE_SCREEN#*x}" \

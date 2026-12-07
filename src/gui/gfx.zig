@@ -158,7 +158,10 @@ const fragment_source =
     \\    r = max(min(r, min(b.x, b.y)), 1e-3);
     \\    vec2 q = abs(p) - b + r;
     \\    vec2 m = max(q, 0.0) / r;
-    \\    float n = e > 3.0 ? pow(pow(m.x, 4.0) + pow(m.y, 4.0), 0.25) : length(m);
+    \\    // The squircle's 4-norm: two square roots, not three pow calls (exp and log each).
+    \\    vec2 m2 = m * m;
+    \\    vec2 m4 = m2 * m2;
+    \\    float n = e > 3.0 ? sqrt(sqrt(m4.x + m4.y)) : length(m);
     \\    return n * r + min(max(q.x, q.y), 0.0) - r;
     \\}
     \\void main() {
@@ -177,7 +180,11 @@ const fragment_source =
     \\    float aa = max(fwidth(d), 1e-3);
     \\    float inside = clamp(0.5 - d / aa, 0.0, 1.0);
     \\    if (kind == 2.0) {
-    \\        frag = texture(u_tex, v_uv) * v_color.a * inside;
+    \\        vec4 t = texture(u_tex, v_uv);
+    \\        // An opaque picture (the video): alpha 1, so what isn't covered (premultiplied, it
+    \\        // is black) never lets the desktop through.
+    \\        if (v_params.z > 0.5) t.a = 1.0;
+    \\        frag = t * v_color.a * inside;
     \\        return;
     \\    }
     \\    if (kind == 4.0) {
@@ -347,23 +354,47 @@ pub const Renderer = struct {
         return shader;
     }
 
+    /// Gives back the GL objects (the context must be current).
+    pub fn deinit(self: *Renderer) void {
+        const api = self.api;
+        api.glDeleteTextures(1, @ptrCast(&self.blank));
+        api.glDeleteBuffers(1, @ptrCast(&self.vbo));
+        api.glDeleteVertexArrays(1, @ptrCast(&self.vao));
+        api.glDeleteProgram(self.program);
+        self.* = undefined;
+    }
+
     pub const Format = enum { rgba, alpha };
 
     /// A texture with linear filtering, from tightly packed rows (or empty, if `pixels` is null).
     pub fn texture(self: *const Renderer, w: u32, h: u32, format: Format, pixels: ?[]const u8) gl.Uint {
+        const id = self.textureName();
+        self.store(id, w, h, format, pixels);
+        return id;
+    }
+
+    /// A texture with linear filtering and no pixels yet (`store` gives it some): a name to
+    /// draw with before there is anything in it.
+    pub fn textureName(self: *const Renderer) gl.Uint {
         const api = self.api;
         var id: gl.Uint = 0;
         api.glGenTextures(1, @ptrCast(&id));
         api.glBindTexture(gl.TEXTURE_2D, id);
-        api.glPixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        const internal: gl.Enum = if (format == .rgba) gl.RGBA8 else gl.R8;
-        const fmt: gl.Enum = if (format == .rgba) gl.RGBA else gl.RED;
-        api.glTexImage2D(gl.TEXTURE_2D, 0, @intCast(internal), @intCast(w), @intCast(h), 0, fmt, gl.UNSIGNED_BYTE, if (pixels) |px| px.ptr else null);
         api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         api.glTexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         return id;
+    }
+
+    /// Gives texture `id` its size and pixels, from tightly packed rows (or empty, if null).
+    pub fn store(self: *const Renderer, id: gl.Uint, w: u32, h: u32, format: Format, pixels: ?[]const u8) void {
+        const api = self.api;
+        api.glBindTexture(gl.TEXTURE_2D, id);
+        api.glPixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        const internal: gl.Enum = if (format == .rgba) gl.RGBA8 else gl.R8;
+        const fmt: gl.Enum = if (format == .rgba) gl.RGBA else gl.RED;
+        api.glTexImage2D(gl.TEXTURE_2D, 0, @intCast(internal), @intCast(w), @intCast(h), 0, fmt, gl.UNSIGNED_BYTE, if (pixels) |px| px.ptr else null);
     }
 
     pub fn update(self: *const Renderer, id: gl.Uint, x: u32, y: u32, w: u32, h: u32, format: Format, pixels: []const u8) void {
@@ -383,12 +414,18 @@ pub const Renderer = struct {
     pub fn draw(self: *Renderer, painter: *const Painter, w: u32, h: u32, background: Color) void {
         const api = self.api;
         api.glViewport(0, 0, @intCast(w), @intCast(h));
+        // State libmpv (or a driver) may have left behind, set to what this draw counts on:
+        // before the clear too, which a mask or scissor would cut.
+        api.glDisable(gl.SCISSOR_TEST);
+        api.glColorMask(1, 1, 1, 1);
         const bg = background.premultiplied();
         api.glClearColor(bg[0], bg[1], bg[2], bg[3]);
         api.glClear(gl.COLOR_BUFFER_BIT);
         if (painter.instances.items.len == 0) return;
         api.glEnable(gl.BLEND);
+        api.glBlendEquation(gl.FUNC_ADD);
         api.glBlendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        api.glBindSampler(0, 0);
         api.glUseProgram(self.program);
         api.glUniform2f(self.u_size, @floatFromInt(w), @floatFromInt(h));
         api.glUniform1i(self.u_tex, 0);
@@ -482,16 +519,16 @@ pub const Painter = struct {
         if (self.batches.items.len > 0) {
             const last = &self.batches.items[self.batches.items.len - 1];
             if (!needs or last.texture == texture or last.texture == 0) {
+                // The instance first: out of memory, the batch must not count one it hasn't.
+                self.instances.append(self.gpa, inst) catch return;
                 if (needs) last.texture = texture;
                 last.count += 1;
-                self.instances.append(self.gpa, inst) catch return;
                 return;
             }
         }
-        self.batches.append(self.gpa, .{ .texture = texture, .start = self.instances.items.len, .count = 1 }) catch return;
-        self.instances.append(self.gpa, inst) catch {
-            self.batches.items[self.batches.items.len - 1].count -= 1;
-        };
+        self.batches.ensureUnusedCapacity(self.gpa, 1) catch return;
+        self.instances.append(self.gpa, inst) catch return;
+        self.batches.appendAssumeCapacity(.{ .texture = texture, .start = self.instances.items.len - 1, .count = 1 });
     }
 
     fn phys(self: *const Painter, r: Rect) [4]f32 {
@@ -561,6 +598,19 @@ pub const Painter = struct {
         });
     }
 
+    /// `image`, whole and opaque: what the texture leaves uncovered (its alpha) shows black,
+    /// never what is behind the window (the video, letterboxed or not).
+    pub fn opaqueImage(self: *Painter, texture: gl.Uint, r: Rect, radius: f32) void {
+        self.add(texture, .{
+            .rect = self.snapped(r),
+            .clip = self.clip,
+            .color = .{ 1, 1, 1, self.opacity },
+            .border = .{ 0, 0, 0, 0 },
+            .uv = .{ 0, 0, 1, 1 },
+            .params = .{ radius * self.scale, @backingInt(Kind.image), 1, 4 },
+        });
+    }
+
     /// The part `uv` of `texture` (which has mipmaps), blurred, in `r`: frosted glass over video.
     pub fn blur(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, corner: Corner, uv: [4]f32, lod: f32) void {
         self.add(texture, .{
@@ -614,4 +664,24 @@ test "boxes land on whole pixels" {
     try t.expectEqual([4]f32{ 0, 0, 37, 36 }, snap(.{ 0.4, 0, 36.5, 36 }));
     // A hairline stays visible.
     try t.expectEqual([4]f32{ 5, 5, 1, 1 }, snap(.{ 5.2, 5.2, 0.2, 0.2 }));
+}
+
+test "out of memory, a batch never counts a shape it lost" {
+    const t = std.testing;
+    for (0..12) |fail_at| {
+        var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = fail_at, .resize_fail_index = fail_at });
+        var p: Painter = .{ .gpa = failing.allocator() };
+        defer p.deinit();
+        for (0..40) |n| {
+            p.box(.{ .x = @floatFromInt(n), .y = 0, .w = 4, .h = 4 }, 0, .round, Color.white(1));
+            // A textured one now and then starts a batch of its own.
+            if (n % 7 == 0) p.mask(@intCast(n + 1), 0, 0, 4, 4, .{ 0, 0, 1, 1 }, Color.white(1));
+        }
+        var counted: usize = 0;
+        for (p.batches.items) |b| {
+            try t.expect(b.start + b.count <= p.instances.items.len);
+            counted += b.count;
+        }
+        try t.expectEqual(p.instances.items.len, counted);
+    }
 }

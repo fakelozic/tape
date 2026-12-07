@@ -53,8 +53,8 @@ open in a browser and click through.
 
 Play opens the player in the same window: a frosted `‹ List` and the title at the top; at the
 bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, volume, time, the
-chapter's name, subtitles and fullscreen. The controls fade after 2.5 s. Space pauses, ← →
-skip 5 s, j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, t fits the window to the
+chapter's name, subtitles and fullscreen. The controls fade after 1.5 s, paused or not. Space pauses, ← →
+skip 5 s (a badge on that side adds up quick taps), j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, t fits the window to the
 video (no black bands; t again, or going back, restores it), Esc goes back. It says
 where it carries on from, with Start over. At the end the video moves to Watched (with Undo)
 and the list comes back. The volume is remembered from one video, and one day, to the next.

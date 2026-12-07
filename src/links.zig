@@ -108,7 +108,7 @@ fn walk(arena: std.mem.Allocator, scanner: *std.json.Scanner, diagnostics: *cons
         if (entries.items.len > most_entries) return error.TooMany;
     }
     if (try scanner.next() != .end_of_document) return error.SyntaxError;
-    markDuplicates(entries.items);
+    try markDuplicates(arena, entries.items);
     return .{ .entries = entries.items };
 }
 
@@ -154,16 +154,20 @@ fn fromUrl(line: u32, url: []const u8, note: []const u8) Entry {
 }
 
 /// A video listed twice is shown once, at its first place; later copies say where the first is.
-fn markDuplicates(entries: []Entry) void {
-    for (entries, 0..) |*later, i| {
-        const id = later.id orelse continue;
-        for (entries[0..i]) |earlier| {
-            const first = earlier.id orelse continue;
-            if (!std.mem.eql(u8, &first, &id)) continue;
-            later.id = null;
-            later.problem = duplicateText(earlier.line);
-            break;
+/// One look-up per entry (thousands of entries, read on every change).
+fn markDuplicates(arena: std.mem.Allocator, entries: []Entry) !void {
+    var first_line: std.AutoHashMapUnmanaged(youtube.Id, u32) = .empty;
+    defer first_line.deinit(arena);
+    try first_line.ensureTotalCapacity(arena, @intCast(entries.len));
+    for (entries) |*e| {
+        const id = e.id orelse continue;
+        const got = first_line.getOrPutAssumeCapacity(id);
+        if (!got.found_existing) {
+            got.value_ptr.* = e.line;
+            continue;
         }
+        e.id = null;
+        e.problem = duplicateText(got.value_ptr.*);
     }
 }
 
@@ -185,9 +189,14 @@ pub const Loaded = struct {
 };
 
 pub fn load(arena: std.mem.Allocator, path: []const u8) why.Error!Loaded {
+    return loadSeen(arena, path, null);
+}
+
+/// `load`, and `seen` (if given) gets the version of the file read.
+pub fn loadSeen(arena: std.mem.Allocator, path: []const u8, seen: ?*sys.Version) why.Error!Loaded {
     const p = sys.Path.from(path) catch return why.fail(.links, "the path is too long", .{});
-    const buf = arena.alloc(u8, most_bytes + 1) catch return why.fail(.state, "out of memory", .{});
-    const text = private_file.read(p.z(), buf) catch |err| switch (err) {
+    // Sized by the file (a few KB), not the most it may be.
+    const text = private_file.readAlloc(arena, p.z(), most_bytes, seen) catch |err| switch (err) {
         error.NotFound => {
             // A link to a file that isn't there (a dotfiles folder moved): not a first run.
             // Making a new file would replace the link, and every video would count as removed.
@@ -202,6 +211,7 @@ pub fn load(arena: std.mem.Allocator, path: []const u8) why.Error!Loaded {
         },
         error.TooLarge => return why.fail(.links, "it is over 1 MB, which is far more than a list of links", .{}),
         error.NotAFile => return why.fail(.links, "{s} is not a file", .{path}),
+        error.OutOfMemory => return why.fail(.state, "out of memory", .{}),
         else => return why.fail(.links, "{s}: {s}", .{ path, sys.describe(err) }),
     };
     return .{ .text = text, .links = try parse(arena, text), .exists = true };
@@ -225,18 +235,40 @@ pub fn add(arena: std.mem.Allocator, path: []const u8, pasted: []const []const u
     while (!try addOnce(arena, path, pasted, results, tries < 3)) tries += 1;
 }
 
-/// Whether the file at `path` still holds what `loaded` read.
+/// Whether the file at `path` still holds what `loaded` read: the bytes only, nothing parsed.
 fn unchanged(arena: std.mem.Allocator, path: []const u8, loaded: Loaded) bool {
-    const now = load(arena, path) catch return false;
-    return now.exists == loaded.exists and std.mem.eql(u8, now.text, loaded.text);
+    const p = sys.Path.from(path) catch return false;
+    const now = private_file.readAlloc(arena, p.z(), most_bytes, null) catch |err| return err == error.NotFound and !loaded.exists;
+    return loaded.exists and std.mem.eql(u8, now, loaded.text);
 }
 
 /// `add`, once: false (nothing written) when the file changed meanwhile and `careful`.
+/// Every new link goes in one edit, read back once: a paste of hundreds of links costs about
+/// what one does.
 fn addOnce(arena: std.mem.Allocator, path: []const u8, pasted: []const []const u8, results: []Added, careful: bool) why.Error!bool {
     const loaded = try load(arena, path);
     var text: []const u8 = if (loaded.exists) loaded.text else template;
-    var links = if (loaded.exists) loaded.links else Links{ .entries = &.{} };
-    var changed = !loaded.exists;
+    // An empty file, or one with only comments (the list emptied by hand): a list goes after
+    // what is there.
+    if (loaded.exists and jsonc.onlyComments(arena, text)) {
+        const blank = std.mem.trim(u8, text, " \t\r\n").len == 0;
+        const gap: []const u8 = if (blank or std.mem.endsWith(u8, text, "\n")) "" else "\n";
+        text = std.mem.concat(arena, u8, &.{ if (blank) "" else text, gap, if (blank) template else "[\n]\n" }) catch
+            return why.fail(.state, "out of memory", .{});
+    }
+    const old_entries: []const Entry = if (loaded.exists) loaded.links.entries else &.{};
+    // Where each video already is (its line), and the ones added now (line 0 until written).
+    var lines: std.AutoHashMapUnmanaged(youtube.Id, u32) = .empty;
+    lines.ensureTotalCapacity(arena, @intCast(old_entries.len + pasted.len)) catch return why.fail(.state, "out of memory", .{});
+    for (old_entries) |e| if (e.id) |id| {
+        const got = lines.getOrPutAssumeCapacity(id);
+        if (!got.found_existing) got.value_ptr.* = e.line;
+    };
+    // The new entries, one per line, as `jsonc.appendEntry` would add them one by one.
+    var added: std.ArrayList(u8) = .empty;
+    var indent: []const u8 = "";
+    var point: ?jsonc.Append = null;
+    var new_count: usize = 0;
     for (pasted, results) |one, *result| {
         const id = switch (youtube.classify(one)) {
             .problem => |p| {
@@ -245,25 +277,41 @@ fn addOnce(arena: std.mem.Allocator, path: []const u8, pasted: []const []const u
             },
             .video => |id| id,
         };
-        if (links.find(id)) |e| {
-            result.* = .{ .already = .{ .id = id, .line = e.line } };
+        const got = lines.getOrPutAssumeCapacity(id);
+        if (got.found_existing) {
+            // Its line is filled in below for one added just now.
+            result.* = .{ .already = .{ .id = id, .line = got.value_ptr.* } };
             continue;
         }
+        got.value_ptr.* = 0;
+        if (point == null) {
+            var error_at: usize = 0;
+            const blanked = jsonc.withoutComments(arena, text, &error_at) catch return why.fail(.links, "it can't be read; fix it first", .{});
+            point = jsonc.appendPoint(text, blanked) orelse
+                return why.fail(.links, "it must be a list: links inside [ and ]. Nothing was added", .{});
+            indent = point.?.indent;
+        }
         var url_buf: [43]u8 = undefined;
-        var quoted_buf: [64]u8 = undefined;
-        const quoted = std.fmt.bufPrint(&quoted_buf, "\"{s}\"", .{youtube.watchUrl(id, &url_buf)}) catch unreachable;
-        var error_at: usize = 0;
-        const blanked = jsonc.withoutComments(arena, text, &error_at) catch return why.fail(.links, "it can't be read; fix it first", .{});
-        const point = jsonc.appendPoint(text, blanked) orelse
-            return why.fail(.links, "it must be a list: links inside [ and ]. Nothing was added", .{});
-        text = jsonc.appendEntry(arena, text, point, quoted) catch return why.fail(.state, "out of memory", .{});
-        // Read back what will be written: an addition must never leave a file tape can't read.
-        links = parse(arena, text) catch return why.fail(.links, "adding would break it, so nothing was added", .{});
-        if (links.find(id) == null) return why.fail(.links, "adding would break it, so nothing was added", .{});
+        if (new_count > 0) added.print(arena, ",\n{s}", .{indent}) catch return why.fail(.state, "out of memory", .{});
+        added.print(arena, "\"{s}\"", .{youtube.watchUrl(id, &url_buf)}) catch return why.fail(.state, "out of memory", .{});
+        new_count += 1;
         result.* = .{ .added = id };
-        changed = true;
     }
-    if (!changed) return true;
+    if (new_count > 0) {
+        text = jsonc.appendEntry(arena, text, point.?, added.items) catch return why.fail(.state, "out of memory", .{});
+        // Read back what will be written: an addition must never leave a file tape can't read.
+        const links = parse(arena, text) catch return why.fail(.links, "adding would break it, so nothing was added", .{});
+        var found: usize = 0;
+        for (links.entries) |e| if (e.id) |id| if (lines.getPtr(id)) |line| if (line.* == 0) {
+            line.* = e.line;
+            found += 1;
+        };
+        if (found != new_count) return why.fail(.links, "adding would break it, so nothing was added", .{});
+        for (results) |*r| if (r.* == .already and r.already.line == 0) {
+            r.already.line = lines.get(r.already.id).?;
+        };
+    }
+    if (loaded.exists and new_count == 0) return true;
     if (careful and !unchanged(arena, path, loaded)) return false;
     // Replace what a link points to, not the link: the file may live in a dotfiles folder.
     var real_buf: [4096]u8 = undefined;
@@ -328,14 +376,17 @@ fn cut(arena: std.mem.Allocator, text: []const u8, blanked: []const u8, span: Sp
     var end = span.end;
     var line_start = start;
     while (line_start > 0 and (blanked[line_start - 1] == ' ' or blanked[line_start - 1] == '\t')) line_start -= 1;
-    const own_start = line_start == 0 or blanked[line_start - 1] == '\n';
+    // Blanked space at the start may be the end of a block comment from the lines above:
+    // that line is not the entry's alone.
+    const own_start = (line_start == 0 or blanked[line_start - 1] == '\n') and !jsonc.inBlockComment(text, line_start);
     var after = end;
     while (after < blanked.len and (blanked[after] == ' ' or blanked[after] == '\t')) after += 1;
     if (after < blanked.len and blanked[after] == ',') after += 1;
     const comma_end = after;
     // Comments are blanked: spaces up to the newline mean only a comment (or nothing) is left.
     while (after < blanked.len and (blanked[after] == ' ' or blanked[after] == '\t' or blanked[after] == '\r')) after += 1;
-    const own_end = after == blanked.len or blanked[after] == '\n';
+    // Likewise a block comment that starts after the entry and goes on past the line.
+    const own_end = (after == blanked.len or blanked[after] == '\n') and !jsonc.inBlockComment(text, after);
     if (own_start and own_end) {
         start = line_start;
         end = if (after < blanked.len) after + 1 else after;
@@ -590,6 +641,61 @@ test "removing an entry keeps everything else, and undo puts it back" {
     try testing.expect(final.links.find("fffffffffff".*) != null);
 }
 
+test "an empty or comment-only file takes a link" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const folder = try private_file.testing_dir.make("links-empty");
+    defer private_file.testing_dir.removeTree(folder.slice()) catch {};
+    const path = try sys.Path.join(&.{ folder.slice(), "links.jsonc" });
+    var one: [1]Added = undefined;
+    // Empty: it becomes the usual new file.
+    try private_file.replace(path.slice(), "");
+    try add(a, path.slice(), &.{"aqz-KE-bpKQ"}, &one);
+    try testing.expect(one[0] == .added);
+    const first = try load(a, path.slice());
+    try testing.expect(std.mem.startsWith(u8, first.text, template[0..20]));
+    try testing.expectEqual(@as(usize, 1), first.links.videoCount());
+    // Only comments: they stay, and the list goes after them.
+    try private_file.replace(path.slice(), "// mine\n/* keep */");
+    try add(a, path.slice(), &.{"aqz-KE-bpKQ"}, &one);
+    try testing.expectEqualStrings("// mine\n/* keep */\n[\n  \"https://www.youtube.com/watch?v=aqz-KE-bpKQ\",\n]\n", (try load(a, path.slice())).text);
+}
+
+test "removing next to a block comment over several lines keeps it closed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const folder = try private_file.testing_dir.make("links-block");
+    defer private_file.testing_dir.removeTree(folder.slice()) catch {};
+    const path = try sys.Path.join(&.{ folder.slice(), "links.jsonc" });
+    try private_file.replace(path.slice(),
+        \\[
+        \\  /* old
+        \\  */ "https://youtu.be/aaaaaaaaaaa",
+        \\  "https://youtu.be/bbbbbbbbbbb", /* next
+        \\  one */
+        \\  "https://youtu.be/ccccccccccc",
+        \\]
+        \\
+    );
+    _ = (try remove(a, path.slice(), "aaaaaaaaaaa".*)).?;
+    _ = (try remove(a, path.slice(), "bbbbbbbbbbb".*)).?;
+    const left = try load(a, path.slice());
+    try testing.expectEqual(@as(usize, 1), left.links.videoCount());
+    // Only the entries and their commas go: both comments stay closed.
+    try testing.expectEqualStrings(
+        \\[
+        \\  /* old
+        \\  */ 
+        \\   /* next
+        \\  one */
+        \\  "https://youtu.be/ccccccccccc",
+        \\]
+        \\
+    , left.text);
+}
+
 test "a link to a missing file is an error, not a new list" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -605,4 +711,52 @@ test "a link to a missing file is an error, not a new list" {
     try testing.expectError(error.Links, add(arena.allocator(), link.slice(), &.{"https://youtu.be/Mq7_Tz2-Lw4"}, &results));
     // The link is still a link.
     try testing.expectEqual(sys.Kind.link, (try sys.stat(link.z(), false)).kind);
+}
+
+test "many links in one paste make the same file as one at a time" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const folder = try private_file.testing_dir.make("links-add-many");
+    defer private_file.testing_dir.removeTree(folder.slice()) catch {};
+    const together = try sys.Path.join(&.{ folder.slice(), "together.jsonc" });
+    const apart = try sys.Path.join(&.{ folder.slice(), "apart.jsonc" });
+    const starts = [_][]const u8{
+        "[\"https://youtu.be/Mq7_Tz2-Lw4\"]\n",
+        "[\n    \"https://youtu.be/Mq7_Tz2-Lw4\" // first\n]\n",
+        "// nothing yet\n",
+        "[\n]\n",
+    };
+    const pasted = [_][]const u8{ "aqz-KE-bpKQ", "not a link", "Rk4-Vn8_YpQ", "https://youtu.be/aqz-KE-bpKQ", "Mq7_Tz2-Lw4", "dQw4w9WgXcQ" };
+    for (starts) |start| {
+        try private_file.replace(together.slice(), start);
+        try private_file.replace(apart.slice(), start);
+        var results: [pasted.len]Added = undefined;
+        try add(a, together.slice(), &pasted, &results);
+        var expected: [pasted.len]Added = undefined;
+        for (pasted, 0..) |one, i| try add(a, apart.slice(), &.{one}, expected[i .. i + 1]);
+        const got = try load(a, together.slice());
+        try testing.expectEqualStrings((try load(a, apart.slice())).text, got.text);
+        for (results, expected) |r, e| try testing.expectEqualDeep(e, r);
+        // The second copy in the paste points at the line the first was added on.
+        try testing.expectEqual(got.links.find("aqz-KE-bpKQ".*).?.line, results[3].already.line);
+    }
+}
+
+test "duplicates name the first line, however many entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "[\n");
+    // Line 2: the first; then 3000 other lines; then the same video again.
+    try text.appendSlice(a, "\"youtu.be/Mq7_Tz2-Lw4\",\n");
+    for (0..3000) |i| try text.print(a, "\"youtu.be/a{d:0>10}\",\n", .{i});
+    try text.appendSlice(a, "\"https://www.youtube.com/watch?v=Mq7_Tz2-Lw4\",\n]\n");
+    const links = try parse(a, text.items);
+    try testing.expectEqual(@as(usize, 3002), links.entries.len);
+    try testing.expectEqual(@as(usize, 3001), links.videoCount());
+    const last = links.entries[links.entries.len - 1];
+    try testing.expect(last.id == null);
+    try testing.expectEqualStrings("the same video as line 2", last.problem.?);
 }

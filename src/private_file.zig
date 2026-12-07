@@ -26,17 +26,75 @@ pub fn read(path: [*:0]const u8, buf: []u8) ReadError![]u8 {
     }
 }
 
-/// Replaces `path` so that a power cut leaves all of the old or all of the new.
-/// Writes only a file it has just created, so it can't write through a link.
-pub fn replace(path: []const u8, bytes: []const u8) (sys.Error || error{NameTooLong})!void {
-    const target = try sys.Path.from(path);
-    const folder = try sys.Path.from(target.parent() orelse return error.Failed);
-    var temp_path = try sys.Path.from(path);
-    if (temp_path.len + 4 >= temp_path.buf.len) return error.NameTooLong;
-    @memcpy(temp_path.buf[temp_path.len..][0..4], ".tmp");
-    temp_path.len += 4;
-    temp_path.buf[temp_path.len] = 0;
+/// Reads a regular file into memory from `a`, sized by a look at the open file, at most `most`
+/// bytes, without ever waiting on a pipe. `seen`, if given, gets the version of what was read:
+/// the open file's, taken before reading, so a change after the look always shows as one.
+pub fn readAlloc(a: std.mem.Allocator, path: [*:0]const u8, most: usize, seen: ?*sys.Version) (ReadError || error{OutOfMemory})![]u8 {
+    if (seen) |v| v.* = .unknown;
+    const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true }, 0) catch |err| {
+        if (err == error.NotFound) if (seen) |v| {
+            v.* = .absent;
+        };
+        return err;
+    };
+    defer sys.close(fd);
+    const st, const fp = try sys.fstatFingerprint(fd);
+    if (st.kind != .file) return error.NotAFile;
+    if (st.size > most) return error.TooLarge;
+    // One byte more than the file: a full buffer means it grew while being read (an edit in
+    // place); it grows then, up to `most`.
+    var buf = try a.alloc(u8, @as(usize, @intCast(st.size)) + 1);
+    errdefer a.free(buf);
+    var len: usize = 0;
+    while (true) {
+        if (len == buf.len) {
+            if (len > most) return error.TooLarge;
+            buf = try a.realloc(buf, @min(most + 1, buf.len * 2));
+        }
+        const got = sys.read(fd, buf[len..]) catch |err| switch (err) {
+            error.Interrupted => continue,
+            else => return err,
+        };
+        if (got == 0) break;
+        len += got;
+        if (len > most) return error.TooLarge;
+    }
+    // Exactly its length, so the caller can free it (the spare byte goes).
+    const bytes = try a.realloc(buf, len);
+    if (seen) |v| v.* = .{ .file = fp };
+    return bytes;
+}
 
+/// Temporary names made so far by this process: with the pid, a name no one else uses.
+var temp_count = std.atomic.Value(u32).init(0);
+
+/// Replaces `path` so that a power cut leaves all of the old or all of the new.
+/// Writes only a file it has just created, so it can't write through a link. The temporary
+/// file's name is this process's and this call's own: the window and a command (or two
+/// threads) replacing the same file never write into one temporary file.
+pub fn replace(path: []const u8, bytes: []const u8) (sys.Error || error{NameTooLong})!void {
+    return replaceSeen(path, bytes, null);
+}
+
+/// `replace`, and `seen` (if given) gets the version written: the new file's own, so a later
+/// look at `path` that differs means someone else replaced it since.
+pub fn replaceSeen(path: []const u8, bytes: []const u8, seen: ?*sys.Version) (sys.Error || error{NameTooLong})!void {
+    if (seen) |v| v.* = .unknown;
+    const target = try sys.Path.from(path);
+    // A bare name is in the current folder.
+    const folder = try sys.Path.from(target.parent() orelse ".");
+    var suffix_buf: [40]u8 = undefined;
+    const suffix = std.fmt.bufPrint(&suffix_buf, ".tmp.{d}.{d}", .{ std.os.linux.getpid(), temp_count.fetchAdd(1, .monotonic) }) catch unreachable;
+    const temp_path = try sys.Path.join(&.{ path, suffix });
+    // `join` put a "/" between: the name goes right after the file's.
+    var temp = temp_path;
+    std.mem.copyForwards(u8, temp.buf[path.len .. temp.len - 1], temp.buf[path.len + 1 .. temp.len]);
+    temp.len -= 1;
+    temp.buf[temp.len] = 0;
+    return replaceVia(target, folder, temp, bytes, seen);
+}
+
+fn replaceVia(target: sys.Path, folder: sys.Path, temp_path: sys.Path, bytes: []const u8, seen: ?*sys.Version) (sys.Error || error{NameTooLong})!void {
     try sys.removeIfThere(temp_path.z());
     const fd = try sys.open(temp_path.z(), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
     // A failed write or rename must not leave the new contents lying in the temporary file.
@@ -45,8 +103,11 @@ pub fn replace(path: []const u8, bytes: []const u8) (sys.Error || error{NameTooL
         defer sys.close(fd);
         try sys.writeAll(fd, bytes);
         try sys.fsync(fd);
+        try sys.rename(temp_path.z(), target.z());
+        // Looked at through the file still open, after the rename (which keeps the inode but
+        // moves its ctime): never `path`, which another tape may have replaced again since.
+        if (seen) |v| v.* = if (sys.fstatFingerprint(fd)) |r| .{ .file = r[1] } else |_| .unknown;
     }
-    try sys.rename(temp_path.z(), target.z());
     // The rename is only durable once the folder is synced.
     const dir = try sys.open(folder.z(), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
     defer sys.close(dir);
@@ -113,6 +174,24 @@ test "test folders are removed with what is in them" {
     try testing_dir.removeTree(folder.slice());
 }
 
+test "a bare name is replaced in the current folder, through its own temporary file" {
+    const folder = try testing_dir.make("private-relative");
+    defer testing_dir.removeTree(folder.slice()) catch {};
+    const here = try sys.open(".", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    defer {
+        _ = std.os.linux.fchdir(here);
+        sys.close(here);
+    }
+    _ = try sys.check(std.os.linux.chdir(folder.z()));
+    try replace("bare.json", "one");
+    // A temporary name like the one an older tape used is never touched.
+    try replace("bare.json.tmp", "theirs");
+    try replace("bare.json", "two");
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("two", try read("bare.json", &buf));
+    try std.testing.expectEqualStrings("theirs", try read("bare.json.tmp", &buf));
+}
+
 test "links, pipes and huge files are harmless" {
     const folder = try testing_dir.make("private-file");
     defer testing_dir.removeTree(folder.slice()) catch {};
@@ -129,9 +208,36 @@ test "links, pipes and huge files are harmless" {
     const pipe = try sys.Path.join(&.{ folder.slice(), "pipe" });
     _ = try sys.check(std.os.linux.mknodat(std.os.linux.AT.FDCWD, pipe.z(), std.os.linux.S.IFIFO | 0o600, 0));
     try std.testing.expectError(error.NotAFile, read(pipe.z(), buf[0..10]));
+    // The old fixed temporary name is left as it was: still a link, its target untouched.
+    try std.testing.expectEqual(sys.Kind.link, (try sys.stat(state_tmp.z(), false)).kind);
     // No reader, so the kernel refuses to open it at all: any error will do.
     if (forLock(pipe.z())) |fd| {
         sys.close(fd);
         return error.TestUnexpectedResult;
     } else |_| {}
+}
+
+test "a file read into memory is sized by itself, and says which version it was" {
+    const gpa = std.testing.allocator;
+    const folder = try testing_dir.make("private-read-alloc");
+    defer testing_dir.removeTree(folder.slice()) catch {};
+    const path = try sys.Path.join(&.{ folder.slice(), "f" });
+    var seen: sys.Version = .unknown;
+    try std.testing.expectError(error.NotFound, readAlloc(gpa, path.z(), 64, &seen));
+    try std.testing.expect(seen == .absent);
+    var wrote: sys.Version = .unknown;
+    try replaceSeen(path.slice(), "twelve bytes", &wrote);
+    const got = try readAlloc(gpa, path.z(), 64, &seen);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("twelve bytes", got);
+    try std.testing.expect(seen.same(wrote));
+    try std.testing.expect(seen.same(sys.versionAt(path.z())));
+    try std.testing.expectError(error.TooLarge, readAlloc(gpa, path.z(), 11, null));
+    const exact = try readAlloc(gpa, path.z(), 12, null);
+    gpa.free(exact);
+    const pipe = try sys.Path.join(&.{ folder.slice(), "pipe" });
+    _ = try sys.check(std.os.linux.mknodat(std.os.linux.AT.FDCWD, pipe.z(), std.os.linux.S.IFIFO | 0o600, 0));
+    try std.testing.expectError(error.NotAFile, readAlloc(gpa, pipe.z(), 64, null));
+    // Never the same as anything: what couldn't be read.
+    try std.testing.expect(!(sys.Version{ .unknown = {} }).same(.unknown));
 }

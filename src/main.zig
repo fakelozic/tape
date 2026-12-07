@@ -10,6 +10,19 @@ const config = @import("config.zig");
 const text = @import("text.zig");
 const cli = @import("cli.zig");
 
+/// Started with stdin, stdout or stderr closed (by a launcher), the first file tape opens
+/// would become one of them, and a message meant for the terminal would land in it (state.json,
+/// say). /dev/null takes each closed one first.
+fn keepStandardFds() void {
+    const linux = std.os.linux;
+    for (0..3) |fd| {
+        if (linux.errno(linux.fcntl(@intCast(fd), linux.F.GETFD, 0)) != .BADF) continue;
+        // The lowest free number: this one.
+        const rc = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(rc) != .SUCCESS) return;
+    }
+}
+
 /// A panic is logged first, then reported as usual.
 pub const panic = std.debug.FullPanic(struct {
     fn onPanic(msg: []const u8, address: ?usize) noreturn {
@@ -19,6 +32,7 @@ pub const panic = std.debug.FullPanic(struct {
 }.onPanic);
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    keepStandardFds();
     sys.environ = init.environ.block.slice;
     signals.ignorePipe();
     // Before anything else, so a Ctrl-C can't land half-way through writing a file: it becomes

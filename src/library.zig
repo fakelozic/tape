@@ -20,6 +20,9 @@ pub const day_seconds: i64 = 86_400;
 const keep_seconds = keep_days * day_seconds;
 /// Network failures are tried again at once; other problems (a private video) after a day.
 pub const recheck_seconds: i64 = day_seconds;
+/// Times (seconds since 1970) outside 1970..9999 come only from a hand-edited file: kept to
+/// that, so working out days left can't overflow.
+pub const latest_time: i64 = 253_402_300_799;
 /// The state file is never this big; anything larger isn't ours.
 const most_bytes = 64 * 1024 * 1024;
 const version = 1;
@@ -71,9 +74,27 @@ pub const Video = struct {
         if (self.hasDetails() and self.problem == null) return false;
         const checked = self.checked orelse return true;
         if (self.problem != null and self.transient) return true;
-        return now - checked >= recheck_seconds;
+        return now -| checked >= recheck_seconds;
+    }
+
+    /// When the 14-day rule deletes a watched video's file: 14 days from watching, or from
+    /// downloading if that came later (a file never goes just after it arrived). Null if it
+    /// isn't watched.
+    pub fn fileDeadline(self: *const Video) ?i64 {
+        const watched = self.watched orelse return null;
+        return @max(watched, self.downloaded orelse 0) +| keep_seconds;
     }
 };
+
+/// See `Video.fileDeadline`.
+pub fn fileDeadline(v: *const Video) ?i64 {
+    return v.fileDeadline();
+}
+
+fn saneTime(t: ?i64) ?i64 {
+    const v = t orelse return null;
+    return std.math.clamp(v, 0, latest_time);
+}
 
 /// How fast downloads go: as fast as the connection allows, or half that, to leave room for
 /// everything else.
@@ -135,9 +156,14 @@ pub const Library = struct {
     }
 
     pub fn encode(self: *const Library) ![]u8 {
+        return self.encodeIn(self.arena);
+    }
+
+    /// The file's bytes, made in `a` (a scratch arena, for bytes only compared or written).
+    pub fn encodeIn(self: *const Library, a: std.mem.Allocator) ![]u8 {
         const file: File = .{ .speed = self.speed, .line_speed = self.line_speed, .group = self.group, .volume = self.volume, .videos = self.videos.items };
-        var out = try std.json.Stringify.valueAlloc(self.arena, file, .{ .whitespace = .indent_1, .emit_null_optional_fields = false });
-        out = try self.arena.realloc(out, out.len + 1);
+        var out = try std.json.Stringify.valueAlloc(a, file, .{ .whitespace = .indent_1, .emit_null_optional_fields = false });
+        out = try a.realloc(out, out.len + 1);
         out[out.len - 1] = '\n';
         return out;
     }
@@ -161,6 +187,12 @@ pub const Library = struct {
             var clean = v;
             if (clean.partial) |f| clean.partial = if (std.math.isFinite(f)) std.math.clamp(f, 0, 1) else null;
             clean.position = if (std.math.isFinite(clean.position)) std.math.clamp(clean.position, 0, 1e7) else 0;
+            clean.checked = saneTime(clean.checked);
+            clean.downloaded = saneTime(clean.downloaded);
+            clean.watched = saneTime(clean.watched);
+            clean.deleted = saneTime(clean.deleted);
+            clean.missing = saneTime(clean.missing);
+            clean.added = saneTime(clean.added);
             try lib.videos.append(arena, clean);
         }
         return lib;
@@ -169,22 +201,19 @@ pub const Library = struct {
     /// Loads the state. No file is an empty library. A damaged file is put aside as
     /// `state.json.damaged` (so nothing is lost) and tape starts afresh, saying so.
     pub fn load(arena: std.mem.Allocator, path: []const u8) why.Error!Library {
+        return loadSeen(arena, path, null);
+    }
+
+    /// `load`, and `seen` (if given) gets the version of the file read.
+    pub fn loadSeen(arena: std.mem.Allocator, path: []const u8, seen: ?*sys.Version) why.Error!Library {
         const p = sys.Path.from(path) catch return why.fail(.state, "the path is too long", .{});
-        // Sized by a look first; another tape may replace the file with a bigger one between
-        // the look and the read (it is replaced whole, never written in place): look again.
-        var tries: u8 = 0;
-        const bytes = while (true) : (tries += 1) {
-            const size = (sys.stat(p.z(), true) catch |err| switch (err) {
-                error.NotFound => return .{ .arena = arena },
-                else => return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) }),
-            }).size;
-            if (size > most_bytes) return why.fail(.state, "{s} is far too large to be tape's", .{path});
-            const buf = arena.alloc(u8, @intCast(size + 1)) catch return why.fail(.state, "out of memory", .{});
-            break private_file.read(p.z(), buf) catch |err| switch (err) {
-                error.NotFound => return .{ .arena = arena },
-                error.TooLarge => if (tries < 5) continue else return why.fail(.state, "{s} keeps changing", .{path}),
-                else => return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) }),
-            };
+        // Sized by a look at the open file: another tape replaces it whole (never in place), so
+        // what is open stays what was looked at.
+        const bytes = private_file.readAlloc(arena, p.z(), most_bytes, seen) catch |err| switch (err) {
+            error.NotFound => return .{ .arena = arena },
+            error.TooLarge => return why.fail(.state, "{s} is far too large to be tape's", .{path}),
+            error.OutOfMemory => return why.fail(.state, "out of memory", .{}),
+            else => return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) }),
         };
         if (decode(arena, bytes)) |lib| return lib else |err| {
             if (err == error.OutOfMemory) return why.fail(.state, "out of memory", .{});
@@ -205,10 +234,16 @@ pub const Library = struct {
 
     pub fn save(self: *const Library, path: []const u8) why.Error!void {
         const bytes = self.encode() catch return why.fail(.state, "out of memory", .{});
+        return saveEncoded(path, bytes, null);
+    }
+
+    /// Writes `bytes` (from `encode`) as the state at `path`; `seen` (if given) gets the
+    /// version written.
+    pub fn saveEncoded(path: []const u8, bytes: []const u8, seen: ?*sys.Version) why.Error!void {
         const p = sys.Path.from(path) catch return why.fail(.state, "the path is too long", .{});
         if (p.parent()) |folder| sys.makePath(folder, 0o700) catch |err|
             return why.fail(.state, "{s}: {s}", .{ folder, sys.describe(err) });
-        private_file.replace(path, bytes) catch |err| return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) });
+        private_file.replaceSeen(path, bytes, seen) catch |err| return why.fail(.state, "{s}: {s}", .{ path, sys.describe(err) });
     }
 
     /// Keeps the player's volume, 0 to 100 (anything else, as from a hand-edited file, is
@@ -263,13 +298,11 @@ pub const Library = struct {
     pub fn due(self: *const Library, now: i64, out: *std.ArrayList(Due)) !void {
         for (self.videos.items) |v| {
             const id = v.idBytes() orelse continue;
-            if (v.missing) |since| if (now - since >= keep_seconds) {
+            if (v.missing) |since| if (now -| since >= keep_seconds) {
                 try out.append(self.arena, .{ .id = id, .reason = .removed });
                 continue;
             };
-            // 14 days from watching, or from downloading if that came later: a file is never
-            // deleted just after it arrived.
-            if (v.watched) |watched| if (now - @max(watched, v.downloaded orelse 0) >= keep_seconds and v.deleted == null and v.file != null) {
+            if (v.fileDeadline()) |at| if (now >= at and v.deleted == null and v.file != null) {
                 try out.append(self.arena, .{ .id = id, .reason = .watched });
             };
         }
@@ -319,17 +352,19 @@ fn deleteIn(folder: []const u8, mark: []const u8, depth: u8) sys.Error!usize {
         var at: usize = 0;
         while (at < n) {
             const entry: *align(1) linux.dirent64 = @ptrCast(&buf[at]);
-            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[at + @offsetOf(linux.dirent64, "name")])), 0);
+            const name_z: [*:0]const u8 = @ptrCast(&buf[at + @offsetOf(linux.dirent64, "name")]);
+            const name = std.mem.sliceTo(name_z, 0);
             at += entry.reclen;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             const child = sys.Path.join(&.{ folder, name }) catch continue;
-            if (entry.type == linux.DT.DIR) {
+            const kind = sys.entryKind(dir, name_z, entry.type);
+            if (kind == .directory) {
                 if (depth == 0) {
                     count += try deleteIn(child.slice(), mark, 1);
                     // Only an empty folder can be removed; one with other files stays.
                     _ = linux.unlinkat(linux.AT.FDCWD, child.z(), linux.AT.REMOVEDIR);
                 }
-            } else if (entry.type == linux.DT.REG and isFileOf(name, mark)) {
+            } else if (kind == .file and isFileOf(name, mark)) {
                 try sys.unlink(child.z());
                 count += 1;
             }
@@ -361,7 +396,8 @@ pub fn lockState(folder: []const u8) why.Error!sys.fd_t {
     const fd = private_file.forLock(path.z()) catch |err| return why.fail(.state, "{s}: {s}", .{ path.slice(), sys.describe(err) });
     // Others hold it for milliseconds. Ten seconds means something is stuck.
     const deadline = sys.monoNs() + 10 * std.time.ns_per_s;
-    while (true) {
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
         const got = sys.tryLock(fd) catch |err| {
             sys.close(fd);
             return why.fail(.state, "{s}", .{sys.describe(err)});
@@ -371,8 +407,15 @@ pub fn lockState(folder: []const u8) why.Error!sys.fd_t {
             sys.close(fd);
             return why.fail(.busy, "Another tape has held the records for 10 seconds. Is one stuck?", .{});
         }
-        sys.sleepNs(20 * std.time.ns_per_ms);
+        sys.sleepNs(lockPause(tries));
     }
+}
+
+/// How long to wait before asking for the state lock again, after `tries` refusals: 1 ms, then
+/// twice as long each time up to 20 ms. Held for milliseconds, it is mostly free again at once.
+fn lockPause(tries: u32) u64 {
+    const ms: u64 = @min(@as(u64, 1) << @intCast(@min(tries, 5)), 20);
+    return ms * std.time.ns_per_ms;
 }
 
 /// One download at a time: two writers of the same file break it, and the bandwidth cap is
@@ -601,6 +644,33 @@ test "the 14-day rule: watched files go, removed links go entirely, nothing earl
     try testing.expectEqualStrings("/v/d.mkv", lib.find("ddddddddddd").?.file.?);
 }
 
+test "a watched file's deadline counts from the later of watching and downloading" {
+    const t0: i64 = 1_800_000_000;
+    var v: Video = .{ .id = "aaaaaaaaaaa", .watched = t0 };
+    try testing.expectEqual(@as(?i64, t0 + keep_seconds), v.fileDeadline());
+    v.downloaded = t0 + 5 * day_seconds;
+    try testing.expectEqual(@as(?i64, t0 + 5 * day_seconds + keep_seconds), v.fileDeadline());
+    v.watched = null;
+    try testing.expectEqual(@as(?i64, null), v.fileDeadline());
+}
+
+test "times from a hand-edited file can't overflow the day sums" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\{"tape":1,"videos":[{"id":"aaaaaaaaaaa","file":"/v/a.mkv","watched":9223372036854775807,"downloaded":-9223372036854775808,"missing":-9223372036854775807,"checked":-9223372036854775807}]}
+    ;
+    var lib = try Library.decode(arena.allocator(), text);
+    const v = lib.find("aaaaaaaaaaa").?;
+    try testing.expectEqual(@as(?i64, latest_time), v.watched);
+    try testing.expectEqual(@as(?i64, 0), v.downloaded);
+    try testing.expectEqual(@as(?i64, 0), v.missing);
+    var due: std.ArrayList(Due) = .empty;
+    try lib.due(1_800_000_000, &due);
+    try testing.expectEqual(@as(usize, 1), due.items.len);
+    _ = v.needsDetails(std.math.minInt(i64));
+}
+
 test "deleting touches only that video's files, inside the videos folder" {
     const folder = try private_file.testing_dir.make("delete-files");
     defer private_file.testing_dir.removeTree(folder.slice()) catch {};
@@ -678,4 +748,48 @@ test "only a video's own files are its files" {
     try testing.expect(!isFileOf("About [Mq7_Tz2-Lw4] [Rk4-Vn8_YpQ].mkv", m));
     try testing.expect(!isFileOf("notes [Mq7_Tz2-Lw4]", m));
     try testing.expect(!isFileOf("Paper Boats [Rk4-Vn8_YpQ].mkv", m));
+}
+
+test "waiting for the state lock starts short and backs off to 20 ms" {
+    const ms = std.time.ns_per_ms;
+    const want = [_]u64{ 1, 2, 4, 8, 16, 20, 20 };
+    for (want, 0..) |w, i| try testing.expectEqual(w * ms, lockPause(@intCast(i)));
+    try testing.expectEqual(20 * ms, lockPause(std.math.maxInt(u32)));
+    // A lock another holder gives up after a moment is taken well inside the 10 s.
+    const folder = try private_file.testing_dir.make("state-lock-wait");
+    defer private_file.testing_dir.removeTree(folder.slice()) catch {};
+    const held = try lockState(folder.slice());
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(fd: sys.fd_t) void {
+            sys.sleepNs(30 * ms);
+            sys.close(fd);
+        }
+    }.run, .{held});
+    const start = sys.monoNs();
+    const fd = try lockState(folder.slice());
+    t.join();
+    sys.close(fd);
+    try testing.expect(sys.monoNs() - start < 2 * std.time.ns_per_s);
+}
+
+test "the version read is the version on disk until another write" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const folder = try private_file.testing_dir.make("state-seen");
+    defer private_file.testing_dir.removeTree(folder.slice()) catch {};
+    const path = try sys.Path.join(&.{ folder.slice(), "state.json" });
+    var seen: sys.Version = .unknown;
+    _ = try Library.loadSeen(arena.allocator(), path.slice(), &seen);
+    try testing.expect(seen == .absent);
+    try testing.expect(seen.same(sys.versionAt(path.z())));
+    var lib: Library = .{ .arena = arena.allocator() };
+    _ = try lib.getOrAdd("Mq7_Tz2-Lw4".*);
+    var wrote: sys.Version = .unknown;
+    try Library.saveEncoded(path.slice(), try lib.encode(), &wrote);
+    try testing.expect(wrote.same(sys.versionAt(path.z())));
+    _ = try Library.loadSeen(arena.allocator(), path.slice(), &seen);
+    try testing.expect(seen.same(wrote));
+    // Another writer (a `tape` command): a new version, though the bytes are the same.
+    try lib.save(path.slice());
+    try testing.expect(!seen.same(sys.versionAt(path.z())));
 }

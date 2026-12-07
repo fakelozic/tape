@@ -49,38 +49,63 @@ pub fn cached(home: []const u8, name: []const u8) !sys.Path {
 /// no such picture, curl missing); `failed_for_good` says whether trying again is pointless.
 pub fn get(gpa: std.mem.Allocator, home: []const u8, id: youtube.Id, width: u32, stop_fd: sys.fd_t, failed_for_good: *bool) ?Picture {
     failed_for_good.* = false;
+    // Without libwebp nothing can be shown: don't fetch, and don't call a picture bad.
+    _ = Webp.get() catch return null;
     const dir = folder(home) catch return null;
     var name: [16]u8 = undefined;
     const leaf = std.fmt.bufPrint(&name, "{s}.webp", .{&id}) catch return null;
     const path = sys.Path.join(&.{ dir.slice(), leaf }) catch return null;
-    if (decodeFile(gpa, path, width)) |pic| return pic;
+    if (decodeFile(gpa, path, width)) |pic| return pic else |err| switch (err) {
+        // Not there yet (or a bad copy): fetched below.
+        error.Unreadable, error.NotAPicture => {},
+        error.NoLibrary, error.OutOfMemory => return null,
+    }
     sys.makePath(dir.slice(), 0o700) catch return null;
     if (!fetch(id, path, stop_fd)) return null;
-    if (decodeFile(gpa, path, width)) |pic| return pic;
-    // Fetched but not a picture: YouTube has none in this form. Don't keep asking.
-    sys.unlink(path.z()) catch {};
-    failed_for_good.* = true;
+    if (decodeFile(gpa, path, width)) |pic| return pic else |err| switch (err) {
+        // Fetched but not a picture: YouTube has none in this form. Don't keep asking.
+        error.NotAPicture => {
+            sys.unlink(path.z()) catch {};
+            failed_for_good.* = true;
+        },
+        // Short of memory now, or the file went: another time may work.
+        error.Unreadable, error.NoLibrary, error.OutOfMemory => {},
+    }
     return null;
 }
 
-fn decodeFile(gpa: std.mem.Allocator, path: sys.Path, width: u32) ?Picture {
-    var buf: [512 * 1024]u8 = undefined;
-    const bytes = private_file.read(path.z(), &buf) catch return null;
+pub const DecodeError = error{ NoLibrary, NotAPicture, OutOfMemory };
+
+/// The largest thumbnail file read: more than curl may fetch (500000 bytes).
+const most_file = 512 * 1024;
+
+fn decodeFile(gpa: std.mem.Allocator, path: sys.Path, width: u32) (DecodeError || error{Unreadable})!Picture {
+    // On the heap, sized by the file (~20 KB), not a 512 KB array on the thread's stack: the
+    // thumbnail thread lives as long as the window, and a stack page once touched stays.
+    const bytes = private_file.readAlloc(gpa, path.z(), most_file, null) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Unreadable,
+    };
+    defer gpa.free(bytes);
     return decode(gpa, bytes, width);
 }
 
-/// WebP bytes to a picture `width` wide (at most).
-pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, width: u32) ?Picture {
-    const api = Webp.get() catch return null;
+/// WebP bytes to a picture `width` wide (at most). `NotAPicture` only when libwebp says so.
+pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, width: u32) DecodeError!Picture {
+    const api = Webp.get() catch return error.NoLibrary;
     var w: c_int = 0;
     var h: c_int = 0;
-    const px = api.WebPDecodeRGBA(bytes.ptr, bytes.len, &w, &h) orelse return null;
+    // libwebp gives no reason; it checks the header first, so a picture it can read the size
+    // of but not decode is out of memory (or truly broken, rare enough to ask again later).
+    const px = api.WebPDecodeRGBA(bytes.ptr, bytes.len, &w, &h) orelse {
+        return if (w > 0 and h > 0) error.OutOfMemory else error.NotAPicture;
+    };
     defer api.WebPFree(px);
-    if (w <= 0 or h <= 0) return null;
+    if (w <= 0 or h <= 0) return error.NotAPicture;
     const sw: u32 = @intCast(w);
     const sh: u32 = @intCast(h);
-    const full = px[0 .. sw * sh * 4];
-    return shrink(gpa, full, sw, sh, width) catch null;
+    const full = px[0 .. @as(usize, sw) * sh * 4];
+    return shrink(gpa, full, sw, sh, width);
 }
 
 const V = @Vector(4, f32);
@@ -203,22 +228,82 @@ fn fetch(id: youtube.Id, path: sys.Path, stop_fd: sys.fd_t) bool {
         sys.unlink(tmp.ptr) catch {};
         return false;
     }
-    sys.rename(tmp.ptr, path.z()) catch return false;
+    sys.rename(tmp.ptr, path.z()) catch {
+        sys.unlink(tmp.ptr) catch {};
+        return false;
+    };
     return true;
 }
 
 /// Waits for `pid`, or stops it when `stop_fd` becomes readable. Null if stopped.
 fn waitOrStop(pid: spawn.pid_t, stop_fd: sys.fd_t) ?spawn.Exit {
+    // A pidfd turns readable when the child ends, so its end wakes this at once. Without one
+    // (an old kernel, a sandbox that refuses it), a look every 50 ms.
+    const opened = linux.pidfd_open(pid, 0);
+    const pidfd: sys.fd_t = if (linux.errno(opened) == .SUCCESS) @intCast(opened) else -1;
+    defer if (pidfd >= 0) sys.close(pidfd);
+    const pause: u64 = if (pidfd >= 0) std.math.maxInt(u64) else 50 * std.time.ns_per_ms;
     while (true) {
-        if (spawn.tryWait(pid) catch null) |exit| return exit;
-        var fds = [_]linux.pollfd{.{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 }};
-        sys.poll(&fds, 50 * std.time.ns_per_ms) catch {};
+        const done = spawn.tryWait(pid) catch |err| switch (err) {
+            error.Interrupted => null,
+            // Not ours to wait for (already collected): nothing more to wait on.
+            else => return null,
+        };
+        if (done) |exit| return exit;
+        // A negative fd is left out by poll.
+        var fds = [_]linux.pollfd{
+            .{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        sys.poll(&fds, pause) catch {};
         if (fds[0].revents != 0) {
-            spawn.signalGroup(pid, .TERM);
-            _ = spawn.wait(pid) catch {};
+            stopGroup(pid);
             return null;
         }
     }
+}
+
+/// Asks `pid`'s group to stop; after a second, makes it. Then collects `pid`.
+fn stopGroup(pid: spawn.pid_t) void {
+    spawn.signalGroup(pid, .TERM);
+    const give_up = sys.monoNs() + std.time.ns_per_s;
+    while (sys.monoNs() < give_up) {
+        if (spawn.tryWait(pid) catch |err| switch (err) {
+            error.Interrupted => null,
+            else => return,
+        }) |_| return;
+        var none = [_]linux.pollfd{};
+        sys.poll(&none, 20 * std.time.ns_per_ms) catch {};
+    }
+    spawn.signalGroup(pid, .KILL);
+    _ = spawn.wait(pid) catch {};
+}
+
+test "a stopped fetch ends even if the program ignores TERM" {
+    const pid = try spawn.spawn("/bin/sh", &.{ "sh", "-c", "trap '' TERM; while :; do sleep 0.05; done" }, .{ .own_group = true });
+    var fds: [2]sys.fd_t = undefined;
+    _ = try sys.check(linux.pipe2(&fds, .{ .CLOEXEC = true }));
+    defer sys.close(fds[0]);
+    defer sys.close(fds[1]);
+    // Give sh time to set the trap.
+    var none = [_]linux.pollfd{};
+    sys.poll(&none, 150 * std.time.ns_per_ms) catch {};
+    _ = try sys.write(fds[1], "x");
+    const start = sys.monoNs();
+    try std.testing.expectEqual(@as(?spawn.Exit, null), waitOrStop(pid, fds[0]));
+    try std.testing.expect(sys.monoNs() - start < 3 * std.time.ns_per_s);
+    // Collected: it's gone.
+    try std.testing.expectError(error.Failed, spawn.tryWait(pid));
+}
+
+test "a fetch that ends is seen at once, not at the next look" {
+    var fds: [2]sys.fd_t = undefined;
+    _ = try sys.check(linux.pipe2(&fds, .{ .CLOEXEC = true }));
+    defer sys.close(fds[0]);
+    defer sys.close(fds[1]);
+    const pid = try spawn.spawn("/bin/sh", &.{ "sh", "-c", "exit 3" }, .{ .own_group = true });
+    const exit = waitOrStop(pid, fds[0]) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 3), exit.code);
 }
 
 test "shrinking keeps the shape and averages" {

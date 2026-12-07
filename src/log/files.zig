@@ -49,10 +49,11 @@ pub const Files = struct {
             var at: usize = 0;
             while (at < n) {
                 const entry: *align(1) linux.dirent64 = @ptrCast(&buf[at]);
-                const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[at + @offsetOf(linux.dirent64, "name")])), 0);
+                const name_z: [*:0]const u8 = @ptrCast(&buf[at + @offsetOf(linux.dirent64, "name")]);
+                const name = std.mem.sliceTo(name_z, 0);
                 at += entry.reclen;
-                // The entry's type doesn't follow links, so only real files are ever removed.
-                if (!record.isExpired(name, today) or entry.type != linux.DT.REG) continue;
+                // The kind doesn't follow links, so only real files are ever removed.
+                if (!record.isExpired(name, today) or sys.entryKind(dir, name_z, entry.type) != .file) continue;
                 const path = try sys.Path.join(&.{ self.folder.slice(), name });
                 // One stubborn file must not keep the others.
                 if (sys.unlink(path.z())) removed += 1 else |err| failed = err;

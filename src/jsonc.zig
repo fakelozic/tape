@@ -96,6 +96,41 @@ fn blankComments(text: []const u8, out: []u8, error_at: *usize) Error!void {
     }
 }
 
+/// Whether `pos` in `text` is inside a `/* */` comment (one that began before it).
+pub fn inBlockComment(text: []const u8, pos: usize) bool {
+    var state: State = .code;
+    var i: usize = 0;
+    while (i < @min(pos, text.len)) : (i += 1) {
+        const c = text[i];
+        state = switch (state) {
+            .code => if (c == '"')
+                .string
+            else if (c == '/' and i + 1 < text.len and text[i + 1] == '/')
+                .line_comment
+            else if (c == '/' and i + 1 < text.len and text[i + 1] == '*') blk: {
+                i += 1;
+                break :blk .block_comment;
+            } else .code,
+            .string => if (c == '\\') .string_escape else if (c == '"' or c == '\n') .code else .string,
+            .string_escape => .string,
+            .line_comment => if (c == '\n') .code else .line_comment,
+            .block_comment, .block_comment_star => if (state == .block_comment_star and c == '/')
+                .code
+            else if (c == '*') .block_comment_star else .block_comment,
+        };
+    }
+    return state == .block_comment or state == .block_comment_star;
+}
+
+/// Whether `text` holds nothing but space and comments (an empty file, or the comments of one).
+pub fn onlyComments(allocator: std.mem.Allocator, text: []const u8) bool {
+    var at: usize = 0;
+    const blanked = withoutComments(allocator, text, &at) catch return false;
+    defer allocator.free(blanked);
+    for (blanked) |c| if (!isSpace(c) and c != 0xef and c != 0xbb and c != 0xbf) return false;
+    return true;
+}
+
 /// Blanks commas that are followed only by space before `]` or `}`. `json` has no comments left.
 fn blankTrailingCommas(json: []u8) void {
     var in_string = false;
@@ -186,6 +221,9 @@ pub fn appendPoint(text: []const u8, blanked: []const u8) ?Append {
     for (blanked[line_start..close]) |c| if (!isSpace(c)) {
         alone = false;
     };
+    // That line may begin inside a block comment that ends before `]`: a line put there would
+    // be inside the comment.
+    if (inBlockComment(text, line_start)) alone = false;
 
     var indent: []const u8 = "  ";
     if (before != '[') {
@@ -329,6 +367,21 @@ test "adding keeps everything else as it was" {
     try expectAppended("[\n\t{ \"url\": \"a\" }\n] // end\n", "[\n\t{ \"url\": \"a\" },\n\t\"new\",\n] // end\n");
     // A block comment holding brackets just before the end.
     try expectAppended("[\n  \"a\",\n  /* ] [ */\n]", "[\n  \"a\",\n  /* ] [ */\n  \"new\",\n]");
+}
+
+test "a block comment ending on the last line is left whole" {
+    try expectAppended("[\n  \"a\",\n  /* note\n  */ ]", "[\n  \"a\",\n  /* note\n  */ \n  \"new\",\n]");
+    try testing.expect(inBlockComment("a /* b\n c */ d", 7));
+    try testing.expect(!inBlockComment("a /* b\n c */ d", 13));
+    try testing.expect(!inBlockComment("\"/*\" x", 5));
+    try testing.expect(!inBlockComment("// /*\n x", 7));
+}
+
+test "only comments" {
+    try testing.expect(onlyComments(testing.allocator, ""));
+    try testing.expect(onlyComments(testing.allocator, "  \n// a\n/* b */\n"));
+    try testing.expect(!onlyComments(testing.allocator, "// a\n[]"));
+    try testing.expect(!onlyComments(testing.allocator, "/* never closed"));
 }
 
 test "only an array can be added to" {

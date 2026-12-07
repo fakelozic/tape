@@ -171,10 +171,11 @@ pub fn signalGroup(pid: pid_t, sig: linux.SIG) void {
     _ = linux.kill(-pid, sig);
 }
 
-/// Whether `path` is a file someone may run.
+/// Whether `path` is a file we may run (an x bit for someone else isn't enough).
 pub fn runnable(path: [*:0]const u8) bool {
     const s = sys.stat(path, true) catch return false;
-    return s.kind == .file and s.mode & 0o111 != 0;
+    if (s.kind != .file) return false;
+    return linux.errno(linux.faccessat(linux.AT.FDCWD, path, linux.X_OK, 0)) == .SUCCESS;
 }
 
 /// Finds `name` in `$PATH`, like a shell would.
@@ -200,6 +201,13 @@ test "a child's output comes through a pipe, and a group can be signalled" {
     try std.testing.expectEqualStrings("out\n", buf[0..n]);
     signalGroup(pid, .TERM);
     try std.testing.expectEqual(Exit{ .signal = 15 }, try wait(pid));
+}
+
+test "only files we may run count as runnable" {
+    try std.testing.expect(runnable("/bin/sh"));
+    try std.testing.expect(!runnable("/"));
+    try std.testing.expect(!runnable("/nonexistent/program"));
+    try std.testing.expect(!runnable("/etc/passwd"));
 }
 
 test "it runs a program and sees how it ended" {

@@ -180,6 +180,8 @@ const Hit = struct {
     tip: []const u8 = "",
     /// Round buttons are hit as circles.
     round: bool = false,
+    /// Part of a row (its buttons): a right click there is the row's.
+    in_row: bool = false,
 };
 
 pub const Ui = struct {
@@ -228,6 +230,7 @@ pub const Ui = struct {
 
     pub fn deinit(self: *Ui) void {
         self.hits.deinit(self.gpa);
+        self.row_rects.deinit(self.gpa);
         self.fades.deinit(self.gpa);
         self.icons.entries.deinit(self.gpa);
         self.frame_arena.deinit();
@@ -351,38 +354,41 @@ pub const Ui = struct {
             self.tip_shown = null;
             self.hot_since = self.now +| std.time.ns_per_s * 1000;
             self.press_at = .{ x, y };
-            // Right click on a row (anywhere on it): its menu.
-            if (right) if (self.rowAt(x, y)) |id| {
+            // Right click on a row (anywhere on it, its buttons too): its menu. Not through
+            // what lies over the rows (the dock, the search, the options, a menu, a toast).
+            const over_row = h == null or h.?.in_row;
+            if (right and over_row) if (self.rowAt(x, y)) |id| {
                 self.menu_for = id;
                 self.settings_open = false;
                 self.pressed = 0;
                 return r;
             };
             if (h) |hh| {
-                self.pressed = hh.id;
-                self.press_on_nothing = hh.action == null and hh.id == bar_id;
-                if (hh.id == bar_id) {
-                    self.dragging_bar = .{ .pointer_y = y, .scroll = self.scroll };
-                    self.press_on_nothing = false;
-                }
-                if (right) self.pressed = 0;
+                self.pressed = if (right) 0 else hh.id;
+                self.press_on_nothing = false;
+                if (hh.id == bar_id and !right) self.dragging_bar = .{ .pointer_y = y, .scroll = self.scroll };
             } else {
                 self.pressed = 0;
-                self.press_on_nothing = !right;
-                // A click outside closes what is open.
+                // A click outside closes what is open, and does nothing else.
                 if (self.menu_for != null or self.settings_open) {
                     self.menu_for = null;
                     self.settings_open = false;
                     self.press_on_nothing = false;
+                    return r;
                 }
-                const double = self.now - self.last_click < 400 * std.time.ns_per_ms and
+                if (right) return r;
+                self.press_on_nothing = true;
+                const double = self.now -| self.last_click < 400 * std.time.ns_per_ms and
                     @abs(x - self.last_click_at[0]) + @abs(y - self.last_click_at[1]) < 6;
-                if (double and !right) {
+                if (double) {
                     r.maximize = true;
                     self.press_on_nothing = false;
+                    // A third click starts a new pair.
+                    self.last_click = 0;
+                } else {
+                    self.last_click = self.now;
+                    self.last_click_at = .{ x, y };
                 }
-                self.last_click = self.now;
-                self.last_click_at = .{ x, y };
             }
             return r;
         }
@@ -465,6 +471,7 @@ pub const Ui = struct {
     // Drawing.
 
     const bar_id: u64 = 0x5c7011ba7;
+    const shimmer_frame_ns: u64 = 33 * std.time.ns_per_ms;
 
     pub fn draw(self: *Ui, p: *gfx.Painter, screen: *const Screen, w: f32, h: f32, now: u64) void {
         _ = self.frame_arena.reset(.retain_capacity);
@@ -476,10 +483,20 @@ pub const Ui = struct {
         self.row_rects.clearRetainingCapacity();
         self.w = w;
         self.h = h;
-        self.fonts.nextFrame();
+
+        // Forgotten now and then: keys of rows long gone would pile up over a long session
+        // (a fade starts again from its target, which only skips one ease).
+        if (self.fades.count() > 4096) self.fades.clearRetainingCapacity();
 
         self.drawList(p, screen);
         self.drawDock(p, screen);
+        // The open menu goes over everything, the dock too (its hits come last, so first).
+        if (self.menu_for) |id| {
+            for (self.row_rects.items) |rr| if (std.mem.eql(u8, &rr.id, &id)) {
+                for (screen.rows) |*row| if (std.mem.eql(u8, &row.id, &id)) self.drawMenu(p, row, rr.rect);
+                break;
+            };
+        }
 
         if (screen.toast) |t| self.drawToast(p, t);
         self.drawTip(p);
@@ -538,8 +555,11 @@ pub const Ui = struct {
         }
         self.content_h = total;
         self.scroll_target = self.clampScroll(self.scroll_target);
-        // Ease toward the target (wheel clicks glide; touchpads set it directly).
-        self.scroll += (self.scroll_target - self.scroll) * @min(1, 1 - @exp(-@as(f32, @floatFromInt(self.now -| self.last_frame)) / std.time.ns_per_ms / 55));
+        // Ease toward the target (wheel clicks glide; touchpads set it directly). The time since
+        // the last frame is capped: after a pause it is no measure of a frame, and the first
+        // step would jump all the way.
+        const dt_ms = @min(@as(f32, @floatFromInt(self.now -| self.last_frame)) / std.time.ns_per_ms, 34);
+        self.scroll += (self.scroll_target - self.scroll) * @min(1, 1 - @exp(-dt_ms / 55));
         if (@abs(self.scroll - self.scroll_target) < 0.3) self.scroll = self.scroll_target else self.animating = true;
 
         p.pushClip(list);
@@ -578,12 +598,6 @@ pub const Ui = struct {
             const show = self.fade(bar_id ^ 1, if (hv > 0 or self.dragging_bar != null or self.animating) 1 else 0.55, 200);
             p.box(bar, 3, .round, Color.white(0.10 + 0.08 * hv).alpha(show));
             self.hit(.{ .rect = .{ .x = bar.x - 4, .y = bar.y, .w = 14, .h = bar.h }, .id = bar_id, .action = null });
-        }
-        // The open menu goes over everything in the list.
-        if (self.menu_for) |id| {
-            for (self.row_rects.items) |rr| if (std.mem.eql(u8, &rr.id, &id)) {
-                for (screen.rows) |*row| if (std.mem.eql(u8, &row.id, &id)) self.drawMenu(p, row, rr.rect);
-            };
         }
     }
 
@@ -657,19 +671,22 @@ pub const Ui = struct {
     }
 
     fn shimmer(self: *Ui) Color {
-        self.animating = true;
+        // A slow pulse: 30 frames a second are plenty (not the screen's 60-144, with the
+        // desktop blurring behind the window each time). Anything else moving draws at full rate.
+        self.wakeAt(self.now + shimmer_frame_ns);
         const t: f32 = @floatFromInt((self.now / std.time.ns_per_ms) % 1100);
         const k = 0.5 + 0.5 * @sin(t / 1100 * 2 * std.math.pi);
         return Color.white(0.06 + 0.07 * k);
     }
 
     fn drawThumb(self: *Ui, p: *gfx.Painter, row: *const Row, r: Rect) void {
+        // One key per row whatever the texture: it fades from 0 (none yet) to 1 when it comes.
         if (row.thumb != 0) {
-            const shown = self.fade(idOf("thumb", &row.id) ^ row.thumb, 1, 120);
+            const shown = self.fade(idOf("thumb", &row.id), 1, 120);
             p.box(r, 16, .squircle, Color.white(0.06 * (1 - shown)));
             p.image(row.thumb, r, 16, .{ 0, 0, 1, 1 }, shown);
         } else {
-            _ = self.fade(idOf("thumb", &row.id) ^ row.thumb, 0, 120);
+            _ = self.fade(idOf("thumb", &row.id), 0, 120);
             p.box(r, 16, .squircle, Color.white(0.06));
         }
         if (row.watched) {
@@ -716,7 +733,7 @@ pub const Ui = struct {
             },
         }
         // Hit only where the list shows it.
-        if (self.list_rect.contains(cx, cy)) self.hit(.{ .rect = rect, .id = id, .action = b.action, .tip = b.tip, .round = true });
+        if (self.list_rect.contains(cx, cy)) self.hit(.{ .rect = rect, .id = id, .action = b.action, .tip = b.tip, .round = true, .in_row = true });
     }
 
     fn drawMenu(self: *Ui, p: *gfx.Painter, row: *const Row, row_rect: Rect) void {
@@ -726,9 +743,11 @@ pub const Ui = struct {
         const w = @max(190, widest + 20 + 12);
         var h: f32 = 12;
         for (row.menu) |item| h += 31 + (if (item.separator_before) @as(f32, 9) else 0);
+        // Below the ⋯ button, or above it if that would reach the dock; always in the window.
+        const limit = self.h - 76;
         var y = row_rect.y + 46;
-        if (y + h > self.h - 8) y = row_rect.y + row_rect.h - 46 - h;
-        y = @max(8, y);
+        if (y + h > limit) y = @min(row_rect.y + row_rect.h - 46 - h, limit - h);
+        y = std.math.clamp(y, 8, @max(8, self.h - 8 - h));
         const box: Rect = .{ .x = row_rect.x + row_rect.w - 8 - w, .y = y, .w = w, .h = h };
         p.shadow(box, 18, .squircle, 16, 10, Color.rgba(0x000000, 0.4));
         p.boxBorder(box, 18, .squircle, Color.rgba(0x1e2021, 0.97), theme.line, 1);
@@ -868,10 +887,14 @@ pub const Ui = struct {
 
     fn drawSettings(self: *Ui, p: *gfx.Painter, screen: *const Screen, dock: Rect) void {
         const w: f32 = @min(336, self.w - 24);
-        const row_h: f32 = 50;
         const rows: f32 = 8;
+        // In a short window the rows get smaller (one line each when tight), so every option
+        // stays inside the window, above the dock.
+        const room = dock.y - 8 - 8;
+        const row_h = settingsRowHeight(room, rows);
+        const compact = row_h < 40;
         const h: f32 = 12 + rows * row_h + 2 * 9;
-        const box: Rect = .{ .x = dock.x + dock.w - w, .y = dock.y - 8 - h, .w = w, .h = h };
+        const box: Rect = .{ .x = dock.x + dock.w - w, .y = @max(8, dock.y - 8 - h), .w = w, .h = h };
         p.shadow(box, 24, .squircle, 18, 12, Color.rgba(0x000000, 0.5));
         p.boxBorder(box, 24, .squircle, Color.hex(0x1c1e1f), Color.white(0.10), 1);
         self.hit(.{ .rect = box, .id = idOf("settings-box", ""), .action = null });
@@ -913,19 +936,29 @@ pub const Ui = struct {
                     _ = self.fonts.drawText(p, item.words, bold_body, ir.x + ir.w - 10 - value_w, centred(ir.y + ir.h / 2, 13), theme.accent, null);
                     self.hit(.{ .rect = ir, .id = id, .action = a });
                 },
-                .group => value_w = self.drawSegments(p, screen.group, ir.x + ir.w - 10, ir.y + ir.h / 2),
+                .group => value_w = self.drawSegments(p, screen.group, ir.x + ir.w - 10, ir.y + ir.h / 2, @min(28, row_h - 4)),
             }
             const lw = ir.w - 20 - value_w - 10;
-            // Label over its explanation, the pair centred on the row.
-            const first = fonts_mod.centredBaselines(ir.y + ir.h / 2, 13, 16);
-            _ = self.fonts.drawText(p, item.label, body_style, ir.x + 10, first, theme.text, lw);
-            _ = self.fonts.drawText(p, item.sub, sub_style, ir.x + 10, first + 16, theme.faint, lw);
+            if (compact) {
+                _ = self.fonts.drawText(p, item.label, body_style, ir.x + 10, centred(ir.y + ir.h / 2, 13), theme.text, lw);
+            } else {
+                // Label over its explanation, the pair centred on the row.
+                const first = fonts_mod.centredBaselines(ir.y + ir.h / 2, 13, 16);
+                _ = self.fonts.drawText(p, item.label, body_style, ir.x + 10, first, theme.text, lw);
+                _ = self.fonts.drawText(p, item.sub, sub_style, ir.x + 10, first + 16, theme.faint, lw);
+            }
             y += row_h;
         }
     }
 
-    /// None · Channel · Date, right-aligned at `right`. Returns its width.
-    fn drawSegments(self: *Ui, p: *gfx.Painter, group: order.Group, right: f32, cy: f32) f32 {
+    /// How tall each options row is with `room` (logical pixels) for `rows` of them: 50 when it
+    /// fits, down to 26 (one line each) in the smallest window.
+    fn settingsRowHeight(room: f32, rows: f32) f32 {
+        return std.math.clamp(@floor((room - 12 - 2 * 9) / rows), 26, 50);
+    }
+
+    /// None · Channel · Date, right-aligned at `right`, `bh` tall. Returns its width.
+    fn drawSegments(self: *Ui, p: *gfx.Painter, group: order.Group, right: f32, cy: f32, bh: f32) f32 {
         const style: Style = .{ .size = 12, .weight = .semibold };
         const words = [_][]const u8{ "None", "Channel", "Date" };
         const groups = [_]order.Group{ .none, .channel, .date };
@@ -935,11 +968,11 @@ pub const Ui = struct {
             widths[i] = self.fonts.width(word, style, p.scale) + 18;
             total += widths[i];
         }
-        const box: Rect = .{ .x = right - total, .y = cy - 14, .w = total, .h = 28 };
+        const box: Rect = .{ .x = right - total, .y = cy - bh / 2, .w = total, .h = bh };
         p.boxBorder(box, 12, .squircle, Color.white(0.06), theme.line, 1);
         var x = box.x + 3;
         for (words, groups, 0..) |word, g, i| {
-            const r: Rect = .{ .x = x, .y = box.y + 3, .w = widths[i], .h = 22 };
+            const r: Rect = .{ .x = x, .y = box.y + 3, .w = widths[i], .h = bh - 6 };
             const id = idOf("segment", word);
             const hv = self.hover(id);
             const on = g == group;
@@ -992,6 +1025,8 @@ pub const Ui = struct {
         defer p.opacity = saved;
         p.shadow(box, 18, .squircle, 16, 10, Color.rgba(0x000000, 0.4));
         p.boxBorder(box, 18, .squircle, Color.rgba(0x1e2021, 0.95), theme.line, 1);
+        // It lies over the list: a click on it isn't a click on the row under it.
+        self.hit(.{ .rect = box, .id = idOf("toast", ""), .action = null });
         const line1 = if (second.len == 0) centred(box.y + h / 2, 13) else fonts_mod.centredBaselines(box.y + h / 2, 13, 20);
         _ = self.fonts.drawText(p, first, body_style, box.x + 14, line1, theme.text, max_words);
         if (second.len > 0) _ = self.fonts.drawText(p, second, body_style, box.x + 14, line1 + 20, theme.text, max_words);
@@ -1028,3 +1063,13 @@ pub const Ui = struct {
         self.tip_shown = self.hot;
     }
 };
+
+test "the options fit between the top and the dock in the smallest window" {
+    const window_h: f32 = 320; // window.min_height
+    const dock_y = window_h - 16 - 52;
+    const row_h = Ui.settingsRowHeight(dock_y - 16, 8);
+    const h = 12 + 8 * row_h + 2 * 9;
+    try std.testing.expect(dock_y - 8 - h >= 6);
+    // A roomy window keeps the full two-line rows.
+    try std.testing.expectEqual(@as(f32, 50), Ui.settingsRowHeight(660 - 16 - 52 - 16, 8));
+}
