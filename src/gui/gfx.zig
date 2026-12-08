@@ -87,6 +87,15 @@ pub const Rect = struct {
 /// squircle`), or a circle's arc (for things that are circles).
 pub const Corner = enum { squircle, round };
 
+/// The squircle's superellipse exponent: |x|^n + |y|^n = r^n in each corner. Any n above 2
+/// meets the straight sides with zero curvature (G2); higher is tighter. The fragment shader's
+/// `box` builds m^5 by multiplying, and the window's blur and opaque regions
+/// (`window.cornerInset`) use this too.
+pub const squircle_exponent: f32 = 5;
+comptime {
+    std.debug.assert(squircle_exponent == 5); // `box` in fragment_source multiplies out m^5
+}
+
 const Kind = enum(u8) { shape = 0, shadow = 1, image = 2, mask = 3, blur = 4 };
 
 /// One quad, as the shader reads it. Everything in physical pixels.
@@ -151,17 +160,18 @@ const fragment_source =
     \\flat in vec2 v_half;
     \\uniform sampler2D u_tex;
     \\out vec4 frag;
-    \\// Distance to the edge of a box with corners of radius r: round (e = 2) or squircle (e = 4).
+    \\// Distance to the edge of a box with corners of radius r: round (e = 2) or squircle (e = 5).
     \\float box(vec2 p, vec2 b, float r, float e) {
     \\    // Never 0: n * r below must still give the distance outside a square corner (0 there
     \\    // half-painted a pixel all round square boxes).
     \\    r = max(min(r, min(b.x, b.y)), 1e-3);
     \\    vec2 q = abs(p) - b + r;
     \\    vec2 m = max(q, 0.0) / r;
-    \\    // The squircle's 4-norm: two square roots, not three pow calls (exp and log each).
+    \\    // The squircle's 5-norm: the powers by multiplying, so one pow call, not three (each is
+    \\    // an exp and a log). m >= 0, so pow is defined (a 0 base only with a positive exponent).
     \\    vec2 m2 = m * m;
-    \\    vec2 m4 = m2 * m2;
-    \\    float n = e > 3.0 ? sqrt(sqrt(m4.x + m4.y)) : length(m);
+    \\    vec2 m5 = m2 * m2 * m;
+    \\    float n = e > 3.0 ? pow(m5.x + m5.y, 0.2) : length(m);
     \\    return n * r + min(max(q.x, q.y), 0.0) - r;
     \\}
     \\void main() {
@@ -543,7 +553,7 @@ pub const Painter = struct {
     }
 
     fn exponent(corner: Corner) f32 {
-        return if (corner == .squircle) 4 else 2;
+        return if (corner == .squircle) squircle_exponent else 2;
     }
 
     /// A filled box with rounded corners.
@@ -594,7 +604,7 @@ pub const Painter = struct {
             .color = .{ 1, 1, 1, opacity * self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = uv,
-            .params = .{ radius * self.scale, @backingInt(Kind.image), 0, 4 },
+            .params = .{ radius * self.scale, @backingInt(Kind.image), 0, squircle_exponent },
         });
     }
 
@@ -607,7 +617,7 @@ pub const Painter = struct {
             .color = .{ 1, 1, 1, self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = .{ 0, 0, 1, 1 },
-            .params = .{ radius * self.scale, @backingInt(Kind.image), 1, 4 },
+            .params = .{ radius * self.scale, @backingInt(Kind.image), 1, squircle_exponent },
         });
     }
 
@@ -631,7 +641,7 @@ pub const Painter = struct {
             .color = .{ 1, 1, 1, opacity * self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = uv,
-            .params = .{ 0, @backingInt(Kind.image), 0, 4 },
+            .params = .{ 0, @backingInt(Kind.image), 0, squircle_exponent },
         });
     }
 

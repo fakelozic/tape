@@ -13,6 +13,7 @@ const load = @import("load.zig");
 const why = @import("../why.zig");
 const sys = @import("../sys.zig");
 const log = @import("../log.zig");
+const squircle_exponent = @import("gfx.zig").squircle_exponent;
 const linux = std.os.linux;
 const p = wl.p;
 const Proxy = wl.Proxy;
@@ -1139,9 +1140,10 @@ pub const Window = struct {
 /// How far in from the side the window's squircle edge is, on row `y` (from the top) of a
 /// corner of radius `r`.
 pub fn cornerInset(r: f32, y: f32) i32 {
-    // The superellipse |x|^4 + |y|^4 = r^4, from the corner's centre.
+    // The superellipse |x|^n + |y|^n = r^n, from the corner's centre: the same as the shader's.
+    const n = squircle_exponent;
     const dy = @max(0, r - y);
-    const dx = std.math.pow(f32, @max(0, std.math.pow(f32, r, 4) - std.math.pow(f32, dy, 4)), 0.25);
+    const dx = std.math.pow(f32, @max(0, std.math.pow(f32, r, n) - std.math.pow(f32, dy, n)), 1 / n);
     // A hair under: pow's rounding (25.999998 for 26) would otherwise give a 1 px step.
     return @intFromFloat(@max(0, @ceil(r - dx - 1e-3)));
 }
@@ -1149,7 +1151,8 @@ pub fn cornerInset(r: f32, y: f32) i32 {
 test "the blur's steps follow the squircle" {
     // Far down the corner, no inset; at the very top, most of the radius.
     try std.testing.expectEqual(@as(i32, 0), cornerInset(26, 26));
-    try std.testing.expect(cornerInset(26, 0.5) > 10);
+    // Top row: 26 - (26^5 - 25.5^5)^(1/5) = 9.84, so 10 px in (a circle's arc would be 21).
+    try std.testing.expectEqual(@as(i32, 10), cornerInset(26, 0.5));
     var last: i32 = 100;
     var y: f32 = 0.5;
     while (y < 26) : (y += 1) {
