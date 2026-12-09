@@ -142,6 +142,21 @@ const centred = fonts_mod.centredBaseline;
 
 pub const Reply = enum { none, redraw, close, fullscreen, move, fit };
 
+/// The keys that jump back to 00:00: Home, and 0 on the number row or the keypad (YouTube's 0).
+pub fn startsOver(sym: u32) bool {
+    const ks = @import("app.zig").keysyms;
+    return sym == ks.Home or sym == '0' or sym == ks.KP_0;
+}
+
+test "0, keypad 0 and Home start the video over" {
+    const ks = @import("app.zig").keysyms;
+    try std.testing.expect(startsOver('0'));
+    try std.testing.expect(startsOver(ks.KP_0));
+    try std.testing.expect(startsOver(ks.Home));
+    try std.testing.expect(!startsOver('1'));
+    try std.testing.expect(!startsOver(ks.End));
+}
+
 pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, subtitles, fullscreen, panel, top };
 
 pub const Hit = struct { rect: Rect, what: What };
@@ -1367,11 +1382,12 @@ pub const Player = struct {
                         if (!k.repeat) self.toggleSubtitles();
                         break :blk .redraw;
                     },
-                    ks.Home => blk: {
+                    else => blk: {
+                        if (!startsOver(sym)) return .none;
+                        // Like YouTube's 0: back to 00:00, playing or paused as it was.
                         self.seekTo(0, true);
                         break :blk .redraw;
                     },
-                    else => return .none,
                 };
                 // Only a key that did something shows the controls.
                 self.woke();

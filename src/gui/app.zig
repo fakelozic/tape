@@ -2128,6 +2128,7 @@ pub const keysyms = struct {
     pub const Page_Down: u32 = 0xff56;
     pub const Home: u32 = 0xff50;
     pub const End: u32 = 0xff57;
+    pub const KP_0: u32 = 0xffb0;
     pub const F5: u32 = 0xffc2;
     pub const F11: u32 = 0xffc8;
 
