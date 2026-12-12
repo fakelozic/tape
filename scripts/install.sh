@@ -12,6 +12,9 @@ bin=$HOME/.local/bin/tape
 entry=$data/applications/tape.desktop
 icons=$data/icons/hicolor
 icon=$icons/scalable/apps/tape.svg
+small_sizes="16 22 24 32"  # these get a simpler drawing: the panel, menus and title bars
+
+small_icon() { echo "$icons/$1x$1/apps/tape.svg"; }
 
 refresh() {
   # An existing GTK cache hides new icons until it is rebuilt.
@@ -26,6 +29,7 @@ refresh() {
 case ${1-} in
 --uninstall)
   rm -f "$bin" "$entry" "$icon"
+  for size in $small_sizes; do rm -f "$(small_icon "$size")"; done
   refresh
   echo "Removed tape. Your links, saved places, videos and logs are untouched."
   exit 0 ;;
@@ -57,6 +61,7 @@ put() {
 }
 put 755 "$built" "$bin"
 put 644 packaging/tape.svg "$icon"
+for size in $small_sizes; do put 644 packaging/tape-small.svg "$(small_icon "$size")"; done
 put 644 "$stage/tape.desktop" "$entry"
 refresh
 
