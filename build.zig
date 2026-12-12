@@ -5,16 +5,16 @@
 const std = @import("std");
 
 /// The Wayland protocols the window speaks, turned into libwayland tables at build time
-/// (tools/wlgen.zig).
+/// (tools/wlgen.zig). The files are zui's.
 const protocols = [_][]const u8{
-    "protocols/wayland.xml",
-    "protocols/xdg-shell.xml",
-    "protocols/viewporter.xml",
-    "protocols/xdg-decoration-unstable-v1.xml",
-    "protocols/fractional-scale-v1.xml",
-    "protocols/cursor-shape-v1.xml",
-    "protocols/xdg-activation-v1.xml",
-    "protocols/ext-background-effect-v1.xml",
+    "wayland",
+    "xdg-shell",
+    "viewporter",
+    "xdg-decoration-unstable-v1",
+    "fractional-scale-v1",
+    "cursor-shape-v1",
+    "xdg-activation-v1",
+    "ext-background-effect-v1",
 };
 
 pub fn build(b: *std.Build) void {
@@ -36,7 +36,8 @@ pub fn build(b: *std.Build) void {
     });
     const gen = b.addRunArtifact(wlgen);
     const generated = gen.addOutputFileArg("wayland.zig");
-    for (protocols) |xml| gen.addFileArg(b.path(xml));
+    const zui = b.dependency("zui", .{ .target = target, .optimize = optimize });
+    for (protocols) |name| gen.addFileArg(zui.path(b.fmt("protocols/{s}.xml", .{name})));
     const wayland = b.createModule(.{ .root_source_file = generated });
 
     const module = b.createModule(.{
@@ -50,6 +51,9 @@ pub fn build(b: *std.Build) void {
     });
     module.addOptions("build_options", options);
     module.addImport("wayland", wayland);
+    // zui: the OS layer (sys, spawn, signals, files, threads, libraries, the log), the
+    // keyboard (libxkbcommon, key repeat) and PNG.
+    module.addImport("zui", zui.module("zui"));
     const exe = b.addExecutable(.{ .name = "tape", .root_module = module });
     // Loaded at a random address (ASLR), with full RELRO and BIND_NOW (on by default).
     exe.pie = true;

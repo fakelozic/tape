@@ -7,13 +7,14 @@
 //! ffmpeg it may have started, together.
 
 const std = @import("std");
-const sys = @import("sys.zig");
-const spawn = @import("spawn.zig");
-const signals = @import("signals.zig");
+const env = @import("env.zig");
+const sys = @import("zui").os.sys;
+const spawn = @import("zui").os.spawn;
+const signals = @import("zui").os.signals;
 const config = @import("config.zig");
 const youtube = @import("youtube.zig");
 const progress = @import("progress.zig");
-const log = @import("log.zig");
+const log = @import("zui").os.log;
 const text_mod = @import("text.zig");
 const linux = std.os.linux;
 
@@ -349,7 +350,7 @@ const Child = struct {
         // Everything that can fail comes before the child starts: after it, nothing may.
         try sys.setNonblocking(out[0], true);
         try sys.setNonblocking(err[0], true);
-        const pid = try spawn.spawn(args[0], args, .{ .stdout = out[1], .stderr = err[1], .own_group = true, .set = &child_env });
+        const pid = try spawn.spawn(args[0], args, .{ .environ = env.environ, .stdout = out[1], .stderr = err[1], .own_group = true, .set = &child_env });
         sys.close(out[1]);
         sys.close(err[1]);
         const now = sys.monoNs();
@@ -520,7 +521,7 @@ pub fn update(arena: std.mem.Allocator, tools: *const config.Tools, home: []cons
             n = 4;
         },
         .pipx => {
-            uv_path = spawn.onPath("pipx") orelse (sys.Path.join(&.{ home, ".local/bin/pipx" }) catch return .{ .failed = "pipx wasn't found" });
+            uv_path = spawn.onPath(env.environ, "pipx") orelse (sys.Path.join(&.{ home, ".local/bin/pipx" }) catch return .{ .failed = "pipx wasn't found" });
             if (!spawn.runnable(uv_path.z())) return .{ .failed = "it was installed with pipx, but pipx wasn't found" };
             args[0..3].* = .{ uv_path.z(), "upgrade", "yt-dlp" };
             n = 3;

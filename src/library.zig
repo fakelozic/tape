@@ -5,12 +5,12 @@
 //! So a download finishing can record itself while another command runs.
 
 const std = @import("std");
-const sys = @import("sys.zig");
+const sys = @import("zui").os.sys;
 const why = @import("why.zig");
 const youtube = @import("youtube.zig");
 const links_mod = @import("links.zig");
-const private_file = @import("private_file.zig");
-const log = @import("log.zig");
+const private_file = @import("zui").os.private_file;
+const log = @import("zui").os.log;
 const order = @import("order.zig");
 const linux = std.os.linux;
 
@@ -713,7 +713,7 @@ test "one download at a time, and the list can see which" {
     try testing.expectEqualStrings("Mq7_Tz2-Lw4", downloading(folder.slice(), &buf).?);
     // flock is per open file, so a second open in this process is refused like another process.
     try testing.expectError(error.Busy, lockDownload(folder.slice(), "aqz-KE-bpKQ".*));
-    try testing.expect(std.mem.find(u8, why.last.detail(), "Mq7_Tz2-Lw4") != null);
+    try testing.expect(std.mem.find(u8, why.Why.last.detail(), "Mq7_Tz2-Lw4") != null);
     sys.close(fd);
     try testing.expect(downloading(folder.slice(), &buf) == null);
     const state = try lockState(folder.slice());

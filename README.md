@@ -55,7 +55,7 @@ Play opens the player in the same window: a frosted `‹ List` and the title at 
 bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, volume, time, the
 chapter's name, subtitles and fullscreen. The controls fade after 1.5 s, paused or not. Space pauses, ← →
 skip 5 s (a badge on that side adds up quick taps), j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, t fits the window to the
-video (no black bands; t again, or going back, restores it), 0 or Home starts over at 00:00, Esc goes back. It says
+video (trims the black bands, at whatever size you dragged it to; t again, or going back, restores that size), 0 or Home starts over at 00:00, Esc goes back. It says
 where it carries on from, with Start over. At the end the video moves to Watched (with Undo)
 and the list comes back. The volume is remembered from one video, and one day, to the next.
 
@@ -102,6 +102,8 @@ N is the number `tape list` shows, or a link, or a video id.
 
 - Linux.
 - [Zig](https://ziglang.org) 0.17.1 to build.
+- Zig fetches the pinned version of [zui](https://github.com/fakelozic/zui) on the first build.
+  Tape shares this UI toolkit with lull.
 - yt-dlp, recent (YouTube changes often): `uv tool install 'yt-dlp[default]'`. tape looks for it
   in `$TAPE_YTDLP`, then `~/.local/bin/yt-dlp`, then `PATH`.
 - Node.js, which yt-dlp uses for YouTube's JavaScript check: `$TAPE_NODE`, `PATH`, or mise's
@@ -129,16 +131,25 @@ scripts/install.sh                   # build, then install for this user (--unin
 The window tests (`tests/window/`) run `tape window` in a sandbox (bubblewrap) with its own
 headless Mutter, D-Bus and PipeWire, so nothing shows on your screen and nothing reaches your
 files. They click and type through Mutter's remote-desktop interface and check what is drawn:
-the list (74 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
-grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in
-their buttons) and the player (51 checks, on a generated 30-second clip with chapters, a sponsor
-part and subtitles: resume, seek, pause, volume kept across videos and restarts, subtitles,
-fullscreen, the end moving it to Watched, closing while playing, centred pills).
+the list (106 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
+grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in their
+buttons), the keyboard on a Russian layout (8 checks: shortcuts by the key's Latin letter, typing,
+key repeat) and the player (68 checks, on a generated 30-second clip with chapters, a sponsor part
+and subtitles: resume, seek, pause, volume kept across videos and restarts, subtitles, fullscreen,
+t after a drag, the end moving it to Watched, closing while playing, centred pills). Then the
+buttons of both (29 checks, run on KWin too when it and a GPU are there): the light fading in and
+out, a held button showing it is held, dragging off one and back on, letting go somewhere else, Tab
+and Escape, and no frames drawn once nothing moves. tape paints its buttons itself, but how they
+react, their shades and their timing are zui's (`src/gui/controls.zig`). Last, on KWin only, t (80
+checks): real drags of the window's edges after it, wide, portrait and sideways-filmed videos, the
+smallest window, fullscreen, maximized, snapped, other scales, and the size the list gets back.
 
 Some checks need the GPU, so they are run by hand
 (`TAPE_GPU=1 TAPE_MEDIA=~/Videos/tape scripts/window-sandbox.sh OUT /usr/bin/python3 ...`):
 `tests/window/kwin_blur.py` (with `TAPE_COMPOSITOR=kwin`: a headless KWin, checking the frosted
 glass is blurred right to the window's edges and not outside its rounded corners),
+`tests/window/buttons_pace.py` counts the frames and CPU a button's fade costs (`TAPE_HZ=144`: the
+private Mutter's refresh rate; a headless KWin is always 60 Hz),
 `tests/window/measure.py VIDEO_ID` measures CPU and memory (`SMAPS=1`: where, mapping by
 mapping), `tests/window/stress.py VIDEO_ID` puts 2000 videos in the list, plays the video 30 times,
 hammers the player's keys and edits the list from outside meanwhile (about 15 minutes),

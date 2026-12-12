@@ -8,11 +8,11 @@
 //!     ]
 
 const std = @import("std");
-const sys = @import("sys.zig");
+const sys = @import("zui").os.sys;
 const why = @import("why.zig");
 const jsonc = @import("jsonc.zig");
 const youtube = @import("youtube.zig");
-const private_file = @import("private_file.zig");
+const private_file = @import("zui").os.private_file;
 
 /// A links file is a few KB; this is thousands of links.
 pub const most_bytes = 1024 * 1024;
@@ -523,10 +523,10 @@ test "a broken file says where" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectError(error.Links, parsed(&arena, "[\n  \"a\"\n  \"b\"\n]"));
-    try testing.expect(std.mem.startsWith(u8, why.last.detail(), "line 3, column 3"));
+    try testing.expect(std.mem.startsWith(u8, why.Why.last.detail(), "line 3, column 3"));
     try testing.expectError(error.Links, parsed(&arena, "{ \"url\": \"a\" }"));
     try testing.expectError(error.Links, parsed(&arena, "[\"a\", /* never closed\n]"));
-    try testing.expectEqualStrings("line 1: a /* comment is never closed with */", why.last.detail());
+    try testing.expectEqualStrings("line 1: a /* comment is never closed with */", why.Why.last.detail());
     try testing.expectError(error.Links, parsed(&arena, "[\"a\"] [\"b\"]"));
     try testing.expectError(error.Links, parsed(&arena, "[\"a\""));
     // Empty is an empty list, not an error.

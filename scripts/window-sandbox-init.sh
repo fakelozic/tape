@@ -14,6 +14,9 @@ case $TAPE_SCREEN in
   [0-9]*x[0-9]*) ;;
   *) echo "TAPE_SCREEN must be WIDTHxHEIGHT, not $TAPE_SCREEN" >&2; exit 2 ;;
 esac
+case ${TAPE_HZ:-60} in
+  *[!0-9]*) echo "TAPE_HZ must be a number, not $TAPE_HZ" >&2; exit 2 ;;
+esac
 # No service folders, so this bus can't start portals or anything else.
 cat > /tmp/bus.conf <<'CONF'
 <busconfig>
@@ -36,13 +39,20 @@ sleep 1
 wireplumber -p policy > /out/wireplumber.log 2>&1 &
 sleep 1
 pipewire-pulse > /out/pipewire-pulse.log 2>&1 &
+if [ -n "${TAPE_LAYOUT:-}" ]; then
+  # Mutter asks the locale service on the system bus, so the private bus plays that part too.
+  export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
+  /usr/bin/python3 /tape/tests/window/fake_locale1.py > /out/locale1.log 2>&1 &
+  sleep 1
+fi
 if [ "$TAPE_COMPOSITOR" = kwin ]; then
-  # KWin's blur, for checking the frosted glass. Its screenshot service answers anyone here.
-  export KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1
+  # KWin's blur, for checking the frosted glass. Its screenshot service answers anyone here, and
+  # anyone may be its mouse and keyboard (tests/window/kwin_desk.py): this KWin is nobody's desktop.
+  export KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1 KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
   kwin_wayland --virtual --socket tape-mutter --width "${TAPE_SCREEN%x*}" --height "${TAPE_SCREEN#*x}" \
     --no-lockscreen --no-global-shortcuts --no-kactivities > /out/kwin.log 2>&1 &
 else
-  mutter --headless --wayland --no-x11 --wayland-display tape-mutter --virtual-monitor "$TAPE_SCREEN" > /out/mutter.log 2>&1 &
+  mutter --headless --wayland --no-x11 --wayland-display tape-mutter --virtual-monitor "$TAPE_SCREEN${TAPE_HZ:+@$TAPE_HZ}" > /out/mutter.log 2>&1 &
 fi
 tries=0
 until [ -S "$XDG_RUNTIME_DIR/tape-mutter" ]; do

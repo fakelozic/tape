@@ -2,10 +2,11 @@
 //! Step 1 is the core as commands (cli.zig); the window comes in step 2.
 
 const std = @import("std");
-const sys = @import("sys.zig");
+const env = @import("env.zig");
+const sys = @import("zui").os.sys;
 const why = @import("why.zig");
-const log = @import("log.zig");
-const signals = @import("signals.zig");
+const log = @import("zui").os.log;
+const signals = @import("zui").os.signals;
 const config = @import("config.zig");
 const text = @import("text.zig");
 const cli = @import("cli.zig");
@@ -33,7 +34,8 @@ pub const panic = std.debug.FullPanic(struct {
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     keepStandardFds();
-    sys.environ = init.environ.block.slice;
+    env.environ = .of(init.environ);
+    log.setApp("tape");
     signals.ignorePipe();
     // Before anything else, so a Ctrl-C can't land half-way through writing a file: it becomes
     // something to read, and only the waits for yt-dlp look at it.
@@ -61,7 +63,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (config.Paths.fromEnv()) |paths| {
         var run_buf: [16]u8 = undefined;
-        log.start(.cli, log.newRun(&run_buf), paths.logs.slice(), paths.home.slice());
+        log.start(.{ .app = "tape", .process = "cli", .run = log.newRun(&run_buf), .folder = paths.logs.slice(), .home = paths.home.slice() });
         log.notef("app.start", "tape command={s}", .{@tagName(command)});
     } else |_| {}
 
@@ -78,12 +80,12 @@ fn window(stop: sys.fd_t) u8 {
     const app = @import("gui/app.zig");
     if (config.Paths.fromEnv()) |paths| {
         var run_buf: [16]u8 = undefined;
-        log.start(.window, log.newRun(&run_buf), paths.logs.slice(), paths.home.slice());
+        log.start(.{ .app = "tape", .process = "window", .run = log.newRun(&run_buf), .folder = paths.logs.slice(), .home = paths.home.slice() });
         log.note("app.start", "tape window");
     } else |_| {}
     const only_nvidia = @import("gui/egl.zig").preferNvidia();
     const code = app.run(std.heap.c_allocator, stop) catch |e| {
-        if (only_nvidia and why.last.kind == .library) return againWithAllVendors(e);
+        if (only_nvidia and why.Why.last.kind == .library) return againWithAllVendors(e);
         return fail(e);
     };
     log.notef("app.end", "code={d}", .{code});
@@ -94,18 +96,18 @@ fn window(stop: sys.fd_t) u8 {
 /// `tape window` again, as a new program in this process, with every EGL vendor (see
 /// egl.preferNvidia): glvnd reads its choice once, when it starts.
 fn againWithAllVendors(e: why.Error) u8 {
-    log.warnf("egl.fallback", "NVIDIA's EGL alone didn't work ({f}); starting again with every vendor", .{&why.last});
+    log.warnf("egl.fallback", "NVIDIA's EGL alone didn't work ({f}); starting again with every vendor", .{&why.Why.last});
     log.flush();
-    var env: [512:null]?[*:0]const u8 = @splat(null);
+    var vars: [512:null]?[*:0]const u8 = @splat(null);
     var n: usize = 0;
-    for (sys.environ) |maybe| {
-        if (n == env.len - 1) break;
-        env[n] = maybe orelse continue;
+    for (env.environ.block) |maybe| {
+        if (n == vars.len - 1) break;
+        vars[n] = maybe orelse continue;
         n += 1;
     }
-    env[n] = "TAPE_EGL_ALL=1";
+    vars[n] = "TAPE_EGL_ALL=1";
     const argv = [_:null]?[*:0]const u8{ "tape", "window" };
-    _ = std.os.linux.execve("/proc/self/exe", &argv, &env);
+    _ = std.os.linux.execve("/proc/self/exe", &argv, &vars);
     return fail(e);
 }
 
@@ -133,10 +135,10 @@ fn preview(args: []const []const u8) u8 {
 
 fn fail(e: why.Error) u8 {
     var buf: [600]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "tape: {f}\n", .{&why.last}) catch "tape: failed\n";
+    const line = std.fmt.bufPrint(&buf, "tape: {f}\n", .{&why.Why.last}) catch "tape: failed\n";
     sys.writeAll(2, line) catch {};
     // Before logging starts (a usage error) the line above says it all; don't echo it twice.
-    if (log.started()) log.errf("app.failed", "{f}", .{&why.last});
+    if (log.started()) log.errf("app.failed", "{f}", .{&why.Why.last});
     log.flush();
     return if (e == error.Usage) 2 else 1;
 }
@@ -155,22 +157,14 @@ test {
     _ = @import("order.zig");
     _ = @import("fuzzy.zig");
     _ = @import("model.zig");
-    _ = @import("sys.zig");
-    _ = @import("sync.zig");
-    _ = @import("private_file.zig");
-    _ = @import("spawn.zig");
     _ = @import("scope.zig");
-    _ = @import("signals.zig");
-    _ = @import("log.zig");
-    _ = @import("log/record.zig");
-    _ = @import("log/files.zig");
-    _ = @import("log/limit.zig");
     _ = @import("gui/atlas.zig");
     _ = @import("gui/gfx.zig");
     _ = @import("gui/thumbs.zig");
     _ = @import("gui/window.zig");
     _ = @import("gui/fonts.zig");
     _ = @import("gui/icons.zig");
-    _ = @import("gui/png.zig");
     _ = @import("gui/player.zig");
+    _ = @import("gui/controls.zig");
+    _ = @import("gui/fit.zig");
 }

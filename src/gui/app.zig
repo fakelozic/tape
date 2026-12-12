@@ -6,11 +6,12 @@
 //! `tape add` in a terminal shows up here, and the other way round.
 
 const std = @import("std");
-const sys = @import("../sys.zig");
+const env = @import("../env.zig");
+const sys = @import("zui").os.sys;
 const why = @import("../why.zig");
-const log = @import("../log.zig");
-const sync = @import("../sync.zig");
-const spawn = @import("../spawn.zig");
+const log = @import("zui").os.log;
+const sync = @import("zui").os.sync;
+const spawn = @import("zui").os.spawn;
 const scope = @import("../scope.zig");
 const config = @import("../config.zig");
 const model = @import("../model.zig");
@@ -21,8 +22,8 @@ const ytdlp = @import("../ytdlp.zig");
 const fuzzy = @import("../fuzzy.zig");
 const progress = @import("../progress.zig");
 const order = @import("../order.zig");
-const private_file = @import("../private_file.zig");
-const signals = @import("../signals.zig");
+const private_file = @import("zui").os.private_file;
+const signals = @import("zui").os.signals;
 const text_mod = @import("../text.zig");
 const window_mod = @import("window.zig");
 const gfx = @import("gfx.zig");
@@ -30,6 +31,7 @@ const fonts_mod = @import("fonts.zig");
 const ui_mod = @import("ui.zig");
 const thumbs = @import("thumbs.zig");
 const player_mod = @import("player.zig");
+const Fit = @import("fit.zig");
 const linux = std.os.linux;
 
 const Id = youtube.Id;
@@ -206,11 +208,8 @@ pub const App = struct {
     frame_arena: std.heap.ArenaAllocator,
     player: ?*player_mod.Player = null,
     playing_id: ?Id = null,
-    /// The window's size before T fitted it to the video: T again, or closing the video, goes
-    /// back to it.
-    fit_from: ?[2]i32 = null,
-    /// The video closed while fullscreen: `fit_from` waits for the window to float again.
-    fit_back_pending: bool = false,
+    /// T's fit of the window to the video, and the way back from it.
+    fit: Fit = .{},
     /// Subtitles stay on from one video to the next, once turned on.
     subs_on: bool = false,
     /// When the place in the playing video was last written down, and what was written (or
@@ -268,7 +267,7 @@ pub const App = struct {
     }
 
     fn sayError(self: *App) void {
-        self.say("{f}", .{&why.last}, null);
+        self.say("{f}", .{&why.Why.last}, null);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -288,7 +287,7 @@ pub const App = struct {
             next.deinit();
             // Not known what is on disk now: the next change reported reloads.
             self.seen = .{};
-            const words = std.fmt.allocPrint(self.arena.allocator(), "{f}", .{&why.last}) catch "Can't read the list.";
+            const words = std.fmt.allocPrint(self.arena.allocator(), "{f}", .{&why.Why.last}) catch "Can't read the list.";
             log.warnf("window.refresh_failed", "{s}", .{words});
             // Keep showing what there was; say what is wrong.
             self.problem = words;
@@ -357,7 +356,7 @@ pub const App = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const tools = config.Tools.find(self.paths.home.slice()) catch {
-            log.warnf("window.no_ytdlp", "{f}", .{&why.last});
+            log.warnf("window.no_ytdlp", "{f}", .{&why.Why.last});
             return;
         };
         const Sink = struct {
@@ -397,7 +396,7 @@ pub const App = struct {
                 var scratch = std.heap.ArenaAllocator.init(sink.app.gpa);
                 defer scratch.deinit();
                 _ = model.recordDetails(scratch.allocator(), &sink.app.paths, sink.got_ids.items, sink.got_details.items) catch {
-                    log.warnf("window.details_record_failed", "{f}", .{&why.last});
+                    log.warnf("window.details_record_failed", "{f}", .{&why.Why.last});
                     return;
                 };
                 sink.app.post(.reload);
@@ -558,17 +557,17 @@ pub const App = struct {
         const paths = &self.paths;
 
         const lock = library.lockDownload(paths.state.slice(), id) catch {
-            end.set("{f}", .{&why.last});
+            end.set("{f}", .{&why.Why.last});
             return;
         };
         defer sys.close(lock);
         const tools = config.Tools.find(paths.home.slice()) catch {
-            end.set("{f}", .{&why.last});
+            end.set("{f}", .{&why.Why.last});
             return;
         };
         // Details first, if they are missing or had a problem: the size, and whether it can be had.
         var lib = library.Library.load(arena, paths.stateFile().slice()) catch {
-            end.set("{f}", .{&why.last});
+            end.set("{f}", .{&why.Why.last});
             return;
         };
         var v = (lib.find(&id) orelse {
@@ -597,7 +596,7 @@ pub const App = struct {
             };
             const one = [_]?ytdlp.Fetched{sink.got_one};
             lib = model.recordDetails(arena, paths, &.{id}, &one) catch {
-                end.set("{f}", .{&why.last});
+                end.set("{f}", .{&why.Why.last});
                 return;
             };
             self.post(.reload);
@@ -639,7 +638,7 @@ pub const App = struct {
             return;
         };
         const recorded = model.recordDownload(arena, paths, id, outcome, limit != null) catch {
-            end.set("{f}", .{&why.last});
+            end.set("{f}", .{&why.Why.last});
             return;
         };
         var a: [24]u8 = undefined;
@@ -1079,11 +1078,11 @@ pub const App = struct {
 
     /// Opens a folder, file or link the way the desktop does.
     fn open(self: *App, target: []const u8) void {
-        const opener = spawn.onPath("xdg-open") orelse return self.say("xdg-open isn't installed.", .{}, null);
+        const opener = spawn.onPath(env.environ, "xdg-open") orelse return self.say("xdg-open isn't installed.", .{}, null);
         var buf: [4200]u8 = undefined;
         const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{target}, 0) catch return;
         const argv = [_][*:0]const u8{ opener.z(), z.ptr };
-        const pid = spawn.spawn(opener.z(), &argv, .{ .own_session = true }) catch return self.say("Couldn't open it.", .{}, null);
+        const pid = spawn.spawn(opener.z(), &argv, .{ .environ = env.environ, .own_session = true }) catch return self.say("Couldn't open it.", .{}, null);
         self.children.append(self.gpa, pid) catch {};
     }
 
@@ -1139,7 +1138,7 @@ pub const App = struct {
             return;
         }
         self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on, self.view.?.lib.volume) catch {
-            self.say("{f}", .{&why.last}, null);
+            self.say("{f}", .{&why.Why.last}, null);
             return;
         };
         self.playing_id = id;
@@ -1149,35 +1148,25 @@ pub const App = struct {
         // The video covers the window: no blur behind it, and nothing under it drawn.
         self.window.setOpaque(true);
         _ = self.ui.leave();
+        self.ui.controls.reset();
         self.window.setAppCursor(.default);
         self.dirty = true;
     }
 
     /// T: the window takes the video's shape (no black bands), only ever getting smaller, so
-    /// it stays on the screen. T again goes back.
+    /// it stays on the screen. T again goes back, unless the window was resized since.
     fn fitToVideo(self: *App, p: *player_mod.Player) void {
         const win = self.window;
         // Fullscreen, maximized or snapped, the desktop decides the size: T does nothing (and
         // the size to go back to is kept for when it floats again).
         if (!win.floating()) return;
-        if (self.fit_from) |size| {
-            self.fit_from = null;
-            self.fit_back_pending = false;
-            _ = win.setSize(size[0], size[1]);
-            return;
-        }
-        const v = p.videoSize() orelse return;
+        const v = p.videoSize();
         const w = win.width;
         const h = win.height;
-        // Full width, if that is no taller than now; else full height.
-        const tall: i32 = @intCast(@divTrunc(@as(i64, w) * v[1] + @divTrunc(v[0], 2), v[0]));
-        const size: [2]i32 = if (tall <= h) .{ w, tall } else .{ @intCast(@divTrunc(@as(i64, h) * v[0] + @divTrunc(v[1], 2), v[1])), h };
-        if (size[0] == w and size[1] == h) return;
-        if (win.setSize(size[0], size[1])) {
-            self.fit_from = .{ w, h };
-            self.fit_back_pending = false;
-            log.eventf("window.fit", "{d}x{d} -> {d}x{d} video={d}x{d}", .{ w, h, win.width, win.height, v[0], v[1] });
-        }
+        const size = self.fit.toggle(.{ w, h }, v, .{ window_mod.min_width, window_mod.min_height }) orelse return;
+        if (self.fit.made == null) return self.fitBack(size);
+        log.eventf("window.fit", "{d}x{d} -> {d}x{d} video={d}x{d}", .{ w, h, size[0], size[1], v.?[0], v.?[1] });
+        _ = win.setSize(size[0], size[1]);
     }
 
     /// The player closed: remember where it stopped, and if it reached the end, move the video
@@ -1198,15 +1187,10 @@ pub const App = struct {
         // Closing down (or the compositor is gone): record the place, ask nothing of the window.
         const live = self.running and !self.window.broken;
         if (live) {
-            if (self.window.states.fullscreen) {
-                self.window.setFullscreen(false);
-                // T's size before the video comes back once the window floats again.
-                self.fit_back_pending = self.fit_from != null;
-            } else if (self.fit_from) |size| {
-                _ = self.window.setSize(size[0], size[1]);
-            }
+            if (self.window.states.fullscreen) self.window.setFullscreen(false);
+            // The size from before T comes back now, or once the window floats again.
+            self.fitBack(self.fit.closed(.{ self.window.width, self.window.height }, self.window.floating()));
         }
-        if (!self.fit_back_pending) self.fit_from = null;
         const Change = struct {
             position: f64,
             finished: bool,
@@ -1236,15 +1220,10 @@ pub const App = struct {
         self.refresh();
     }
 
-    /// After a resize: the window floats again after the video closed fullscreen, so the size
-    /// it had before T comes back now.
-    fn fitBack(self: *App) void {
-        if (!self.fit_back_pending or !self.window.floating()) return;
-        self.fit_back_pending = false;
-        const size = self.fit_from orelse return;
-        self.fit_from = null;
-        // T fits again in a new video: that fit is the one to undo, not this.
-        if (self.player != null) return;
+    /// Back to the size from before T, if the fit says so.
+    fn fitBack(self: *App, to: ?Fit.Size) void {
+        const size = to orelse return;
+        log.eventf("window.fit_back", "{d}x{d} -> {d}x{d}", .{ self.window.width, self.window.height, size[0], size[1] });
         _ = self.window.setSize(size[0], size[1]);
     }
 
@@ -1546,7 +1525,10 @@ pub const App = struct {
         } else {
             ui_mod.Ui.drawWindow(&self.painter, w, h, self.window.floating(), self.window.blur_available);
             const s = self.screen(arena);
+            const hand = self.ui.hand;
             self.ui.draw(&self.painter, &s, w, h, now);
+            // Something else came under a pointer that stayed still.
+            if (self.ui.hand != hand) self.window.setAppCursor(if (self.ui.hand) .pointer else .default);
             if (hits_file) |path| self.dumpHits(arena, path);
         }
         self.fonts.upload(&self.renderer);
@@ -1596,12 +1578,12 @@ pub const App = struct {
         };
         // Ctrl+Q and Ctrl+W close the window from anywhere, the player too (Caps Lock or not).
         if (input == .key and input.key.pressed and input.key.ctrl and
-            (keysyms.lower(input.key.sym) == 'q' or keysyms.lower(input.key.sym) == 'w'))
+            (input.key.shortcut == 'q' or input.key.shortcut == 'w'))
         {
             self.running = false;
             return;
         }
-        if (input == .resized) self.fitBack();
+        if (input == .resized) self.fitBack(self.fit.resized(.{ self.window.width, self.window.height }, self.window.floating()));
         if (self.player) |p| {
             switch (p.handle(input, self.window)) {
                 .none => {},
@@ -1652,8 +1634,8 @@ pub const App = struct {
     fn key(self: *App, k: window_mod.Key) void {
         const xk = keysyms;
         self.dirty = true;
-        // Letters as lowercase: Caps Lock mustn't turn the shortcuts off.
-        const sym = xk.lower(k.sym);
+        // The key's own letter: neither Caps Lock nor another layout turns the shortcuts off.
+        const sym = k.shortcut;
         if (k.ctrl and sym == 'f') return self.openSearch();
         if (self.search_open and !k.alt) {
             const text = self.search_buf[0..self.search_len];
@@ -1667,12 +1649,11 @@ pub const App = struct {
                 }
                 return self.setSearch(text[0..n]);
             }
-            if (!k.ctrl and k.char != 0) {
-                var buf: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(k.char, &buf) catch return;
-                if (self.search_len + len > self.search_buf.len) return;
-                @memcpy(self.search_buf[self.search_len..][0..len], buf[0..len]);
-                return self.setSearch(self.search_buf[0 .. self.search_len + len]);
+            const typed = k.text();
+            if (!k.ctrl and typed.len > 0) {
+                if (self.search_len + typed.len > self.search_buf.len) return;
+                @memcpy(self.search_buf[self.search_len..][0..typed.len], typed);
+                return self.setSearch(self.search_buf[0 .. self.search_len + typed.len]);
             }
         } else if (!k.ctrl and !k.alt and k.sym == '/') return self.openSearch();
         if (k.ctrl and sym == 'v') {
@@ -2131,11 +2112,6 @@ pub const keysyms = struct {
     pub const KP_0: u32 = 0xffb0;
     pub const F5: u32 = 0xffc2;
     pub const F11: u32 = 0xffc8;
-
-    /// A letter's lowercase keysym: Caps Lock (or Shift) turns k into K, the same shortcut.
-    pub fn lower(sym: u32) u32 {
-        return if (sym >= 'A' and sym <= 'Z') sym + ('a' - 'A') else sym;
-    }
 };
 
 test "a search's rows are kept for the same view, tab and words only" {
@@ -2181,17 +2157,10 @@ test "a paused video's place isn't written again" {
     try t.expect(placeMoved(42, 80, std.math.nan(f64), 80));
 }
 
-test "shortcuts work with Caps Lock on" {
-    try std.testing.expectEqual(@as(u32, 'q'), keysyms.lower('Q'));
-    try std.testing.expectEqual(@as(u32, 'q'), keysyms.lower('q'));
-    try std.testing.expectEqual(keysyms.Escape, keysyms.lower(keysyms.Escape));
-    try std.testing.expectEqual(@as(u32, '/'), keysyms.lower('/'));
-}
-
 /// Opens the window and runs until it closes. Returns the exit code.
 pub fn run(gpa: std.mem.Allocator, stop_signal: sys.fd_t) why.Error!u8 {
     const paths = try config.Paths.fromEnv();
-    hits_file = sys.getenv("TAPE_HITS");
+    hits_file = env.get("TAPE_HITS");
     // One window at a time: a second would download the same things.
     sys.makePath(paths.state.slice(), 0o700) catch {};
     const lock_path = sys.Path.join(&.{ paths.state.slice(), "window.lock" }) catch return why.fail(.state, "the path is too long", .{});

@@ -8,9 +8,9 @@
 const std = @import("std");
 const gl = @import("gl.zig");
 const why = @import("../why.zig");
-const sys = @import("../sys.zig");
-const log = @import("../log.zig");
-const private_file = @import("../private_file.zig");
+const sys = @import("zui").os.sys;
+const log = @import("zui").os.log;
+const private_file = @import("zui").os.private_file;
 
 pub const Color = struct {
     r: f32,

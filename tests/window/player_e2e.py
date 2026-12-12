@@ -281,7 +281,81 @@ desk.save_png(d.shot(), f"{OUT}/13-fitted.png")
 wake_controls()
 d.key(20)
 check("T again puts the size back", wait_for(lambda: bottom() == tall, 3), (tall, bottom()))
+
+
+def sizes(fit):
+    """A window.fit line's two sizes."""
+    return [tuple(int(n) for n in s.split(" video=")[0].split("x")) for s in fit.split(" -> ")]
+
+
+def backs():
+    return [e["detail"] for e in world.log_events() if e["event"] == "window.fit_back"]
+
+
+def drag_corner(size, dx, dy):
+    """Drags the bottom-right corner of the window, now `size`: its top left stays."""
+    ox, oy = (desk.SCREEN_W - W) // 2, (desk.SCREEN_H - H) // 2
+    x, y = ox + size[0] + 4, oy + size[1] + 4
+    d.move(x, y)
+    time.sleep(0.1)
+    d.button(True)
+    time.sleep(0.2)
+    for i in range(1, 11):
+        d.move(x + dx * i / 10, y + dy * i / 10)
+        time.sleep(0.03)
+    d.button(False)
+    time.sleep(0.5)
+
+
+# --- Dragged since T: T fits the picture in the size it was dragged to, not the one from before
+# (tests/window/fit_e2e.py has the rest, on KWin).
+d.key(57)  # paused, or the clip would end meanwhile
+wait_for(lambda: player()["paused"], 2)
+seen = len(fits())
+d.key(20)
+wait_for(lambda: len(fits()) == seen + 1, 3)
+fitted = sizes(fits()[-1])[1]
+drag_corner(fitted, 140, 250)
+d.key(20)
+check("dragged bigger after T, T fits that size", wait_for(lambda: len(fits()) == seen + 2, 3)
+      and sizes(fits()[-1]) == [(fitted[0] + 140, fitted[1] + 250), (1000, 563)], fits()[-1])
+
+
+def panel_width():
+    """The controls' panel: as wide as the window, less its margins."""
+    d.move(690, 420)
+    d.move(700, 425)
+    return wait_for(lambda: find("player_panel"), 3)["w"]
+
+
+def press(*keys):
+    for k in keys:
+        d.key(k, True)
+        time.sleep(0.03)
+    for k in reversed(keys):
+        d.key(k, False)
+    time.sleep(1)
+
+
+for name, on, off in (("fullscreen", (33,), (33,)), ("maximized", (125, 103), (125, 108))):  # f; Super+Up, Super+Down
+    narrow = panel_width()
+    press(*on)
+    big = panel_width()
+    press(*off)
+    check(f"{name} and back", big == narrow + desk.SCREEN_W - 1000 and panel_width() == narrow, (narrow, big, panel_width()))
+    before = len(backs())
+    d.key(20)
+    back = wait_for(lambda: backs()[before:], 3)
+    check("…T again goes to the dragged size still", back == ["1000x563 -> 1000x734"], back)
+    d.key(20)
+    time.sleep(0.5)
+d.key(20)
+time.sleep(0.5)
+drag_corner((1000, 734), W - 1000, H - 734)
 wake_controls()
+check("dragged back to the size it had", wait_for(lambda: bottom() == tall, 3), (tall, bottom()))
+d.key(57)
+wait_for(lambda: not player()["paused"], 2)
 d.key(20)
 check("fitted again", wait_for(lambda: (bottom() or tall) < tall - 100, 3))
 

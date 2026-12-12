@@ -7,12 +7,13 @@
 //! resizes.
 
 const std = @import("std");
+const zui = @import("zui");
 const wl = @import("wl.zig");
 const egl = @import("egl.zig");
 const load = @import("load.zig");
 const why = @import("../why.zig");
-const sys = @import("../sys.zig");
-const log = @import("../log.zig");
+const sys = @import("zui").os.sys;
+const log = @import("zui").os.log;
 const squircle_exponent = @import("gfx.zig").squircle_exponent;
 const linux = std.os.linux;
 const p = wl.p;
@@ -48,8 +49,35 @@ pub const Key = struct {
     ctrl: bool,
     shift: bool,
     alt: bool,
-    /// The character it types (0 if none), for typing into a field.
-    char: u21 = 0,
+    /// What a shortcut knows the key by: its Latin letter, in lower case, in this layout or
+    /// another of the person's (with Russian and US layouts, the key that types "а" is `'f'`,
+    /// see `zui.input.xkb.Xkb.label`); with no Latin layout at all, the letter at its position on
+    /// a US keyboard; `sym` for any other key.
+    shortcut: u32,
+    text_buf: [zui.input.xkb.max_text]u8 = undefined,
+    text_len: u8 = 0,
+
+    /// Evdev key `code` as `x`'s keymap and state have it now.
+    fn of(x: *const zui.input.xkb.Xkb, mods: zui.input.keys.Mods, code: u32, pressed: bool) Key {
+        const sym = x.sym(code);
+        const label = x.label(code, sym);
+        var key: Key = .{
+            .sym = sym,
+            .shortcut = if (label != 0) label else zui.input.keys.Key.from(code).letter() orelse sym,
+            .pressed = pressed,
+            .ctrl = mods.ctrl,
+            .shift = mods.shift,
+            .alt = mods.alt,
+        };
+        if (pressed) key.text_len = @intCast(x.text(code, &key.text_buf).len);
+        return key;
+    }
+
+    /// What it types (UTF-8, nothing for a key that types nothing), for typing into a field.
+    /// Check `ctrl` first: with Ctrl held, xkbcommon still gives a Russian letter.
+    pub fn text(k: *const Key) []const u8 {
+        return k.text_buf[0..k.text_len];
+    }
 };
 
 pub const button_left: u32 = 0x110;
@@ -72,29 +100,6 @@ pub const Cursor = enum(u32) {
     w_resize = 25,
     hidden = 0,
 };
-
-// ---------------------------------------------------------------------------------------------
-// xkbcommon.
-
-const XkbContext = opaque {};
-const XkbKeymap = opaque {};
-const XkbState = opaque {};
-
-const XkbApi = struct {
-    xkb_context_new: *const fn (flags: c_int) callconv(.c) ?*XkbContext,
-    xkb_keymap_new_from_string: *const fn (ctx: *XkbContext, s: [*:0]const u8, format: c_int, flags: c_int) callconv(.c) ?*XkbKeymap,
-    xkb_keymap_unref: *const fn (k: *XkbKeymap) callconv(.c) void,
-    xkb_keymap_key_repeats: *const fn (k: *XkbKeymap, key: u32) callconv(.c) c_int,
-    xkb_state_new: *const fn (k: *XkbKeymap) callconv(.c) ?*XkbState,
-    xkb_state_unref: *const fn (s: *XkbState) callconv(.c) void,
-    xkb_state_update_mask: *const fn (s: *XkbState, depressed: u32, latched: u32, locked: u32, dg: u32, lg: u32, group: u32) callconv(.c) c_int,
-    xkb_state_key_get_one_sym: *const fn (s: *XkbState, key: u32) callconv(.c) u32,
-    xkb_state_mod_name_is_active: *const fn (s: *XkbState, name: [*:0]const u8, kind: c_int) callconv(.c) c_int,
-    xkb_keysym_to_utf32: *const fn (sym: u32) callconv(.c) u32,
-};
-
-const Xkb = load.Library(XkbApi, "libxkbcommon.so.0");
-const mods_effective: c_int = 8;
 
 // ---------------------------------------------------------------------------------------------
 
@@ -196,15 +201,11 @@ pub const Window = struct {
     resizing_press: bool = false,
 
     // Keyboard.
-    xkb: ?*const XkbApi = null,
-    xkb_context: ?*XkbContext = null,
-    keymap: ?*XkbKeymap = null,
-    xkb_state: ?*XkbState = null,
+    /// Null without libxkbcommon: no keys then.
+    xkb: ?zui.input.xkb.Xkb = null,
+    mods: zui.input.keys.Mods = .{},
     focused: bool = false,
-    repeat_rate: i32 = 25,
-    repeat_delay: i32 = 400,
-    /// The key held down that repeats, and when it next does (monotonic ns).
-    repeat_key: ?struct { code: u32, event: Key, next: u64 } = null,
+    repeat: zui.input.repeat.Repeat = .{ .delay_ms = 400 },
 
     // Clipboard.
     offers: std.ArrayList(*Offer) = .empty,
@@ -240,8 +241,10 @@ pub const Window = struct {
         const compositor = self.compositor orelse return why.fail(.library, "the compositor has no wl_compositor", .{});
         const wm_base = self.wm_base orelse return why.fail(.library, "the compositor has no xdg_wm_base (not a desktop?)", .{});
         self.wl_egl = try egl.WlEgl.get();
-        self.xkb = Xkb.get() catch null;
-        if (self.xkb) |x| self.xkb_context = x.xkb_context_new(0);
+        var no_keys: [256]u8 = undefined;
+        if (zui.input.xkb.load(&no_keys)) |api| {
+            self.xkb = .{ .api = api };
+        } else log.warn("keyboard.none", std.mem.sliceTo(&no_keys, 0));
 
         self.surface = p.wl_compositor.create_surface(c, compositor) catch return why.fail(.library, "out of memory", .{});
         errdefer p.wl_surface.destroy(c, self.surface);
@@ -332,10 +335,7 @@ pub const Window = struct {
         self.events.deinit(self.gpa);
         self.text_buf.deinit(self.gpa);
         self.incoming.deinit(self.gpa);
-        if (self.xkb) |x| {
-            if (self.xkb_state) |s| x.xkb_state_unref(s);
-            if (self.keymap) |k| x.xkb_keymap_unref(k);
-        }
+        if (self.xkb) |*x| x.deinit();
         self.gpa.destroy(self);
     }
 
@@ -659,17 +659,17 @@ pub const Window = struct {
 
     /// When a held key next repeats, or null.
     pub fn repeatDeadline(self: *const Window) ?u64 {
-        return if (self.repeat_key) |r| r.next else null;
+        return self.repeat.deadline();
     }
 
+    /// Repeats the held key if it is due at `now`, as the modifiers are now: a Shift pressed
+    /// meanwhile turns "a" into "A".
     pub fn repeatNow(self: *Window, now: u64) void {
-        const r = &(self.repeat_key orelse return);
-        if (now < r.next) return;
-        var e = r.event;
+        const code = self.repeat.due(now) orelse return;
+        const x = &(self.xkb orelse return);
+        var e: Key = .of(x, self.mods, code, true);
         e.repeat = true;
         self.push(.{ .key = e });
-        const interval: u64 = if (self.repeat_rate > 0) @divFloor(std.time.ns_per_s, @as(u64, @intCast(self.repeat_rate))) else std.time.ns_per_s;
-        r.next = now + interval;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -846,7 +846,7 @@ pub const Window = struct {
                 if (!has_keyboard) if (self.keyboard) |kb| {
                     if (c.version(kb) >= 3) p.wl_keyboard.release(c, kb) else c.destroy(kb);
                     self.keyboard = null;
-                    self.repeat_key = null;
+                    self.repeat.stop();
                     if (self.focused) self.push(.{ .focus = false });
                     self.focused = false;
                 };
@@ -995,23 +995,14 @@ pub const Window = struct {
             .keymap => |e| {
                 defer sys.close(e.fd);
                 // A held key's code may mean another key in the new map.
-                self.repeat_key = null;
-                const x = self.xkb orelse return;
-                const ctx = self.xkb_context orelse return;
-                if (e.format != p.wl_keyboard.KeymapFormat.xkb_v1 or e.size == 0) return;
-                const mapped = linux.mmap(null, e.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, e.fd, 0);
-                if (linux.errno(mapped) != .SUCCESS) return;
-                defer _ = linux.munmap(@ptrFromInt(mapped), e.size);
-                const text: [*:0]const u8 = @ptrFromInt(mapped);
-                const keymap = x.xkb_keymap_new_from_string(ctx, text, 1, 0) orelse return;
-                const state = x.xkb_state_new(keymap) orelse {
-                    x.xkb_keymap_unref(keymap);
-                    return;
-                };
-                if (self.xkb_state) |s| x.xkb_state_unref(s);
-                if (self.keymap) |k| x.xkb_keymap_unref(k);
-                self.keymap = keymap;
-                self.xkb_state = state;
+                self.repeat.stop();
+                const x = &(self.xkb orelse return);
+                var mapped = zui.input.keymap.Mapped.map(e.format, e.fd, e.size) catch |err|
+                    return log.warn("keyboard.keymap", zui.input.keymap.describe(err));
+                defer mapped.unmap();
+                x.setKeymap(mapped.text) catch |err| return log.warn("keyboard.keymap", @errorName(err));
+                // The new map's state holds no modifiers until the compositor sends them.
+                self.mods = .{};
             },
             .enter => {
                 self.focused = true;
@@ -1019,42 +1010,29 @@ pub const Window = struct {
             },
             .leave => {
                 self.focused = false;
-                self.repeat_key = null;
+                self.repeat.stop();
                 self.push(.{ .focus = false });
             },
-            .modifiers => |e| if (self.xkb) |x| if (self.xkb_state) |s| {
-                _ = x.xkb_state_update_mask(s, e.mods_depressed, e.mods_latched, e.mods_locked, 0, 0, e.group);
+            .modifiers => |e| if (self.xkb) |*x| {
+                x.updateMask(e.mods_depressed, e.mods_latched, e.mods_locked, e.group);
+                self.mods = x.mods(e.mods_depressed, e.mods_latched, e.mods_locked, e.group);
             },
-            .key => |e| {
-                const x = self.xkb orelse return;
-                const s = self.xkb_state orelse return;
-                const code = e.key + 8;
-                const pressed = e.state == p.wl_keyboard.KeyState.pressed;
-                const sym = x.xkb_state_key_get_one_sym(s, code);
-                const key: Key = .{
-                    .sym = sym,
-                    .char = if (std.math.cast(u21, x.xkb_keysym_to_utf32(sym))) |c| (if (c >= 0x20 and c != 0x7f) c else 0) else 0,
-                    .pressed = pressed,
-                    .ctrl = x.xkb_state_mod_name_is_active(s, "Control", mods_effective) > 0,
-                    .shift = x.xkb_state_mod_name_is_active(s, "Shift", mods_effective) > 0,
-                    .alt = x.xkb_state_mod_name_is_active(s, "Mod1", mods_effective) > 0,
-                };
-                self.push(.{ .key = key });
-                if (pressed and self.keymap != null and x.xkb_keymap_key_repeats(self.keymap.?, code) != 0 and self.repeat_rate > 0) {
-                    self.repeat_key = .{ .code = code, .event = key, .next = sys.monoNs() + @as(u64, @intCast(self.repeat_delay)) * std.time.ns_per_ms };
-                } else if (!pressed) {
-                    if (self.repeat_key) |r| if (r.code == code) {
-                        self.repeat_key = null;
-                    };
-                }
-            },
-            .repeat_info => |e| {
-                self.repeat_rate = e.rate;
-                self.repeat_delay = @max(0, e.delay);
-                // Rate 0: keys don't repeat.
-                if (e.rate <= 0) self.repeat_key = null;
-            },
+            .key => |e| self.onKey(e.key, e.state == p.wl_keyboard.KeyState.pressed),
+            // Rate 0: keys don't repeat.
+            .repeat_info => |e| self.repeat.setInfo(e.rate, e.delay),
         }
+    }
+
+    fn onKey(self: *Window, code: u32, pressed: bool) void {
+        const x = &(self.xkb orelse return);
+        if (!x.ready()) return;
+        const key: Key = .of(x, self.mods, code, pressed);
+        if (!pressed) {
+            self.repeat.released(code);
+        } else if (x.repeats(code)) {
+            self.repeat.start(code, 0, sys.monoNs());
+        }
+        self.push(.{ .key = key });
     }
 
     fn onDataDevice(self: *Window, _: *Proxy, event: p.wl_data_device.Event) void {
@@ -1159,5 +1137,47 @@ test "the blur's steps follow the squircle" {
         const i = cornerInset(26, y);
         try std.testing.expect(i <= last);
         last = i;
+    }
+}
+
+test "shortcuts know a key by its Latin letter, whatever Caps Lock or the layout makes of it" {
+    const gpa = std.testing.allocator;
+    const xkb = zui.input.xkb;
+    // Positions on a US keyboard: F is the key that types "а" in Russian.
+    const f: u32 = 33;
+    const escape: u32 = 1;
+    const slash: u32 = 53;
+    const cases = [_]struct { layout: [:0]const u8, group: u32, locked: u32, types: []const u8 }{
+        .{ .layout = "us", .group = 0, .locked = 0, .types = "f" },
+        .{ .layout = "us", .group = 0, .locked = zui.input.keys.mask.lock, .types = "F" },
+        .{ .layout = "us,ru", .group = 1, .locked = 0, .types = "а" },
+        .{ .layout = "ru", .group = 0, .locked = 0, .types = "а" },
+        .{ .layout = "us,gr", .group = 1, .locked = 0, .types = "φ" },
+        .{ .layout = "il", .group = 0, .locked = 0, .types = "כ" },
+    };
+    for (cases) |c| {
+        const keymap = try zui.input.testing.keymapNamesOrSkip(gpa, .{ .layout = c.layout });
+        defer gpa.free(keymap);
+        var why_not: [128]u8 = undefined;
+        var x: xkb.Xkb = .{ .api = xkb.load(&why_not) orelse return error.SkipZigTest };
+        defer x.deinit();
+        try x.setKeymap(keymap);
+        x.updateMask(0, 0, c.locked, c.group);
+        const key: Key = .of(&x, x.mods(0, 0, c.locked, c.group), f, true);
+        try std.testing.expectEqual(@as(u32, 'f'), key.shortcut);
+        try std.testing.expectEqualStrings(c.types, key.text());
+        // Keys without a letter stay themselves, and a release types nothing.
+        try std.testing.expectEqual(@as(u32, 0xff1b), Key.of(&x, .{}, escape, true).shortcut);
+        try std.testing.expectEqualStrings("", Key.of(&x, .{}, escape, true).text());
+        try std.testing.expectEqualStrings("", Key.of(&x, .{}, f, false).text());
+        if (c.group == 0 and c.layout.len == 2 and c.layout[0] == 'u')
+            try std.testing.expectEqual(@as(u32, '/'), Key.of(&x, .{}, slash, true).shortcut);
+        // Where Greek and Hebrew have punctuation on the Q key, it is still Q.
+        try std.testing.expectEqual(@as(u32, 'q'), Key.of(&x, .{}, 16, true).shortcut);
+        // Ctrl down: the same shortcut. `text` may still have a letter, so callers check `ctrl`.
+        x.updateMask(zui.input.keys.mask.control, 0, c.locked, c.group);
+        const held: Key = .of(&x, x.mods(zui.input.keys.mask.control, 0, c.locked, c.group), f, true);
+        try std.testing.expect(held.ctrl);
+        try std.testing.expectEqual(@as(u32, 'f'), held.shortcut);
     }
 }

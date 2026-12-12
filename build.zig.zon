@@ -3,6 +3,11 @@
     .version = "0.1.0",
     .fingerprint = 0x9eeba5e11e145dbc,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .zui = .{
+            .url = "git+https://github.com/fakelozic/zui#1beb6361bceb0c9b68ed46ae80640223c86e4ea767e9ac7fdcaf8733b55af830",
+            .hash = "zui-0.0.1-AKvLmO1GOgD-j436G0kiPMmTeiERzWm0nSp5w2SMek4D",
+        },
+    },
     .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md" },
 }

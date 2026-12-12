@@ -7,9 +7,10 @@
 //! it into app-tape-PID.scope, as the desktops do. Without systemd (or busctl) nothing changes.
 
 const std = @import("std");
-const sys = @import("sys.zig");
-const spawn = @import("spawn.zig");
-const log = @import("log.zig");
+const env = @import("env.zig");
+const sys = @import("zui").os.sys;
+const spawn = @import("zui").os.spawn;
+const log = @import("zui").os.log;
 
 /// The unit named last in the contents of /proc/self/cgroup (cgroup v2: "0::/a/b/c.scope" gives
 /// "c.scope"); null when there is none (cgroup v1 only, or the root).
@@ -40,7 +41,7 @@ pub fn start() ?spawn.pid_t {
     // No unit named (the root of a container's cgroups, or cgroup v1 only): not one of tape's.
     const unit = current(&buf) orelse "/";
     if (isTapes(unit)) return null;
-    const busctl = if (sys.getenv("TAPE_BUSCTL")) |given| (sys.Path.from(given) catch return null) else spawn.onPath("busctl") orelse return null;
+    const busctl = if (env.get("TAPE_BUSCTL")) |given| (sys.Path.from(given) catch return null) else spawn.onPath(env.environ, "busctl") orelse return null;
     const pid = std.os.linux.getpid();
     var name_buf: [48]u8 = undefined;
     var pid_buf: [16]u8 = undefined;
@@ -57,7 +58,7 @@ pub fn start() ?spawn.pid_t {
         "Slice",              "s",                        "app.slice",                 "CollectMode",
         "s",                  "inactive-or-failed",       "0",
     };
-    const child = spawn.spawn(busctl.z(), &argv, .{}) catch |err| {
+    const child = spawn.spawn(busctl.z(), &argv, .{ .environ = env.environ }) catch |err| {
         log.notef("scope.failed", "busctl: {s}", .{sys.describe(err)});
         return null;
     };
@@ -98,7 +99,7 @@ pub fn finish(child: spawn.pid_t, most_ns: u64) bool {
         if (ended) {
             var buf: [512]u8 = undefined;
             // Not seen under test (a fake busctl, a private cgroup namespace): don't wait on it.
-            if (sys.getenv("TAPE_BUSCTL") != null) return true;
+            if (env.get("TAPE_BUSCTL") != null) return true;
             if (current(&buf)) |unit| if (isTapes(unit)) return true;
         }
         if (sys.monoNs() >= until) {

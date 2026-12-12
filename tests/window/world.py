@@ -6,7 +6,8 @@ import subprocess
 
 from PIL import Image
 
-TAPE = "/tape/zig-out/bin/tape"
+# TAPE_BIN: another build, to compare with.
+TAPE = os.environ.get("TAPE_BIN", "/tape/zig-out/bin/tape")
 HOME = pathlib.Path("/sandbox/home")
 ROOT = pathlib.Path("/sandbox/world")
 LINKS = HOME / ".config/tape/links.jsonc"

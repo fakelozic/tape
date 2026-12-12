@@ -1,5 +1,6 @@
 """A private headless Mutter, driven like a person would: screenshots through its screen cast and
-pointer and keys through its remote desktop. Only for use inside scripts/window-sandbox.sh."""
+pointer and keys through its remote desktop. With TAPE_COMPOSITOR=kwin, the same on a private
+KWin (kwin_desk.py). Only for use inside scripts/window-sandbox.sh."""
 import os
 import subprocess
 import sys
@@ -139,6 +140,10 @@ def find_window(rgb, ground=(9, 13, 10), width=360, height=540):
         return None
     x0, y0 = xs.min(), ys.min()
     return int(x0), int(y0)
+
+
+if os.environ.get("TAPE_COMPOSITOR") == "kwin":
+    from kwin_desk import Desk  # noqa: E402, F401, F811
 
 
 def save_png(rgb, path):

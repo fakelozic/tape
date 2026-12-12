@@ -9,10 +9,10 @@ const gl = @import("gl.zig");
 const gfx = @import("gfx.zig");
 const fonts_mod = @import("fonts.zig");
 const ui_mod = @import("ui.zig");
-const png = @import("png.zig");
+const png = @import("zui").draw.png;
 const why = @import("../why.zig");
-const sys = @import("../sys.zig");
-const private_file = @import("../private_file.zig");
+const sys = @import("zui").os.sys;
+const private_file = @import("zui").os.private_file;
 
 pub const Scene = enum { list, watched, removed, search, settings, menu, empty };
 
@@ -140,7 +140,7 @@ pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, 
     defer gpa.free(pixels);
     api.glPixelStorei(gl.PACK_ALIGNMENT, 1);
     api.glReadPixels(0, 0, @intCast(sw), @intCast(sh), gl.RGBA, gl.UNSIGNED_BYTE, pixels.ptr);
-    png.fromGl(pixels, sw, sh);
+    fromGl(pixels, sw, sh);
     const bytes = png.encode(gpa, sw, sh, pixels) catch return why.fail(.state, "out of memory", .{});
     defer gpa.free(bytes);
     private_file.replace(out, bytes) catch |err| return why.fail(.state, "{s}: {s}", .{ out, sys.describe(err) });
@@ -152,4 +152,28 @@ fn backdrop(p: *gfx.Painter, w: f32, h: f32) void {
     p.shadow(.{ .x = w * 0.05, .y = h * 0.05, .w = w * 0.25, .h = h * 0.3 }, 200, .round, 160, 0, C.hex(0x3d5a3a));
     p.shadow(.{ .x = w * 0.7, .y = h * 0.65, .w = w * 0.25, .h = h * 0.3 }, 200, .round, 150, 0, C.hex(0x5a3a4a));
     p.shadow(.{ .x = w * 0.6, .y = 0, .w = w * 0.2, .h = h * 0.2 }, 200, .round, 120, 0, C.hex(0x2f4a5f));
+}
+
+/// Premultiplied, bottom row first (as OpenGL reads) to straight, top row first.
+fn fromGl(pixels: []u8, w: u32, h: u32) void {
+    const row = w * 4;
+    var tmp: [16384]u8 = undefined;
+    for (0..h / 2) |y| {
+        const a = pixels[y * row ..][0..row];
+        const b = pixels[(h - 1 - y) * row ..][0..row];
+        var done: usize = 0;
+        while (done < row) {
+            const n = @min(tmp.len, row - done);
+            @memcpy(tmp[0..n], a[done..][0..n]);
+            @memcpy(a[done..][0..n], b[done..][0..n]);
+            @memcpy(b[done..][0..n], tmp[0..n]);
+            done += n;
+        }
+    }
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        const al = pixels[i + 3];
+        if (al == 0 or al == 255) continue;
+        for (0..3) |c| pixels[i + c] = @intCast(@min(255, (@as(u32, pixels[i + c]) * 255 + al / 2) / al));
+    }
 }

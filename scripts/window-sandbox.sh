@@ -3,6 +3,8 @@
 # silent sink, and a headless Mutter (1600x1000, or TAPE_SCREEN) that really draws.
 # Usage: [TAPE_SCREEN=WxH] [TAPE_COMPOSITOR=kwin] scripts/window-sandbox.sh OUT_DIR COMMAND [ARGS...]
 # TAPE_COMPOSITOR=kwin: a headless KWin instead (it blurs behind windows; needs TAPE_GPU=1).
+# TAPE_HZ=144: the private Mutter's refresh rate (default 60; a headless KWin is always 60).
+# TAPE_LAYOUT=ru: that keyboard layout in the private Mutter (default: US).
 # Inside: no GPU, no sound devices, no real runtime folder, no real session bus, no network, and a
 # HOME of its own, so the person's list and videos can't be touched.
 set -euo pipefail
@@ -15,6 +17,12 @@ out=$(realpath "$1"); shift
 extra=()
 if [ -n "${TAPE_LIBMPV_DIR:-}" ]; then
   extra+=(--ro-bind "$(realpath "$TAPE_LIBMPV_DIR")" /extra/lib --setenv TAPE_LIB_PATH /extra/lib)
+fi
+if [ -n "${TAPE_LAYOUT:-}" ]; then
+  extra+=(--setenv TAPE_LAYOUT "$TAPE_LAYOUT")
+fi
+if [ -n "${TAPE_HZ:-}" ]; then
+  extra+=(--setenv TAPE_HZ "$TAPE_HZ")
 fi
 if [ -n "${TAPE_MEDIA:-}" ]; then
   extra+=(--ro-bind "$(realpath "$TAPE_MEDIA")" /media)

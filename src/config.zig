@@ -2,10 +2,11 @@
 //! reading `~/.config/user-dirs.dirs` for the Videos folder.
 
 const std = @import("std");
-const sys = @import("sys.zig");
+const env = @import("env.zig");
+const sys = @import("zui").os.sys;
 const why = @import("why.zig");
-const spawn = @import("spawn.zig");
-const private_file = @import("private_file.zig");
+const spawn = @import("zui").os.spawn;
+const private_file = @import("zui").os.private_file;
 
 pub const Paths = struct {
     home: sys.Path,
@@ -18,9 +19,9 @@ pub const Paths = struct {
     videos: sys.Path,
 
     pub fn fromEnv() why.Error!Paths {
-        const home = sys.getenv("HOME") orelse return why.fail(.usage, "HOME is not set", .{});
+        const home = env.get("HOME") orelse return why.fail(.usage, "HOME is not set", .{});
         if (home.len == 0 or home[0] != '/') return why.fail(.usage, "HOME is not an absolute path", .{});
-        return fromHome(home, xdg("XDG_CONFIG_HOME"), xdg("XDG_STATE_HOME"));
+        return fromHome(home, env.environ.folder("XDG_CONFIG_HOME"), env.environ.folder("XDG_STATE_HOME"));
     }
 
     pub fn fromHome(home: []const u8, config_home: ?[]const u8, state_home: ?[]const u8) why.Error!Paths {
@@ -55,12 +56,6 @@ pub const Paths = struct {
 
 fn tooLong() why.Error {
     return why.fail(.usage, "HOME is too long", .{});
-}
-
-/// An XDG variable, only if it is an absolute path (the spec says to ignore anything else).
-fn xdg(name: []const u8) ?[]const u8 {
-    const value = sys.getenv(name) orelse return null;
-    return if (value.len > 0 and value[0] == '/') value else null;
 }
 
 /// The Videos folder from `user-dirs.dirs` (it may be translated, like ~/Vidéos), else ~/Videos.
@@ -131,24 +126,24 @@ pub const Tools = struct {
 };
 
 fn findYtdlp(home: []const u8) ?sys.Path {
-    if (sys.getenv("TAPE_YTDLP")) |given| {
+    if (env.get("TAPE_YTDLP")) |given| {
         const p = sys.Path.from(given) catch return null;
         return if (spawn.runnable(p.z())) p else null;
     }
     if (sys.Path.join(&.{ home, ".local/bin/yt-dlp" })) |p| {
         if (spawn.runnable(p.z())) return p;
     } else |_| {}
-    return spawn.onPath("yt-dlp");
+    return spawn.onPath(env.environ, "yt-dlp");
 }
 
 /// uv, to update a yt-dlp it installed: `$TAPE_UV`, PATH, then where its installers and mise put it
 /// (desktop apps don't have those on PATH).
 pub fn findUv(home: []const u8) ?sys.Path {
-    if (sys.getenv("TAPE_UV")) |given| {
+    if (env.get("TAPE_UV")) |given| {
         const p = sys.Path.from(given) catch return null;
         return if (spawn.runnable(p.z())) p else null;
     }
-    if (spawn.onPath("uv")) |p| return p;
+    if (spawn.onPath(env.environ, "uv")) |p| return p;
     for ([_][]const u8{ ".local/bin/uv", ".cargo/bin/uv", ".local/share/mise/installs/uv/latest/.mise-bins/uv", ".local/share/mise/shims/uv" }) |rel| {
         const p = sys.Path.join(&.{ home, rel }) catch continue;
         if (spawn.runnable(p.z())) return p;
@@ -157,11 +152,11 @@ pub fn findUv(home: []const u8) ?sys.Path {
 }
 
 fn findNode(home: []const u8) ?sys.Path {
-    if (sys.getenv("TAPE_NODE")) |given| {
+    if (env.get("TAPE_NODE")) |given| {
         const p = sys.Path.from(given) catch return null;
         return if (spawn.runnable(p.z())) p else null;
     }
-    if (spawn.onPath("node")) |p| return p;
+    if (spawn.onPath(env.environ, "node")) |p| return p;
     const mise = sys.Path.join(&.{ home, ".local/share/mise/installs/node/latest/bin/node" }) catch return null;
     return if (spawn.runnable(mise.z())) mise else null;
 }

@@ -4,9 +4,12 @@
 //!
 //! Immediate mode: every frame the app hands over what to show (`Screen`), this draws it and
 //! notes where each button is; input then finds the button under the pointer and returns its
-//! `Action`. Hover, press, scroll and fades are the only state kept here.
+//! `Action`. Hover, press, scroll and fades are the only state kept here. How a button behaves
+//! and fades is zui's (controls.zig).
 
 const std = @import("std");
+const Anim = @import("zui").ui.anim.Anim;
+const controls_mod = @import("controls.zig");
 const gfx = @import("gfx.zig");
 const fonts_mod = @import("fonts.zig");
 const icons = @import("icons.zig");
@@ -17,6 +20,7 @@ const Rect = gfx.Rect;
 const Color = gfx.Color;
 const Icon = icons.Icon;
 const Style = fonts_mod.Style;
+const colors = controls_mod.colors;
 
 // ---------------------------------------------------------------------------------------------
 // The look.
@@ -26,6 +30,8 @@ pub const theme = struct {
     pub const dim = Color.hex(0xb4bdad);
     pub const faint = Color.hex(0x7d857a);
     pub const accent = Color.hex(0x8fb26a);
+    /// The accent under the pointer.
+    pub const accent_hot = accent.mix(Color.hex(0xa3c47f), 0.5);
     pub const warn = Color.hex(0xd68c6e);
     pub const ink = Color.hex(0x111213);
     pub const line = Color.white(0.08);
@@ -204,7 +210,13 @@ pub const Ui = struct {
     dragging_bar: ?struct { pointer_y: f32, scroll: f32 } = null,
     menu_for: ?youtube.Id = null,
     settings_open: bool = false,
-    /// Fades, by key: current values.
+    /// The buttons' hover and press, between frames.
+    controls: controls_mod.Controls,
+    /// The scroll bar: brighter while the list scrolls.
+    bar: Anim = .at(bar_rest),
+    /// Whether the cursor is the hand (over something to press).
+    hand: bool = false,
+    /// Other fades, by key: current values.
     fades: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     /// Something is still moving: draw again soon.
     animating: bool = false,
@@ -225,12 +237,13 @@ pub const Ui = struct {
     row_rects: std.ArrayList(struct { rect: Rect, id: youtube.Id }) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, fonts: *fonts_mod.Fonts) Ui {
-        return .{ .gpa = gpa, .fonts = fonts, .icons = .{ .gpa = gpa }, .frame_arena = .init(gpa) };
+        return .{ .gpa = gpa, .fonts = fonts, .icons = .{ .gpa = gpa }, .controls = .{ .gpa = gpa }, .frame_arena = .init(gpa) };
     }
 
     pub fn deinit(self: *Ui) void {
         self.hits.deinit(self.gpa);
         self.row_rects.deinit(self.gpa);
+        self.controls.deinit();
         self.fades.deinit(self.gpa);
         self.icons.entries.deinit(self.gpa);
         self.frame_arena.deinit();
@@ -251,8 +264,14 @@ pub const Ui = struct {
         return v;
     }
 
-    fn hover(self: *Ui, id: u64) f32 {
-        return self.fade(id ^ 0x9e3779b97f4a7c15, if (self.hot == id) 1 else 0, 60);
+    /// What the pointer holds now: which hit it is on, and which one it pressed.
+    fn holds(self: *const Ui) controls_mod.Holds {
+        return .{ .hot = if (self.hot != 0) self.hot else null, .active = if (self.pressed != 0) self.pressed else null };
+    }
+
+    /// How far the control `id` shows its hover and press in this frame.
+    fn react(self: *Ui, id: u64) controls_mod.Shown {
+        return self.controls.react(id, self.holds().on(id, true));
     }
 
     /// Asks for a frame at `t` (monotonic ns): something changes then without moving before.
@@ -320,15 +339,8 @@ pub const Ui = struct {
             r.redraw = true;
             return r;
         }
-        const h = self.hitAt(x, y);
-        const id = if (h) |hh| hh.id else 0;
-        if (id != self.hot) {
-            self.hot = id;
-            self.hot_since = self.now;
-            self.tip_shown = null;
-            r.redraw = true;
-        }
-        r.cursor_pointer = h != null and h.?.action != null;
+        r.redraw = self.rehover(true);
+        r.cursor_pointer = self.hand;
         if (self.press_on_nothing) if (self.press_at) |p| {
             if (@abs(x - p[0]) + @abs(y - p[1]) > 4) {
                 self.press_on_nothing = false;
@@ -339,10 +351,33 @@ pub const Ui = struct {
         return r;
     }
 
+    /// Finds what is under the pointer now: it `moved`, or what was drawn did. True when that is
+    /// something else than before.
+    fn rehover(self: *Ui, moved: bool) bool {
+        const h = self.hitAt(self.pointer[0], self.pointer[1]);
+        self.hand = h != null and h.?.action != null;
+        const id = if (h) |hh| hh.id else 0;
+        if (id == self.hot) return false;
+        self.hot = id;
+        // A press put tooltips off until the pointer moves on: what it changed under a still
+        // pointer (Download became Stop) doesn't bring one up.
+        if (moved or self.hot_since <= self.now) self.hot_since = self.now;
+        self.tip_shown = null;
+        return true;
+    }
+
+    /// The pointer left the window. While a button is held it doesn't (the press keeps it), so
+    /// then the compositor took the press (for a drag, say) or the mouse went: its release never
+    /// comes, and nothing may stay held.
     pub fn leave(self: *Ui) Response {
         self.pointer = .{ -1e4, -1e4 };
         self.hot = 0;
+        self.hand = false;
         self.tip_shown = null;
+        self.pressed = 0;
+        self.dragging_bar = null;
+        self.press_at = null;
+        self.press_on_nothing = false;
         return .{ .redraw = true };
     }
 
@@ -471,6 +506,10 @@ pub const Ui = struct {
     // Drawing.
 
     const bar_id: u64 = 0x5c7011ba7;
+    /// How much of the scroll bar shows when the list is still.
+    const bar_rest: f32 = 0.55;
+    const bar_in_ns: u64 = 90 * std.time.ns_per_ms;
+    const bar_out_ns: u64 = 400 * std.time.ns_per_ms;
     const shimmer_frame_ns: u64 = 33 * std.time.ns_per_ms;
 
     pub fn draw(self: *Ui, p: *gfx.Painter, screen: *const Screen, w: f32, h: f32, now: u64) void {
@@ -478,6 +517,7 @@ pub const Ui = struct {
         self.now = now;
         if (self.last_frame == 0) self.last_frame = now;
         self.animating = false;
+        self.controls.begin(now);
         self.wake_at = null;
         self.hits.clearRetainingCapacity();
         self.row_rects.clearRetainingCapacity();
@@ -500,6 +540,11 @@ pub const Ui = struct {
 
         if (screen.toast) |t| self.drawToast(p, t);
         self.drawTip(p);
+        self.controls.end();
+        if (self.controls.moving) self.animating = true;
+        // The list scrolled, or changed, under a pointer that stayed still: one more frame shows
+        // what it is on now.
+        if (self.dragging_bar == null and self.rehover(false)) self.animating = true;
         self.last_frame = now;
     }
 
@@ -594,9 +639,12 @@ pub const Ui = struct {
             const room = track - thumb;
             const at = 8 + room * (self.scroll / @max(1, self.content_h - self.h));
             const bar: Rect = .{ .x = self.w - 9, .y = at, .w = 6, .h = thumb };
-            const hv = self.hover(bar_id);
-            const show = self.fade(bar_id ^ 1, if (hv > 0 or self.dragging_bar != null or self.animating) 1 else 0.55, 200);
-            p.box(bar, 3, .round, Color.white(0.10 + 0.08 * hv).alpha(show));
+            const bar_on = self.react(bar_id);
+            // Only for scrolling: a button's fade elsewhere doesn't light it.
+            const busy = self.hot == bar_id or self.dragging_bar != null or self.scroll != self.scroll_target;
+            self.bar.set(if (busy) 1 else bar_rest, self.now, if (busy) bar_in_ns else bar_out_ns);
+            if (self.bar.moving(self.now)) self.animating = true;
+            p.box(bar, 3, .round, Color.white(0.10 + 0.08 * bar_on.hover).alpha(self.bar.value(self.now)));
             self.hit(.{ .rect = .{ .x = bar.x - 4, .y = bar.y, .w = 14, .h = bar.h }, .id = bar_id, .action = null });
         }
     }
@@ -606,8 +654,8 @@ pub const Ui = struct {
         self.row_rects.append(self.gpa, .{ .rect = rect.intersect(self.list_rect), .id = row.id }) catch {};
         // The whole row is hoverable (for its background) but does nothing on click.
         const row_hot = rect.contains(self.pointer[0], self.pointer[1]) and self.list_rect.contains(self.pointer[0], self.pointer[1]);
-        const hv = self.fade(id, if (row_hot) 1 else 0, 60);
-        if (hv > 0) p.box(rect, 20, .squircle, Color.white(0.045 * hv));
+        const row_on = self.controls.react(id, .{ .hovered = row_hot });
+        if (row_on.hover > 0) p.box(rect, 20, .squircle, controls_mod.look(colors.row, row_on).fill);
         const saved = p.opacity;
         if (row.dim) p.opacity *= 0.62;
         defer p.opacity = saved;
@@ -623,7 +671,7 @@ pub const Ui = struct {
         var bx = rect.x + rect.w - 8 - buttons_w;
         const by = rect.y + rect.h / 2;
         for (row.buttons) |b| {
-            self.roundButton(p, b, bx + 19, by, idOf("button", &row.id) ^ @backingInt(b.icon), row_hot);
+            self.roundButton(p, b, bx + 19, by, idOf("button", &row.id) ^ @backingInt(b.icon), row_on.hover);
             bx += 46;
         }
 
@@ -708,32 +756,30 @@ pub const Ui = struct {
         };
     }
 
-    fn roundButton(self: *Ui, p: *gfx.Painter, b: Button, cx: f32, cy: f32, id: u64, row_hot: bool) void {
+    /// `lit`: how far its row is lit, 0 to 1.
+    fn roundButton(self: *Ui, p: *gfx.Painter, b: Button, cx: f32, cy: f32, id: u64, lit: f32) void {
         const r: f32 = 19;
         const rect: Rect = .{ .x = cx - r, .y = cy - r, .w = 2 * r, .h = 2 * r };
         if (!self.list_rect.contains(cx, cy) and !p.visible(rect)) return;
-        const hv = self.hover(id);
-        const down = self.pressed == id and self.hot == id;
-        const k: f32 = if (down) 0.94 else 1;
-        const rr = r * k;
-        switch (b.kind) {
-            .primary => {
-                const c = theme.accent.mix(Color.hex(0xa3c47f), hv * 0.5);
-                p.circle(cx, cy, rr, c);
-                self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18 * k, theme.ink);
-            },
-            .normal => {
-                p.circleBorder(cx, cy, rr, Color.white(0.06 + 0.06 * hv), theme.line, 1);
-                self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18 * k, theme.text);
-            },
-            .plain => {
-                // The circle only on hover.
-                if (hv > 0) p.circle(cx, cy, rr, Color.white(0.08 * hv));
-                self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18 * k, theme.text.alpha(if (row_hot or hv > 0) 1 else 0.7));
-            },
-        }
+        const shown = self.react(id);
+        const look = controls_mod.look(switch (b.kind) {
+            .primary => colors.primary,
+            .normal => colors.normal,
+            .plain => colors.plain,
+        }, shown);
+        drawCircle(p, cx, cy, r, look);
+        // Without a circle until the pointer is on it, its icon is quieter away from its row.
+        const strength: f32 = if (b.kind == .plain) 0.7 + 0.3 * @max(lit, shown.hover) else 1;
+        self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18 * look.scale, look.text.alpha(strength));
         // Hit only where the list shows it.
         if (self.list_rect.contains(cx, cy)) self.hit(.{ .rect = rect, .id = id, .action = b.action, .tip = b.tip, .round = true, .in_row = true });
+    }
+
+    /// A round button's circle, as `look` has it (smaller while held).
+    fn drawCircle(p: *gfx.Painter, cx: f32, cy: f32, r: f32, look: controls_mod.Look) void {
+        if (look.bordered()) {
+            p.circleBorder(cx, cy, r * look.scale, look.fill, look.border, 1);
+        } else if (look.fill.a > 0) p.circle(cx, cy, r * look.scale, look.fill);
     }
 
     fn drawMenu(self: *Ui, p: *gfx.Painter, row: *const Row, row_rect: Rect) void {
@@ -760,9 +806,12 @@ pub const Ui = struct {
             }
             const ir: Rect = .{ .x = box.x + 6, .y = iy, .w = w - 12, .h = 31 };
             const id = idOf("menu", &row.id) ^ (i + 1);
-            const hv = self.hover(id);
-            if (hv > 0) p.box(ir, 12, .squircle, theme.accent.alpha(hv));
-            _ = self.fonts.drawText(p, item.words, body_style, ir.x + 10, centred(ir.y + ir.h / 2, 13), theme.text.mix(theme.ink, hv), ir.w - 20);
+            const shown = self.react(id);
+            const look = controls_mod.look(colors.menu, shown);
+            if (look.fill.a > 0) p.box(ir, 12, .squircle, look.fill);
+            // Ink on the accent, as far as the accent is in.
+            const words = look.text.mix(theme.ink, @max(shown.hover, shown.press));
+            _ = self.fonts.drawText(p, item.words, body_style, ir.x + 10, centred(ir.y + ir.h / 2, 13), words, ir.w - 20);
             self.hit(.{ .rect = ir, .id = id, .action = item.action });
             iy += 31;
         }
@@ -828,9 +877,10 @@ pub const Ui = struct {
             // Clear: a small round × at the right end.
             const ccx = right - 14;
             const id = idOf("search-clear", "");
-            const hv = self.hover(id);
-            p.circle(ccx, cy, 12, Color.white(0.05 + 0.08 * hv));
-            self.icons.draw(&self.fonts.alpha, p, .close, ccx, cy, 14, theme.dim.mix(theme.text, hv));
+            const shown = self.react(id);
+            const look = controls_mod.look(colors.clear, shown);
+            drawCircle(p, ccx, cy, 12, look);
+            self.icons.draw(&self.fonts.alpha, p, .close, ccx, cy, 14, look.text.mix(theme.text, shown.hover));
             self.hit(.{ .rect = .{ .x = ccx - 14, .y = cy - 14, .w = 28, .h = 28 }, .id = id, .action = .clear_search, .tip = "Clear (Ctrl+U)", .round = true });
             right = ccx - 14 - 8;
             // How many match, faint, left of it.
@@ -863,25 +913,21 @@ pub const Ui = struct {
 
     fn dockButton(self: *Ui, p: *gfx.Painter, cx: f32, cy: f32, b: Button, on: bool, letter: ?[]const u8) void {
         const id = idOf("dock-button", @tagName(b.action));
-        const hv = self.hover(id);
-        const r: f32 = if (self.pressed == id and self.hot == id) 18 * 0.94 else 18;
         const rect: Rect = .{ .x = cx - 18, .y = cy - 18, .w = 36, .h = 36 };
+        const half = if (letter) |l| l[0] == 'H' else false;
+        // The speed is solid green F or an outlined H; the gear turns pale, not green, when open.
+        const look = controls_mod.look(if (letter != null)
+            (if (half) colors.half else colors.primary)
+        else if (on)
+            (if (b.action == .toggle_settings) colors.open else colors.primary)
+        else
+            colors.normal, self.react(id));
+        drawCircle(p, cx, cy, 18, look);
         if (letter) |l| {
-            // The speed: solid green F, or an outlined H.
-            const half = l[0] == 'H';
-            if (half) {
-                p.circleBorder(cx, cy, r, Color.rgba(0x8fb26a, 0.16 + 0.06 * hv), Color.rgba(0x8fb26a, 0.45), 1);
-            } else p.circle(cx, cy, r, theme.accent.mix(Color.hex(0xa3c47f), hv * 0.5));
             const style: Style = .{ .size = 14, .weight = .bold };
             const lw = self.fonts.width(l, style, p.scale);
-            _ = self.fonts.drawText(p, l, style, cx - lw / 2, centred(cy, style.size), if (half) theme.accent else theme.ink, null);
-        } else if (on) {
-            p.circle(cx, cy, r, if (b.action == .toggle_settings) Color.white(0.12 + 0.04 * hv) else theme.accent);
-            self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18, if (b.action == .toggle_settings) theme.text else theme.ink);
-        } else {
-            p.circleBorder(cx, cy, r, Color.white(0.06 + 0.06 * hv), theme.line, 1);
-            self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18, theme.text);
-        }
+            _ = self.fonts.drawText(p, l, style, cx - lw / 2, centred(cy, style.size), look.text, null);
+        } else self.icons.draw(&self.fonts.alpha, p, b.icon, cx, cy, 18, look.text);
         self.hit(.{ .rect = rect, .id = id, .action = b.action, .tip = b.tip, .round = true });
     }
 
@@ -920,8 +966,8 @@ pub const Ui = struct {
             }
             const ir: Rect = .{ .x = x, .y = y, .w = iw, .h = row_h };
             const id = idOf("setting", item.label);
-            const hv = self.hover(id);
-            if (hv > 0) p.box(ir, 15, .squircle, Color.white(0.05 * hv));
+            const look = controls_mod.look(if (item.value == .link) colors.setting else colors.still, self.react(id));
+            if (look.fill.a > 0) p.box(ir, 15, .squircle, look.fill);
             // Under the segments' hits, which are found first.
             if (item.value != .link) self.hit(.{ .rect = ir, .id = id, .action = null });
             // The value on the right, then the label in what is left.
@@ -974,12 +1020,11 @@ pub const Ui = struct {
         for (words, groups, 0..) |word, g, i| {
             const r: Rect = .{ .x = x, .y = box.y + 3, .w = widths[i], .h = bh - 6 };
             const id = idOf("segment", word);
-            const hv = self.hover(id);
-            const on = g == group;
-            if (on) {
-                p.box(r, 9, .squircle, theme.accent);
-            } else if (hv > 0) p.box(r, 9, .squircle, Color.white(0.06 * hv));
-            _ = self.fonts.drawText(p, word, style, r.x + 9, centred(r.y + r.h / 2, 12), if (on) theme.ink else theme.dim, null);
+            const shown = self.react(id);
+            // The chosen one has nothing more to do: it stays as it is.
+            const look = controls_mod.look(if (g == group) colors.primary else colors.segment, if (g == group) .{} else shown);
+            if (look.fill.a > 0) p.box(r, 9, .squircle, look.fill);
+            _ = self.fonts.drawText(p, word, style, r.x + 9, centred(r.y + r.h / 2, 12), look.text, null);
             self.hit(.{ .rect = r, .id = id, .action = .{ .group = g } });
             x += widths[i] + 2;
         }
@@ -1033,8 +1078,9 @@ pub const Ui = struct {
         if (t.undo) {
             const ux = box.x + box.w - 14 - (undo_w - 14);
             const id = idOf("undo", "");
-            const hv = self.hover(id);
-            _ = self.fonts.drawText(p, "Undo", bold_body, ux, centred(box.y + h / 2, 13), theme.accent.mix(Color.hex(0xb5d88f), hv), null);
+            const shown = self.react(id);
+            const words = theme.accent.mix(Color.hex(0xb5d88f), shown.hover).alpha(1 - 0.25 * shown.press);
+            _ = self.fonts.drawText(p, "Undo", bold_body, ux, centred(box.y + h / 2, 13), words, null);
             self.hit(.{ .rect = .{ .x = ux - 8, .y = box.y, .w = undo_w + 2, .h = h }, .id = id, .action = .undo });
         }
     }
@@ -1072,4 +1118,74 @@ test "the options fit between the top and the dock in the smallest window" {
     try std.testing.expect(dock_y - 8 - h >= 6);
     // A roomy window keeps the full two-line rows.
     try std.testing.expectEqual(@as(f32, 50), Ui.settingsRowHeight(660 - 16 - 52 - 16, 8));
+}
+
+/// A `Ui` with two round buttons and a box under them, as a drawn frame leaves it.
+fn testUi(gpa: std.mem.Allocator) !Ui {
+    var ui: Ui = .init(gpa, undefined);
+    errdefer ui.deinit();
+    ui.now = 10 * std.time.ns_per_s;
+    ui.list_rect = .{ .x = 0, .y = 0, .w = 400, .h = 300 };
+    try ui.hits.append(gpa, .{ .rect = .{ .x = 0, .y = 0, .w = 200, .h = 60 }, .id = 9, .action = null });
+    try ui.hits.append(gpa, .{ .rect = .{ .x = 10, .y = 10, .w = 38, .h = 38 }, .id = 1, .action = .paste, .tip = "Paste", .round = true });
+    try ui.hits.append(gpa, .{ .rect = .{ .x = 60, .y = 10, .w = 38, .h = 38 }, .id = 2, .action = .toggle_tab, .round = true });
+    return ui;
+}
+
+test "a press acts on release over the same button, and lights no other meanwhile" {
+    const t = std.testing;
+    var ui = try testUi(t.allocator);
+    defer ui.deinit();
+    try t.expect(ui.motion(29, 29).cursor_pointer.?);
+    try t.expectEqual(controls_mod.Reaction{ .hovered = true }, ui.holds().on(1, true));
+    _ = ui.button(29, 29, true, false);
+    try t.expectEqual(controls_mod.Reaction{ .hovered = true, .held = true }, ui.holds().on(1, true));
+    // Dragged onto the other: the first at rest, the second not lit, and letting go does nothing.
+    _ = ui.motion(79, 29);
+    try t.expectEqual(controls_mod.Reaction{}, ui.holds().on(1, true));
+    try t.expectEqual(controls_mod.Reaction{}, ui.holds().on(2, true));
+    try t.expectEqual(@as(?Action, null), ui.button(79, 29, false, false).action);
+    // Let go, the one under the pointer lights up.
+    try t.expectEqual(controls_mod.Reaction{ .hovered = true }, ui.holds().on(2, true));
+    // Dragged off and back on, it counts.
+    _ = ui.button(79, 29, true, false);
+    _ = ui.motion(29, 29);
+    _ = ui.motion(79, 29);
+    try t.expectEqual(Action.toggle_tab, ui.button(79, 29, false, false).action.?);
+    // The corner of a round button's box isn't the button.
+    try t.expect(!ui.motion(11, 11).cursor_pointer.?);
+}
+
+test "the pointer taken away mid-press leaves nothing held" {
+    const t = std.testing;
+    var ui = try testUi(t.allocator);
+    defer ui.deinit();
+    _ = ui.motion(29, 29);
+    _ = ui.button(29, 29, true, false);
+    _ = ui.leave();
+    try t.expectEqual(@as(u64, 0), ui.pressed);
+    // Back on a button, with no press of its own: it lights up, and a stray release does nothing.
+    _ = ui.motion(79, 29);
+    try t.expectEqual(controls_mod.Reaction{ .hovered = true }, ui.holds().on(2, true));
+    try t.expectEqual(@as(?Action, null), ui.button(79, 29, false, false).action);
+}
+
+test "what comes under a still pointer is hovered, without a tooltip after a press" {
+    const t = std.testing;
+    var ui = try testUi(t.allocator);
+    defer ui.deinit();
+    _ = ui.motion(29, 29);
+    try t.expect(!ui.rehover(false));
+    try t.expect(ui.tipDeadline() != null);
+    // The press turned it into another button (Download became Stop).
+    _ = ui.button(29, 29, true, false);
+    _ = ui.button(29, 29, false, false);
+    ui.hits.items[1].id = 5;
+    try t.expect(ui.rehover(false));
+    try t.expectEqual(controls_mod.Reaction{ .hovered = true }, ui.holds().on(5, true));
+    try t.expect(ui.tipDeadline().? > ui.now + 60 * std.time.ns_per_s);
+    // The list scrolled it away: nothing is under the pointer, and the cursor is the arrow.
+    ui.hits.clearRetainingCapacity();
+    try t.expect(ui.rehover(false));
+    try t.expect(ui.hot == 0 and !ui.hand);
 }

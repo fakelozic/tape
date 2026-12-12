@@ -2,10 +2,11 @@
 //! commands, so it can be tried and tested from a terminal.
 
 const std = @import("std");
+const env = @import("env.zig");
 const version = @import("build_options").version;
-const sys = @import("sys.zig");
+const sys = @import("zui").os.sys;
 const why = @import("why.zig");
-const log = @import("log.zig");
+const log = @import("zui").os.log;
 const config = @import("config.zig");
 const links_mod = @import("links.zig");
 const library = @import("library.zig");
@@ -192,7 +193,7 @@ pub fn run(arena: std.mem.Allocator, command: Command, stop: sys.fd_t) why.Error
         else => {},
     }
     const tty = sys.isTerminal(1);
-    const no_color = sys.getenv("NO_COLOR") != null or eql(sys.getenv("TERM") orelse "", "dumb");
+    const no_color = env.get("NO_COLOR") != null or eql(env.get("TERM") orelse "", "dumb");
     var ctx: Ctx = .{
         .arena = arena,
         .paths = try config.Paths.fromEnv(),
@@ -350,7 +351,7 @@ fn list(ctx: *Ctx, fetch_missing: bool) why.Error!u8 {
         stopped = !(getDetails(ctx, &view, ids) catch |err| blk: {
             // Without yt-dlp the list still shows what is known.
             if (err != error.Tool) return err;
-            warnLine(ctx, "{f}", .{&why.last});
+            warnLine(ctx, "{f}", .{&why.Why.last});
             break :blk true;
         });
     }
@@ -579,7 +580,7 @@ fn add(ctx: *Ctx, urls: []const []const u8) why.Error!u8 {
         ctx.flush();
         const complete = getDetails(ctx, &view, new.items) catch |err| blk: {
             if (err != error.Tool) return err;
-            warnLine(ctx, "{f}", .{&why.last});
+            warnLine(ctx, "{f}", .{&why.Why.last});
             break :blk true;
         };
         for (new.items) |id| {

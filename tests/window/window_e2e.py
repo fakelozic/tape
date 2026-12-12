@@ -363,7 +363,7 @@ check("an unavailable video's menu can ask YouTube again", click("menu", GONE) a
       and click("retry", GONE) and wait_for(lambda: asks(GONE) > asked_before), (asked_before, asks(GONE)))
 
 # --- Paste: the dock button and Ctrl+V.
-NEW1, NEW2 = "jNQXAC9IVRw", "kkkkkkkkkkk"
+NEW1, NEW2 = "hhhhhhhhhhh", "kkkkkkkkkkk"
 subprocess.run(["wl-copy", f"https://www.youtube.com/watch?v={NEW1}"], env=world.env(), timeout=5)
 time.sleep(0.3)
 check("the clipboard button adds a link", click("paste") and wait_for(lambda: NEW1 in links_text()))

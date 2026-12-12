@@ -3,12 +3,13 @@
 //! Runs on a worker thread; the window gets the pixels and makes the texture.
 
 const std = @import("std");
-const sys = @import("../sys.zig");
+const env = @import("../env.zig");
+const sys = @import("zui").os.sys;
 const why = @import("../why.zig");
-const log = @import("../log.zig");
-const spawn = @import("../spawn.zig");
+const log = @import("zui").os.log;
+const spawn = @import("zui").os.spawn;
 const youtube = @import("../youtube.zig");
-const private_file = @import("../private_file.zig");
+const private_file = @import("zui").os.private_file;
 const load = @import("load.zig");
 const linux = std.os.linux;
 
@@ -41,7 +42,7 @@ pub fn folder(home: []const u8) !sys.Path {
 
 /// `name` in tape's cache folder: `$XDG_CACHE_HOME/tape`, else `~/.cache/tape`.
 pub fn cached(home: []const u8, name: []const u8) !sys.Path {
-    if (sys.getenv("XDG_CACHE_HOME")) |c| if (c.len > 0 and c[0] == '/') return sys.Path.join(&.{ c, "tape", name });
+    if (env.environ.folder("XDG_CACHE_HOME")) |c| return sys.Path.join(&.{ c, "tape", name });
     return sys.Path.join(&.{ home, ".cache", "tape", name });
 }
 
@@ -207,8 +208,8 @@ pub fn shrink(gpa: std.mem.Allocator, src: []const u8, w: u32, h: u32, max_w: u3
 
 /// curl, or `$TAPE_CURL` (for tests).
 fn curlPath() ?sys.Path {
-    if (sys.getenv("TAPE_CURL")) |given| return sys.Path.from(given) catch null;
-    return spawn.onPath("curl");
+    if (env.get("TAPE_CURL")) |given| return sys.Path.from(given) catch null;
+    return spawn.onPath(env.environ, "curl");
 }
 
 /// Fetches the picture into `path` (through a temporary name, so a half file never counts).
@@ -222,7 +223,7 @@ fn fetch(id: youtube.Id, path: sys.Path, stop_fd: sys.fd_t) bool {
     var tmp_buf: [4200]u8 = undefined;
     const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.part", .{path.slice()}, 0) catch return false;
     const argv = [_][*:0]const u8{ curl.z(), "--silent", "--fail", "--location", "--max-time", "25", "--max-filesize", "500000", "--output", tmp.ptr, "--", url.ptr };
-    const pid = spawn.spawn(curl.z(), &argv, .{ .own_group = true }) catch return false;
+    const pid = spawn.spawn(curl.z(), &argv, .{ .environ = env.environ, .own_group = true }) catch return false;
     const exit = waitOrStop(pid, stop_fd);
     if (exit == null or !exit.?.success()) {
         sys.unlink(tmp.ptr) catch {};
@@ -280,7 +281,7 @@ fn stopGroup(pid: spawn.pid_t) void {
 }
 
 test "a stopped fetch ends even if the program ignores TERM" {
-    const pid = try spawn.spawn("/bin/sh", &.{ "sh", "-c", "trap '' TERM; while :; do sleep 0.05; done" }, .{ .own_group = true });
+    const pid = try spawn.spawn("/bin/sh", &.{ "sh", "-c", "trap '' TERM; while :; do sleep 0.05; done" }, .{ .environ = env.environ, .own_group = true });
     var fds: [2]sys.fd_t = undefined;
     _ = try sys.check(linux.pipe2(&fds, .{ .CLOEXEC = true }));
     defer sys.close(fds[0]);
@@ -301,7 +302,7 @@ test "a fetch that ends is seen at once, not at the next look" {
     _ = try sys.check(linux.pipe2(&fds, .{ .CLOEXEC = true }));
     defer sys.close(fds[0]);
     defer sys.close(fds[1]);
-    const pid = try spawn.spawn("/bin/sh", &.{ "sh", "-c", "exit 3" }, .{ .own_group = true });
+    const pid = try spawn.spawn("/bin/sh", &.{ "sh", "-c", "exit 3" }, .{ .environ = env.environ, .own_group = true });
     const exit = waitOrStop(pid, fds[0]) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 3), exit.code);
 }

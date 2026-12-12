@@ -3,9 +3,9 @@
 //! changes both make to the records, so they make them the same way.
 
 const std = @import("std");
-const sys = @import("sys.zig");
+const sys = @import("zui").os.sys;
 const why = @import("why.zig");
-const log = @import("log.zig");
+const log = @import("zui").os.log;
 const config = @import("config.zig");
 const links_mod = @import("links.zig");
 const library = @import("library.zig");

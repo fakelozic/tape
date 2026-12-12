@@ -3,14 +3,15 @@
 //! the approved prototype shows: a frosted "‹ List" pill and the title at the top, and a frosted
 //! panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
 //! volume, the time, the chapter's name, subtitles and fullscreen. The controls fade after 1.5 s
-//! without the pointer moving, playing or paused (not while the pointer rests on them).
+//! without the pointer moving, playing or paused (not while the pointer rests on them). How the
+//! buttons behave and fade is zui's (controls.zig).
 //!
 //! libmpv is loaded when the first video plays, so the list works without it.
 
 const std = @import("std");
-const sys = @import("../sys.zig");
+const sys = @import("zui").os.sys;
 const why = @import("../why.zig");
-const log = @import("../log.zig");
+const log = @import("zui").os.log;
 const progress = @import("../progress.zig");
 const load = @import("load.zig");
 const gl = @import("gl.zig");
@@ -20,6 +21,7 @@ const fonts_mod = @import("fonts.zig");
 const icons = @import("icons.zig");
 const window_mod = @import("window.zig");
 const theme = @import("ui.zig").theme;
+const controls_mod = @import("controls.zig");
 const text_mod = @import("../text.zig");
 
 const Rect = gfx.Rect;
@@ -220,6 +222,10 @@ pub const Player = struct {
     w: f32 = 0,
     h: f32 = 0,
     hits: std.ArrayList(Hit) = .empty,
+    /// The buttons' hover and press, between frames.
+    controls: controls_mod.Controls,
+    /// What the pointer is on, from the frame on screen: this one's hits are still being made.
+    hot: ?What = null,
     pointer: ?[2]f32 = null,
     last_motion: u64,
     shown: f32 = 1,
@@ -257,7 +263,7 @@ pub const Player = struct {
     /// a `begin` below).
     pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool, volume: f64) why.Error!*Player {
         const api = Mpv.get() catch {
-            log.warnf("player.no_libmpv", "{f}", .{&why.last});
+            log.warnf("player.no_libmpv", "{f}", .{&why.Why.last});
             return why.fail(.library, "libmpv isn't installed, so videos can't play here. Install it with: sudo dnf install mpv-libs", .{});
         };
         // Checked before anything is made: nothing below needs undoing by hand.
@@ -348,6 +354,7 @@ pub const Player = struct {
             .window = window,
             .renderer = renderer,
             .fonts = fonts,
+            .controls = .{ .gpa = gpa },
             .wake_fd = wake_fd,
             .title = gpa.dupe(u8, title) catch "",
             .started_at = start,
@@ -427,6 +434,7 @@ pub const Player = struct {
         for (self.chapters.items) |c| self.gpa.free(c.name);
         self.chapters.deinit(self.gpa);
         self.hits.deinit(self.gpa);
+        self.controls.deinit();
         if (self.failed) |f| self.gpa.free(f);
         self.gpa.free(self.title);
         sys.close(self.wake_fd);
@@ -706,11 +714,15 @@ pub const Player = struct {
         return v;
     }
 
-    /// The picture's shape as shown (its display aspect applied), once the video is loaded.
+    /// The picture's shape as shown (its display aspect applied, and turned if it was filmed
+    /// sideways), once the video is loaded.
     pub fn videoSize(self: *Player) ?[2]i64 {
-        const w = self.getInt("video-params/dw") orelse return null;
-        const h = self.getInt("video-params/dh") orelse return null;
-        return if (w > 0 and h > 0) .{ w, h } else null;
+        const w = self.getInt("video-out-params/dw") orelse return null;
+        const h = self.getInt("video-out-params/dh") orelse return null;
+        if (w <= 0 or h <= 0) return null;
+        // mpv gives the size from before it turns the picture.
+        const turned = @mod(self.getInt("video-out-params/rotate") orelse 0, 180) == 90;
+        return if (turned) .{ h, w } else .{ w, h };
     }
 
     fn getInt(self: *Player, name: [*:0]const u8) ?i64 {
@@ -900,9 +912,27 @@ pub const Player = struct {
         return null;
     }
 
-    fn hoverOn(self: *const Player, what: What) bool {
-        const pt = self.pointer orelse return false;
-        return self.hitAt(pt[0], pt[1]) == what;
+    fn under(self: *const Player) ?What {
+        const pt = self.pointer orelse return null;
+        return self.hitAt(pt[0], pt[1]);
+    }
+
+    /// What the pointer is doing to `what`: while one thing is held, nothing else lights up.
+    fn reaction(self: *const Player, what: What) controls_mod.Reaction {
+        const holds: controls_mod.Holds = .{
+            .hot = if (self.hot) |h| whatId(h) else null,
+            .active = if (self.pressed) |h| whatId(h) else null,
+        };
+        return holds.on(whatId(what), true);
+    }
+
+    /// How far `what` shows its hover and press in this frame.
+    fn react(self: *Player, what: What) controls_mod.Shown {
+        return self.controls.react(whatId(what), self.reaction(what));
+    }
+
+    fn whatId(what: What) u64 {
+        return @as(u64, @backingInt(what)) + 1;
     }
 
     /// Frosted glass over the video in `r`.
@@ -920,8 +950,16 @@ pub const Player = struct {
         self.last_frame = now;
         self.w = w;
         self.h = h;
+        self.hot = self.under();
         self.hits.clearRetainingCapacity();
+        self.controls.begin(now);
         self.animating = false;
+        defer {
+            self.controls.end();
+            // Still fading, or what came under a still pointer isn't what it was on (the pill
+            // went, the controls came back): one more frame.
+            if (self.controls.moving or self.hot != self.under()) self.animating = true;
+        }
         self.wants_frame = false;
         self.glass_used = false;
         const full: Rect = .{ .x = 0, .y = 0, .w = w, .h = h };
@@ -1013,7 +1051,8 @@ pub const Player = struct {
                 self.glass(p, r, pill_h / 2, .squircle);
                 _ = self.fonts.drawText(p, words, st, r.x + 14, centred(r.y + pill_h / 2, st.size), theme.text, null);
                 const over: Rect = .{ .x = r.x + 14 + a + 6, .y = r.y, .w = b + 14, .h = pill_h };
-                _ = self.fonts.drawText(p, "Start over", st, over.x + 6, centred(r.y + pill_h / 2, st.size), if (self.hoverOn(.start_over)) theme.text else theme.accent, null);
+                const over_on = self.react(.start_over);
+                _ = self.fonts.drawText(p, "Start over", st, over.x + 6, centred(r.y + pill_h / 2, st.size), theme.accent.mix(theme.text, over_on.hover).alpha(1 - 0.25 * over_on.press), null);
                 self.hit(over, .start_over);
             }
         }
@@ -1027,7 +1066,8 @@ pub const Player = struct {
         const bw = 14 + 18 + 6 + self.fonts.width(back_words, title_style, p.scale) + 16;
         const back: Rect = .{ .x = edge, .y = edge, .w = bw, .h = pill_h };
         self.glass(p, back, pill_h / 2, .squircle);
-        if (self.hoverOn(.back)) p.box(back, pill_h / 2, .squircle, Color.white(0.08));
+        const back_look = controls_mod.look(controls_mod.colors.plain, self.react(.back));
+        if (back_look.fill.a > 0) p.box(back, pill_h / 2, .squircle, back_look.fill);
         ic.draw(&self.fonts.alpha, p, .back, back.x + 14 + 9, back.y + pill_h / 2, 18, theme.text);
         _ = self.fonts.drawText(p, back_words, title_style, back.x + 14 + 18 + 6, centred(back.y + pill_h / 2, 13), theme.text, null);
         self.hit(back, .back);
@@ -1052,7 +1092,7 @@ pub const Player = struct {
         // Seek bar, in chapters.
         const seek_row: Rect = .{ .x = inner_x - 6, .y = panel.y + 8, .w = inner_w + 12, .h = 24 };
         self.hit(seek_row, .seek);
-        const hot_seek = self.hoverOn(.seek) or self.drag == .seek;
+        const hot_seek = self.reaction(.seek).hovered or self.drag == .seek;
         const th: f32 = if (hot_seek) 7 else 5;
         const track: Rect = .{ .x = inner_x, .y = panel.y + 12 + 8 - th / 2, .w = inner_w, .h = th };
         const total = if (self.duration > 0) self.duration else 1;
@@ -1106,7 +1146,7 @@ pub const Player = struct {
             p.box(vol, 2, .round, Color.white(0.22));
             const level: f32 = if (self.muted) 0 else @floatCast(self.volume / 100);
             if (level > 0) p.box(.{ .x = vol.x, .y = vol.y, .w = vol.w * level, .h = vol.h }, 2, .round, theme.text);
-            if (self.hoverOn(.volume) or self.drag == .volume) p.circle(vol.x + vol.w * level, cy, 5.5, theme.text);
+            if (self.reaction(.volume).hovered or self.drag == .volume) p.circle(vol.x + vol.w * level, cy, 5.5, theme.text);
             x = vol.x + vol.w + 6;
         }
         // The time.
@@ -1203,8 +1243,9 @@ pub const Player = struct {
     }
 
     fn drawButton(self: *Player, p: *gfx.Painter, ic: *icons.Cache, r: Rect, icon: icons.Icon, what: What, on: bool) void {
-        if (self.hoverOn(what)) p.box(r, 11, .squircle, Color.white(if (self.pressed == what) 0.16 else 0.1));
-        ic.draw(&self.fonts.alpha, p, icon, r.x + r.w / 2, r.y + r.h / 2, 20, if (on) theme.accent else theme.text);
+        const look = controls_mod.look(controls_mod.colors.player, self.react(what));
+        if (look.fill.a > 0) p.box(r, 11, .squircle, look.fill);
+        ic.draw(&self.fonts.alpha, p, icon, r.x + r.w / 2, r.y + r.h / 2, 20, if (on) theme.accent else look.text);
         self.hit(r, what);
     }
 
@@ -1260,6 +1301,11 @@ pub const Player = struct {
             },
             .leave => {
                 self.pointer = null;
+                // While a button is held the pointer doesn't leave, unless the compositor took
+                // the press: its release never comes. A seek ends where it got to.
+                if (self.drag == .seek) if (self.scrub) |at| self.seekTo(at, true);
+                self.pressed = null;
+                self.drag = .none;
                 return .redraw;
             },
             .button => |b| {
@@ -1337,8 +1383,8 @@ pub const Player = struct {
             .key => |k| {
                 if (!k.pressed) return .none;
                 const ks = @import("app.zig").keysyms;
-                // Caps Lock (or Shift) gives 'K' for k: the same key.
-                const sym = ks.lower(k.sym);
+                // The key's own letter, whatever Caps Lock, Shift or the layout makes of it.
+                const sym = k.shortcut;
                 // Single keys only: Ctrl and Alt combinations belong to the desktop.
                 if ((k.ctrl or k.alt) and sym != ks.Escape) return .none;
                 // Seeks show their badge, not the controls: hidden, they stay hidden (the badge

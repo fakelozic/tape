@@ -2,10 +2,11 @@
 //! nothing at all (Mesa's surfaceless platform), so tests can draw frames without a screen.
 
 const std = @import("std");
+const env = @import("../env.zig");
 const load = @import("load.zig");
 const why = @import("../why.zig");
-const log = @import("../log.zig");
-const sys = @import("../sys.zig");
+const log = @import("zui").os.log;
+const sys = @import("zui").os.sys;
 
 /// Where distributions put NVIDIA's EGL vendor file (glvnd's own two folders).
 const nvidia_vendor_files = [_][*:0]const u8{
@@ -22,11 +23,11 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 /// them (`TAPE_EGL_ALL`). Nothing is changed when the person chose vendors themselves.
 /// `TAPE_EGL_ONLY`: a vendor file to use instead (for the tests).
 pub fn preferNvidia() bool {
-    if (sys.getenv("__EGL_VENDOR_LIBRARY_FILENAMES") != null or sys.getenv("__EGL_VENDOR_LIBRARY_DIRS") != null) return false;
+    if (env.get("__EGL_VENDOR_LIBRARY_FILENAMES") != null or env.get("__EGL_VENDOR_LIBRARY_DIRS") != null) return false;
     // A handed-over Wayland socket can't be used by a second start.
-    if (sys.getenv("TAPE_EGL_ALL") != null or sys.getenv("WAYLAND_SOCKET") != null) return false;
+    if (env.get("TAPE_EGL_ALL") != null or env.get("WAYLAND_SOCKET") != null) return false;
     var given: sys.Path = undefined;
-    const file: [*:0]const u8 = if (sys.getenv("TAPE_EGL_ONLY")) |g| blk: {
+    const file: [*:0]const u8 = if (env.get("TAPE_EGL_ONLY")) |g| blk: {
         given = sys.Path.from(g) catch return false;
         break :blk given.z();
     } else blk: {
@@ -34,7 +35,7 @@ pub fn preferNvidia() bool {
         for (nvidia_vendor_files) |f| if (sys.stat(f, true)) |_| break :blk f else |_| {};
         return false;
     };
-    // libc's environment: the one glvnd reads. tape's own (`sys.environ`, for its helpers) is
+    // libc's environment: the one glvnd reads. tape's own (`env.environ`, for its helpers) is
     // left as it was.
     if (setenv("__EGL_VENDOR_LIBRARY_FILENAMES", file, 1) != 0) return false;
     log.notef("egl.vendor", "{s} alone", .{file});
