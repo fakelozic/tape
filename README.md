@@ -1,4 +1,4 @@
-# tape
+# <img src="packaging/tape.svg" width="64" height="64" align="middle" alt=""> tape
 
 YouTube videos to watch later, downloaded, without a browser.
 
