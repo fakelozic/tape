@@ -8,6 +8,7 @@
 const std = @import("std");
 const gl = @import("gl.zig");
 const why = @import("../why.zig");
+const Use = @import("atlas.zig").Use;
 const sys = @import("zui").os.sys;
 const log = @import("zui").os.log;
 const private_file = @import("zui").os.private_file;
@@ -463,6 +464,8 @@ pub const Painter = struct {
     gpa: std.mem.Allocator,
     instances: std.ArrayList(Instance) = .empty,
     batches: std.ArrayList(Batch) = .empty,
+    /// What the frame shows from the atlases.
+    uses: std.ArrayList(Use) = .empty,
     scale: f32 = 1,
     /// In physical pixels.
     clip: [4]f32 = .{ 0, 0, 1e9, 1e9 },
@@ -477,6 +480,7 @@ pub const Painter = struct {
     pub fn reset(self: *Painter, scale: f32) void {
         self.instances.clearRetainingCapacity();
         self.batches.clearRetainingCapacity();
+        self.uses.clearRetainingCapacity();
         self.dx = 0;
         self.dy = 0;
         self.scale = scale;
@@ -488,6 +492,7 @@ pub const Painter = struct {
     pub fn deinit(self: *Painter) void {
         self.instances.deinit(self.gpa);
         self.batches.deinit(self.gpa);
+        self.uses.deinit(self.gpa);
     }
 
     /// Only draws inside `r` (logical pixels) until `popClip`. Nested clips intersect.
@@ -521,6 +526,33 @@ pub const Painter = struct {
     /// A logical point in physical pixels.
     pub fn toPhys(self: *const Painter, x: f32, y: f32) [2]f32 {
         return .{ (x + self.dx) * self.scale, (y + self.dy) * self.scale };
+    }
+
+    /// A shape from an atlas, still to be given its place (`place`) or left out (`leaveOut`).
+    /// Null without the memory for it: then there is no shape either.
+    pub fn use(self: *Painter, texture: gl.Uint, u: struct { at: [2]f32, picture: @FieldType(Use, "picture"), color: bool }, color: Color) ?Use {
+        self.uses.ensureUnusedCapacity(self.gpa, 1) catch return null;
+        const n = self.instances.items.len;
+        if (u.color) {
+            self.imagePhysical(texture, 0, 0, 0, 0, @splat(0), color.a);
+        } else self.mask(texture, 0, 0, 0, 0, @splat(0), color);
+        if (self.instances.items.len == n) return null;
+        const made: Use = .{ .instance = @intCast(n), .at = u.at, .picture = u.picture, .color = u.color };
+        self.uses.appendAssumeCapacity(made);
+        self.leaveOut(made);
+        return made;
+    }
+
+    /// Puts the shape of `u` where its picture goes (`x`, `y`, `w`, `h`, physical pixels).
+    pub fn place(self: *Painter, u: Use, rect: [4]f32, uv: [4]f32) void {
+        const inst = &self.instances.items[u.instance];
+        inst.rect = rect;
+        inst.uv = uv;
+    }
+
+    /// The shape of `u` shows nothing: it is far outside any window.
+    pub fn leaveOut(self: *Painter, u: Use) void {
+        self.place(u, .{ -1e6, -1e6, 0, 0 }, @splat(0));
     }
 
     fn add(self: *Painter, texture: gl.Uint, inst: Instance) void {

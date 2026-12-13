@@ -378,7 +378,7 @@ fn winding(o: *const Outline, p: Vec) i32 {
     return w;
 }
 
-const Key = struct { icon: Icon, size: u32 };
+pub const Key = struct { icon: Icon, size: u32 };
 const Entry = struct { slot: atlas_mod.Slot, generation: u32 };
 
 /// Icons drawn so far, by size, in the alpha atlas they share with glyphs.
@@ -392,26 +392,32 @@ pub const Cache = struct {
         const px: u32 = @intFromFloat(@round(size * s));
         if (px == 0) return;
         const key: Key = .{ .icon = icon, .size = px };
-        const slot = blk: {
-            if (self.entries.get(key)) |e| if (e.generation == atlas.generation) break :blk e.slot;
-            // Never fits: don't empty the atlas for it (every frame).
-            if (!atlas.couldHold(px, px)) return;
-            const slot = atlas.alloc(px, px) orelse b: {
-                atlas.clear();
-                break :b atlas.alloc(px, px) orelse return;
-            };
-            const pixels = self.gpa.alloc(u8, px * px) catch return;
-            defer self.gpa.free(pixels);
-            render(self.gpa, icon, px, pixels) catch return;
-            atlas.put(slot, pixels, px);
-            self.entries.put(self.gpa, key, .{ .slot = slot, .generation = atlas.generation }) catch {};
-            break :blk slot;
+        const slot: ?atlas_mod.Slot = self.find(atlas, key) catch |err| switch (err) {
+            error.Full => null, // `Fonts.settle` finds it room
+            error.Undrawable => return,
         };
         const f: f32 = @floatFromInt(px);
         const c = painter.toPhys(cx, cy);
-        const x = @round(c[0] - f / 2);
-        const y = @round(c[1] - f / 2);
-        painter.mask(atlas.texture, x, y, f, f, atlas.uv(slot), color);
+        const at = [2]f32{ @round(c[0] - f / 2), @round(c[1] - f / 2) };
+        const u = painter.use(atlas.texture, .{ .at = at, .picture = .{ .icon = key }, .color = false }, color) orelse return;
+        if (slot) |s_| place(atlas, painter, u, s_);
+    }
+
+    /// Where icon `key` is in the atlas, drawn into it if it wasn't there.
+    pub fn find(self: *Cache, atlas: *atlas_mod.Atlas, key: Key) atlas_mod.Error!atlas_mod.Slot {
+        if (self.entries.get(key)) |e| if (e.generation == atlas.generation) return e.slot;
+        const px = key.size;
+        const slot = try atlas.room(px, px);
+        const pixels = self.gpa.alloc(u8, px * px) catch return error.Undrawable;
+        defer self.gpa.free(pixels);
+        render(self.gpa, key.icon, px, pixels) catch return error.Undrawable;
+        atlas.put(slot, pixels, px);
+        self.entries.put(self.gpa, key, .{ .slot = slot, .generation = atlas.generation }) catch {};
+        return slot;
+    }
+
+    pub fn place(atlas: *const atlas_mod.Atlas, painter: *gfx.Painter, u: atlas_mod.Use, slot: atlas_mod.Slot) void {
+        painter.place(u, .{ u.at[0], u.at[1], @floatFromInt(slot.w), @floatFromInt(slot.h) }, atlas.uv(slot));
     }
 };
 

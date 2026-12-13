@@ -8,6 +8,8 @@ const load = @import("load.zig");
 const why = @import("../why.zig");
 const gfx = @import("gfx.zig");
 const atlas_mod = @import("atlas.zig");
+const icons_mod = @import("icons.zig");
+const log = @import("zui").os.log;
 const Atlas = atlas_mod.Atlas;
 
 // ---------------------------------------------------------------------------------------------
@@ -181,7 +183,7 @@ const LoadedFace = struct { path: [:0]const u8, index: u32, hb: *HbFace, color: 
 
 const SizedKey = struct { chain: u8, face: u16, px64: u32 };
 
-const GlyphKey = struct { chain: u8, face: u16, px64: u32, glyph: u32, sub: u8 };
+pub const GlyphKey = struct { chain: u8, face: u16, px64: u32, glyph: u32, sub: u8 };
 
 const Glyph = struct {
     slot: atlas_mod.Slot,
@@ -265,11 +267,11 @@ pub const Fonts = struct {
             .buffer = hb.hb_buffer_create(),
             .draw = draw,
             .paint = paint,
-            .alpha = Atlas.init(gpa, 1024, .alpha, false) catch return why.fail(.library, "out of memory", .{}),
+            .alpha = Atlas.init(gpa, 1024, 2048, .alpha, false) catch return why.fail(.library, "out of memory", .{}),
             // Emoji only, and few: a quarter of the text atlas's area (1 MB, not 4), enough for
-            // ~600 at 1x; when full it is emptied and redrawn as needed. Made (in memory and on
-            // the GPU) with the first emoji: most lists never show one.
-            .colour = Atlas.init(gpa, 512, .rgba, true) catch return why.fail(.library, "out of memory", .{}),
+            // ~600 at 1x; when full it is emptied and redrawn as needed (`settle`). Made (in memory
+            // and on the GPU) with the first emoji: most lists never show one.
+            .colour = Atlas.init(gpa, 512, 1024, .rgba, true) catch return why.fail(.library, "out of memory", .{}),
             .strings = .init(gpa),
         };
     }
@@ -413,6 +415,20 @@ pub const Fonts = struct {
         return 0;
     }
 
+    /// A face that has both the key and the cap around it, so a keycap is never put together from
+    /// two fonts: a colour one first if it asks to be an emoji, else a plain one first.
+    fn faceForKeycap(self: *Fonts, chain_index: u8, k: Keycap) ?u16 {
+        for ([_]bool{ k.emoji, !k.emoji }) |color| {
+            for (self.chain(chain_index).faces.items, 0..) |*f, i| {
+                const cs = f.charset orelse continue;
+                if (f.failed or f.emoji != color) continue;
+                if (self.fc.FcCharSetHasChar(cs, k.key) == 0 or self.fc.FcCharSetHasChar(cs, 0x20E3) == 0) continue;
+                if (self.face(chain_index, @intCast(i)) != null) return @intCast(i);
+            }
+        }
+        return null;
+    }
+
     fn primaryFace(self: *Fonts, ci: u8) ?u16 {
         for (self.chain(ci).faces.items, 0..) |f, i| if (!f.emoji) return @intCast(i);
         return null;
@@ -502,6 +518,11 @@ pub const Fonts = struct {
             const at = pos;
             const cp: ?u21 = if (pos < text.len) lossy(text, &pos) else null;
             const f: ?u16 = if (cp) |c| blk: {
+                if (keycap(text[at..])) |k| {
+                    // Keep the whole sequence in one run even if only the key is available.
+                    pos = at + k.len;
+                    break :blk self.faceForKeycap(ci, k) orelse self.faceFor(ci, k.key, false);
+                }
                 // Marks, joiners and selectors stay with what they follow.
                 if (run_face != null and joins(c)) break :blk run_face;
                 const next_is_vs16 = pos + 3 <= text.len and std.mem.eql(u8, text[pos..][0..3], "\u{FE0F}");
@@ -571,7 +592,8 @@ pub const Fonts = struct {
                 if (mid == lo) break;
                 if (self.shape(text[0..mid], style, scale).width <= room) lo = mid else hi = mid - 1;
             }
-            cut = lo;
+            // The search probes code points and can stop inside a keycap or a combining sequence.
+            cut = @import("zui").text.graphemePrefix(text, lo).len;
         }
         if (cut > text.len) cut = text.len;
         // Never leave half a character, or a space before the dots.
@@ -580,20 +602,27 @@ pub const Fonts = struct {
         return cut;
     }
 
-    fn glyph(self: *Fonts, p: Placed, px64: u32, sub: u8) ?Glyph {
-        const key: GlyphKey = .{ .chain = p.chain, .face = p.face, .px64 = px64, .glyph = p.glyph, .sub = sub };
-        if (self.glyphs.get(key)) |g| {
-            const atlas = if (g.color) &self.colour else &self.alpha;
-            if (g.generation == atlas.generation) return g;
-        }
-        const weight: Weight = switch (p.chain / 2) {
+    /// The glyph, if it is in its atlas now (or has no pixels, as a space: then it needs none).
+    fn held(self: *Fonts, key: GlyphKey) ?Glyph {
+        const g = self.glyphs.get(key) orelse return null;
+        const atlas = if (g.color) &self.colour else &self.alpha;
+        return if (g.empty or g.generation == atlas.generation) g else null;
+    }
+
+    fn fontOf(self: *Fonts, key: GlyphKey) ?Sized {
+        const weight: Weight = switch (key.chain / 2) {
             0 => .regular,
             1 => .medium,
             2 => .semibold,
             else => .bold,
         };
-        const s = self.sizedFont(p.chain, p.face, px64, weight) orelse return null;
-        const g = self.rasterize(s, p.glyph, sub) orelse return null;
+        return self.sizedFont(key.chain, key.face, key.px64, weight);
+    }
+
+    /// The glyph, drawn into its atlas if it wasn't there.
+    fn find(self: *Fonts, s: Sized, key: GlyphKey) atlas_mod.Error!Glyph {
+        if (self.held(key)) |g| return g;
+        const g = try self.rasterize(s, key.glyph, key.sub);
         self.glyphs.put(self.gpa, key, g) catch {};
         return g;
     }
@@ -606,7 +635,10 @@ pub const Fonts = struct {
         return if (@abs(k - 1) <= 0.1) k else 1;
     }
 
-    fn rasterize(self: *Fonts, s: Sized, id: u32, sub: u8) ?Glyph {
+    fn rasterize(self: *Fonts, s: Sized, id: u32, sub: u8) atlas_mod.Error!Glyph {
+        const atlas = if (s.color) &self.colour else &self.alpha;
+        // Not drawn only to find there is no room.
+        if (atlas.full) return error.Full;
         const r = self.raster;
         const dx: f32 = @as(f32, @floatFromInt(sub)) * 64.0 / 3.0;
         const image = if (s.color) blk: {
@@ -618,20 +650,12 @@ pub const Fonts = struct {
             r.hb_raster_draw_glyph(self.draw, s.font, id);
             break :blk r.hb_raster_draw_render(self.draw);
         };
-        const img = image orelse return null;
+        const img = image orelse return error.Undrawable;
         defer if (s.color) r.hb_raster_paint_recycle_image(self.paint, img) else r.hb_raster_draw_recycle_image(self.draw, img);
         var e: RasterExtents = undefined;
         r.hb_raster_image_get_extents(img, &e);
-        const atlas = if (s.color) &self.colour else &self.alpha;
         if (e.width == 0 or e.height == 0) return .{ .slot = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, .left = 0, .top = 0, .color = s.color, .generation = atlas.generation, .empty = true };
-        // Bigger than the whole atlas: emptying it would not help, and would throw away every
-        // other glyph each time this one is asked for.
-        if (!atlas.couldHold(e.width, e.height)) return null;
-        const slot = atlas.alloc(e.width, e.height) orelse blk: {
-            // Full: start again. Glyphs drawn earlier this frame are drawn again next frame.
-            atlas.clear();
-            break :blk atlas.alloc(e.width, e.height) orelse return null;
-        };
+        const slot = try atlas.room(e.width, e.height);
         const pixels = r.hb_raster_image_get_buffer(img);
         // HarfBuzz's rows go bottom to top.
         for (0..e.height) |y| {
@@ -682,13 +706,87 @@ pub const Fonts = struct {
         return (head.width + dots.width) / s;
     }
 
+    /// Call when the frame is built, before `upload`. Usually there is nothing to do. If an atlas
+    /// had no room for something the frame shows, it is emptied of what earlier frames left and
+    /// packed with this one's pictures (growing, up to its limit, if they need it), and the
+    /// frame's shapes are pointed at their new places. The frame itself isn't built again, so
+    /// nothing in it (fades, hits, tooltips) happens twice.
+    pub fn settle(self: *Fonts, painter: *gfx.Painter, icons: *icons_mod.Cache) void {
+        if (self.alpha.full) self.pack(&self.alpha, painter, icons);
+        if (self.colour.full) self.pack(&self.colour, painter, icons);
+    }
+
+    fn pack(self: *Fonts, atlas: *Atlas, painter: *gfx.Painter, icons: *icons_mod.Cache) void {
+        var hash = std.hash.Wyhash.init(0);
+        for (painter.uses.items) |u| if (u.color == (atlas == &self.colour)) std.hash.autoHash(&hash, u.picture);
+        const uses = hash.final();
+        if (atlas.short) |s| if (s.generation == atlas.generation and s.uses == uses) {
+            // The same frame that didn't fit before: the same is left out, with nothing drawn
+            // again (`full` stays set meanwhile, so nothing new goes in).
+            _ = self.packUses(atlas, painter, icons);
+            atlas.full = false;
+            return;
+        };
+        atlas.short = null;
+        atlas.full = false;
+        atlas.clear();
+        const name = if (atlas == &self.colour) "colour" else "alpha";
+        while (!self.packUses(atlas, painter, icons)) {
+            atlas.full = false;
+            // More than fits at all, or no memory: what didn't fit isn't shown.
+            if (!atlas.grow()) {
+                atlas.short = .{ .generation = atlas.generation, .uses = uses };
+                log.notef("text.atlas", "{s} {d} px can't hold one frame's {d} pictures; some are left out", .{ name, atlas.size, painter.uses.items.len });
+                return;
+            }
+        }
+        log.eventf("text.atlas", "{s} packed again at {d} px", .{ name, atlas.size });
+    }
+
+    /// Gives every shape from `atlas` its place there. False if some didn't fit: those are left
+    /// out. Buttons' icons go first, then from the top of the picture (a menu, the dock) down.
+    fn packUses(self: *Fonts, atlas: *Atlas, painter: *gfx.Painter, icons: *icons_mod.Cache) bool {
+        var all = true;
+        for ([_]bool{ true, false }) |want_icon| {
+            var i = painter.uses.items.len;
+            while (i > 0) {
+                i -= 1;
+                const u = painter.uses.items[i];
+                if (u.color != (atlas == &self.colour) or (u.picture == .icon) != want_icon) continue;
+                self.placeUse(atlas, painter, icons, u) catch |err| {
+                    painter.leaveOut(u);
+                    if (err == error.Full) all = false;
+                };
+            }
+        }
+        return all;
+    }
+
+    fn placeUse(self: *Fonts, atlas: *Atlas, painter: *gfx.Painter, icons: *icons_mod.Cache, u: atlas_mod.Use) atlas_mod.Error!void {
+        switch (u.picture) {
+            .icon => |key| icons_mod.Cache.place(atlas, painter, u, try icons.find(atlas, key)),
+            .glyph => |key| placeGlyph(atlas, painter, u, try self.find(self.fontOf(key) orelse return error.Undrawable, key)),
+        }
+    }
+
+    fn placeGlyph(atlas: *const Atlas, painter: *gfx.Painter, u: atlas_mod.Use, g: Glyph) void {
+        // A space: it was given a shape only because the atlas was full.
+        if (g.empty) return painter.leaveOut(u);
+        painter.place(u, .{
+            u.at[0] + @as(f32, @floatFromInt(g.left)),
+            u.at[1] - @as(f32, @floatFromInt(g.top)),
+            @floatFromInt(g.slot.w),
+            @floatFromInt(g.slot.h),
+        }, atlas.uv(g.slot));
+    }
+
     /// Makes the atlas textures, so glyphs can name them before their first upload.
     pub fn attach(self: *Fonts, r: *const gfx.Renderer) void {
         self.alpha.upload(r);
         self.colour.upload(r);
     }
 
-    /// Sends new glyphs to the GPU; call before drawing a frame.
+    /// Sends new glyphs to the GPU; call before drawing a frame, after `settle`.
     pub fn upload(self: *Fonts, r: *const gfx.Renderer) void {
         self.alpha.upload(r);
         self.colour.upload(r);
@@ -697,17 +795,23 @@ pub const Fonts = struct {
     pub fn drawGlyph(self: *Fonts, painter: *gfx.Painter, p: Placed, px64: u32, px: f32, py: f32, color: gfx.Color) void {
         const whole = @floor(px);
         const sub: u8 = @intFromFloat(@min(2, @floor((px - whole) * 3)));
-        const g = self.glyph(p, px64, sub) orelse return;
-        if (g.empty) return;
-        const gx = whole + @as(f32, @floatFromInt(g.left));
-        const gy = @round(py) - @as(f32, @floatFromInt(g.top));
-        const w: f32 = @floatFromInt(g.slot.w);
-        const h: f32 = @floatFromInt(g.slot.h);
-        if (g.color) {
-            painter.imagePhysical(self.colour.texture, gx, gy, w, h, self.colour.uv(g.slot), color.a);
-        } else {
-            painter.mask(self.alpha.texture, gx, gy, w, h, self.alpha.uv(g.slot), color);
+        const key: GlyphKey = .{ .chain = p.chain, .face = p.face, .px64 = px64, .glyph = p.glyph, .sub = sub };
+        var in_color = false;
+        const g: ?Glyph = self.held(key) orelse blk: {
+            const s = self.fontOf(key) orelse return;
+            in_color = s.color;
+            break :blk self.find(s, key) catch |err| switch (err) {
+                error.Full => null, // `settle` finds it room
+                error.Undrawable => return,
+            };
+        };
+        if (g) |got| {
+            if (got.empty) return;
+            in_color = got.color;
         }
+        const atlas = if (in_color) &self.colour else &self.alpha;
+        const u = painter.use(atlas.texture, .{ .at = .{ whole, @round(py) }, .picture = .{ .glyph = key }, .color = in_color }, color) orelse return;
+        if (g) |got| placeGlyph(atlas, painter, u, got);
     }
 };
 
@@ -749,6 +853,18 @@ fn joins(c: u21) bool {
         (c >= 0x900 and c <= 0x903) or (c >= 0x93A and c <= 0x94F) or (c >= 0x951 and c <= 0x957) or (c >= 0x962 and c <= 0x963);
 }
 
+const Keycap = struct { key: u21, len: usize, emoji: bool };
+
+/// Whether `text` starts with a keycap ("1️⃣", "#⃣"): a key, perhaps the mark that asks for an
+/// emoji, and the cap.
+fn keycap(text: []const u8) ?Keycap {
+    const cap = "\u{20E3}";
+    if (text.len == 0 or !(std.ascii.isDigit(text[0]) or text[0] == '#' or text[0] == '*')) return null;
+    if (std.mem.startsWith(u8, text[1..], cap)) return .{ .key = text[0], .len = 1 + cap.len, .emoji = false };
+    if (std.mem.startsWith(u8, text[1..], "\u{FE0F}" ++ cap)) return .{ .key = text[0], .len = 1 + 3 + cap.len, .emoji = true };
+    return null;
+}
+
 /// Pictographs that should come from a colour face even when a text face has them.
 fn isEmoji(c: u21) bool {
     return (c >= 0x1F300 and c <= 0x1FAFF) or (c >= 0x2600 and c <= 0x27BF and c != 0x2713 and c != 0x2714) or (c >= 0x1F1E6 and c <= 0x1F1FF);
@@ -768,6 +884,13 @@ test "bad UTF-8 is read a byte at a time as U+FFFD" {
     try t.expectEqual(s.len, pos);
 }
 
+test "keycaps are read whole" {
+    const t = std.testing;
+    try t.expectEqual(Keycap{ .key = '1', .len = 7, .emoji = true }, keycap("1\u{FE0F}\u{20E3} more").?);
+    try t.expectEqual(Keycap{ .key = '#', .len = 4, .emoji = false }, keycap("#\u{20E3}").?);
+    for ([_][]const u8{ "", "1", "12", "1\u{FE0F}", "1\u{FE0F}2", "a\u{20E3}", "\u{20E3}", "*\xe2\x83" }) |s| try t.expect(keycap(s) == null);
+}
+
 test "right-to-left glyphs are noticed" {
     const ltr = [_]Placed{ .{ .chain = 0, .face = 0, .glyph = 1, .x = 0, .y = 0, .cluster = 0 }, .{ .chain = 0, .face = 0, .glyph = 2, .x = 5, .y = 0, .cluster = 1 } };
     const rtl = [_]Placed{ .{ .chain = 0, .face = 0, .glyph = 1, .x = 0, .y = 0, .cluster = 2 }, .{ .chain = 0, .face = 0, .glyph = 2, .x = 5, .y = 0, .cluster = 0 } };
@@ -783,4 +906,34 @@ test "x-heights are fitted to whole pixels, gently" {
     try t.expectEqual(@as(f32, 1), Fonts.xHeightFit(std.math.nan(f32)));
     // Tiny text would change shape too much: left alone.
     try t.expectEqual(@as(f32, 1), Fonts.xHeightFit(3.4));
+}
+
+test "a keycap stays together when no face covers the cap" {
+    var fonts = try Fonts.init(std.testing.allocator);
+    defer fonts.deinit();
+    var fc = fonts.fc.*;
+    const KeysOnly = struct {
+        fn has(_: *const FcCharSet, cp: u32) callconv(.c) c_int {
+            return @intFromBool(cp == '1');
+        }
+    };
+    fc.FcCharSetHasChar = KeysOnly.has;
+    fonts.fc = &fc;
+    const line = fonts.shape("1\u{FE0F}\u{20E3}", .{}, 1);
+    try std.testing.expect(line.glyphs.len != 0);
+    for (line.glyphs) |g| try std.testing.expectEqual(@as(u32, 0), g.cluster);
+}
+
+test "truncating mixed direction text never splits a keycap" {
+    var fonts = try Fonts.init(std.testing.allocator);
+    defer fonts.deinit();
+    const prefix = "שלום ";
+    const cap = "1\u{FE0F}\u{20E3}";
+    const line = prefix ++ cap ++ " long title";
+    const width = fonts.width(line, .{}, 1);
+    var max: f32 = 0;
+    while (max < width) : (max += 0.5) {
+        const cut = fonts.fit(line, .{}, 1, max);
+        try std.testing.expect(cut <= prefix.len or cut >= prefix.len + cap.len);
+    }
 }

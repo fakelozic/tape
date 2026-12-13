@@ -123,6 +123,7 @@ pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, 
         ui_mod.Ui.drawWindow(&painter, fw - 0, fh - 0, true, true);
         ui.draw(&painter, &screen, fw, fh, 2 * std.time.ns_per_s);
     }
+    fonts.settle(&painter, &ui.icons);
     fonts.upload(&renderer);
     // The surface includes the margin.
     const sw: u32 = @intFromFloat(@round((fw + 2 * margin) * scale));

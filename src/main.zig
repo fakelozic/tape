@@ -167,4 +167,5 @@ test {
     _ = @import("gui/player.zig");
     _ = @import("gui/controls.zig");
     _ = @import("gui/fit.zig");
+    _ = @import("gui/settle_test.zig");
 }

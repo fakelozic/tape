@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const release = optimize != .debug;
     const strip = b.option(bool, "strip", "Leave out symbols (default: in release builds)") orelse release;
-    const version = b.option([]const u8, "version", "The version tape reports") orelse "0.1.0";
+    const version = b.option([]const u8, "version", "The version tape reports") orelse @import("zui").packageVersion(b, @embedFile("build.zig.zon"));
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
 

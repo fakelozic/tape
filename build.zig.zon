@@ -1,12 +1,12 @@
 .{
     .name = .tape,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x9eeba5e11e145dbc,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zui = .{
-            .url = "git+https://github.com/fakelozic/zui#1beb6361bceb0c9b68ed46ae80640223c86e4ea767e9ac7fdcaf8733b55af830",
-            .hash = "zui-0.0.1-AKvLmO1GOgD-j436G0kiPMmTeiERzWm0nSp5w2SMek4D",
+            .url = "git+https://github.com/fakelozic/zui#012bb9308cd00d9b78c1f68a72b81809629dff220bdb9c13242bc20934751450",
+            .hash = "zui-0.1.0-AKvLmAHGRAAtSV5TXCoLhfb83SV7LXGCUY7UkeakEWS0",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md" },

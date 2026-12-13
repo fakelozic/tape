@@ -187,8 +187,6 @@ pub const App = struct {
     /// When to give freed memory back to the system: 2 s after the last frame drawn (starting up,
     /// thumbnails, a refresh leave much of it freed but held). Never while frames keep coming.
     trim_at: ?u64 = null,
-    /// The last frame emptied a glyph atlas (so it was drawn again).
-    redrew_for_atlas: bool = false,
     /// Another tape's download (`tape download` in a terminal), looked at twice a second at most:
     /// each look takes the lock file's shared lock for a moment, which a download starting then
     /// would find taken.
@@ -1497,7 +1495,6 @@ pub const App = struct {
         // Every frame, the player's too: lines it shaped (its clock, the seek bar's tooltip) are
         // forgotten once unused, not kept until the list draws again.
         self.fonts.nextFrame();
-        const generations = self.fonts.alpha.generation +% self.fonts.colour.generation;
         const frame = self.window.begin();
         _ = self.frame_arena.reset(.retain_capacity);
         const arena = self.frame_arena.allocator();
@@ -1531,18 +1528,15 @@ pub const App = struct {
             if (self.ui.hand != hand) self.window.setAppCursor(if (self.ui.hand) .pointer else .default);
             if (hits_file) |path| self.dumpHits(arena, path);
         }
+        // If a glyph atlas filled up on the way, every glyph and icon of this frame gets its place
+        // again before anything is shown.
+        self.fonts.settle(&self.painter, &self.ui.icons);
         self.fonts.upload(&self.renderer);
         if (self.player) |p| p.render(frame.w, frame.h);
         self.renderer.draw(&self.painter, frame.w, frame.h, gfx.clear);
         self.window.present(ui_mod.theme.window_radius);
         if (self.player) |p| p.presented();
-        // A glyph atlas filled up and was emptied while drawing: glyphs drawn before that came
-        // out wrong. Draw once more (not again and again, if a frame can never fit).
-        const emptied = self.fonts.alpha.generation +% self.fonts.colour.generation != generations;
-        const again = emptied and !self.redrew_for_atlas;
-        self.redrew_for_atlas = emptied;
-        const animating = if (self.player) |p| p.animating else self.ui.animating;
-        self.dirty = animating or again;
+        self.dirty = if (self.player) |p| p.animating else self.ui.animating;
     }
 
     /// For the window tests: where every button is, as JSON lines, after each frame.

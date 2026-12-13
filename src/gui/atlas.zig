@@ -1,19 +1,42 @@
 //! A texture of small pictures (glyphs, icons) packed in shelves. Pixels are kept on the CPU too,
 //! so packing works without a GPU (tests) and only the changed rows are uploaded.
-//! When it is full it is emptied, and everything in it is drawn again on demand: `generation`
-//! tells the caches their entries are stale.
+//! When a picture doesn't fit, nothing is thrown away while the frame is being built (shapes
+//! already in it point at the pixels): the atlas only notes it is `full`. Once the frame is built,
+//! and before any of it is uploaded, `Fonts.settle` empties it, packs what the frame shows, and
+//! lets it grow (to `limit`) only if that alone doesn't fit. `generation` tells the caches their
+//! entries are stale.
 //! A lazy atlas (the colour one: emoji are rare) has no pixels, on the CPU or the GPU, until the
 //! first picture goes in; its texture name exists from the start, so it can be drawn with.
 
 const std = @import("std");
 const gfx = @import("gfx.zig");
 const gl = @import("gl.zig");
+const fonts = @import("fonts.zig");
+const icons = @import("icons.zig");
 
 pub const Slot = struct { x: u32, y: u32, w: u32, h: u32 };
+
+/// Why a glyph or an icon has no slot: no room left in the atlas this frame, or it can't be drawn
+/// at all.
+pub const Error = error{ Full, Undrawable };
+
+/// What a shape of the frame shows from an atlas, so that it can be found its place again without
+/// building the frame again.
+pub const Use = struct {
+    /// Which of the painter's shapes.
+    instance: u32,
+    /// The pen on the baseline (a glyph) or the top left corner (an icon), physical pixels.
+    at: [2]f32,
+    picture: union(enum) { glyph: fonts.GlyphKey, icon: icons.Key },
+    /// In the colour atlas, not the alpha one.
+    color: bool,
+};
 
 pub const Atlas = struct {
     gpa: std.mem.Allocator,
     size: u32,
+    /// `size` never grows past this. OpenGL ES 3 promises textures of 2048.
+    limit: u32,
     format: gfx.Renderer.Format,
     /// Empty until the first `alloc` for a lazy atlas.
     pixels: []u8 = &.{},
@@ -26,9 +49,14 @@ pub const Atlas = struct {
     dirty: ?[2]u32 = null,
     texture: gl.Uint = 0,
     generation: u32 = 1,
+    /// Something this frame shows didn't fit: `Fonts.settle` must pack it again.
+    full: bool = false,
+    /// What was packed when not all of it fitted even at `limit` (`Fonts.settle`): the same again
+    /// would only leave the same out.
+    short: ?struct { generation: u32, uses: u64 } = null,
 
-    pub fn init(gpa: std.mem.Allocator, size: u32, format: gfx.Renderer.Format, lazy: bool) !Atlas {
-        var a: Atlas = .{ .gpa = gpa, .size = size, .format = format };
+    pub fn init(gpa: std.mem.Allocator, size: u32, limit: u32, format: gfx.Renderer.Format, lazy: bool) !Atlas {
+        var a: Atlas = .{ .gpa = gpa, .size = size, .limit = limit, .format = format };
         if (!lazy) try a.makePixels();
         return a;
     }
@@ -50,13 +78,25 @@ pub const Atlas = struct {
         return if (self.format == .rgba) 4 else 1;
     }
 
-    /// Whether a `w`×`h` picture fits in an empty atlas (if not, emptying it won't help).
+    /// Whether a `w`×`h` picture fits in an empty atlas as big as this one may get (if not,
+    /// emptying it won't help).
     pub fn couldHold(self: *const Atlas, w: u32, h: u32) bool {
-        return w +| 2 <= self.size and h +| 2 <= self.size;
+        return w +| 2 <= self.limit and h +| 2 <= self.limit;
+    }
+
+    /// Room for a picture the frame being built shows, or `Full`: from then on this frame's new
+    /// pictures wait for `Fonts.settle`, and what is in the atlas stays.
+    pub fn room(self: *Atlas, w: u32, h: u32) Error!Slot {
+        if (!self.couldHold(w, h)) return error.Undrawable;
+        if (self.full) return error.Full;
+        return self.alloc(w, h) orelse {
+            self.full = true;
+            return error.Full;
+        };
     }
 
     /// Room for a `w`×`h` picture, with a pixel of space around it so filtering never bleeds.
-    /// Null when the atlas is full (call `clear`) or the picture can never fit.
+    /// Null when the atlas is full or the picture is bigger than it.
     pub fn alloc(self: *Atlas, w: u32, h: u32) ?Slot {
         const pw = w + 2;
         const ph = h + 2;
@@ -107,6 +147,22 @@ pub const Atlas = struct {
         self.dirty = .{ 0, self.size };
     }
 
+    /// Twice as wide and tall, and empty. False, with nothing changed, at `limit` or without the
+    /// memory for it.
+    pub fn grow(self: *Atlas) bool {
+        const size = self.size * 2;
+        if (size > self.limit) return false;
+        const pixels = self.gpa.alloc(u8, size * size * self.bpp()) catch return false;
+        self.gpa.free(self.pixels);
+        self.pixels = pixels;
+        self.size = size;
+        // The texture keeps its name (shapes of this frame use it) and gets its new size, whole,
+        // at the next upload.
+        self.stored = false;
+        self.clear();
+        return true;
+    }
+
     /// Texture coordinates of a slot.
     pub fn uv(self: *const Atlas, slot: Slot) [4]f32 {
         const s: f32 = @floatFromInt(self.size);
@@ -137,7 +193,7 @@ pub const Atlas = struct {
 };
 
 test "a lazy atlas has no pixels until the first picture, and empties without making any" {
-    var a = try Atlas.init(std.testing.allocator, 64, .rgba, true);
+    var a = try Atlas.init(std.testing.allocator, 64, 64, .rgba, true);
     defer a.deinit();
     try std.testing.expectEqual(@as(usize, 0), a.pixels.len);
     const gen = a.generation;
@@ -156,7 +212,7 @@ test "a lazy atlas has no pixels until the first picture, and empties without ma
 }
 
 test "packs in shelves and says when full" {
-    var a = try Atlas.init(std.testing.allocator, 64, .alpha, false);
+    var a = try Atlas.init(std.testing.allocator, 64, 64, .alpha, false);
     defer a.deinit();
     const s1 = a.alloc(20, 10).?;
     const s2 = a.alloc(20, 12).?;
