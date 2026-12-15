@@ -38,7 +38,8 @@ pub const theme = struct {
     /// The window's glass over the compositor's blur; nearly solid when there is no blur.
     pub const glass = Color.rgba(0x17191a, 0.74);
     pub const glass_solid = Color.rgba(0x17191a, 0.97);
-    pub const window_radius: f32 = 26;
+    /// The window's corner while it floats (its curve: `gfx.window_exponent`).
+    pub const window_radius: f32 = gfx.window_radius;
 };
 
 const title_style: Style = .{ .size = 13.5, .weight = .semibold };
@@ -554,10 +555,10 @@ pub const Ui = struct {
         const win: Rect = .{ .x = 0, .y = 0, .w = w, .h = h };
         const radius: f32 = if (floating) theme.window_radius else 0;
         if (floating) {
-            p.shadow(win, radius, .squircle, 22, 12, Color.rgba(0x000000, 0.42));
-            p.shadow(win, radius, .squircle, 2, 0, Color.rgba(0x000000, 0.25));
+            p.shadow(win, radius, .window, 22, 12, Color.rgba(0x000000, 0.42));
+            p.shadow(win, radius, .window, 2, 0, Color.rgba(0x000000, 0.25));
         }
-        p.boxBorder(win, radius, .squircle, if (frosted) theme.glass else theme.glass_solid, if (floating) Color.white(0.09) else gfx.clear, if (floating) 1 else 0);
+        p.boxBorder(win, radius, .window, if (frosted) theme.glass else theme.glass_solid, if (floating) Color.white(0.09) else gfx.clear, if (floating) 1 else 0);
     }
 
     fn narrow(self: *const Ui) bool {

@@ -160,6 +160,7 @@ test {
     _ = @import("scope.zig");
     _ = @import("gui/atlas.zig");
     _ = @import("gui/gfx.zig");
+    _ = @import("gui/concentric.zig");
     _ = @import("gui/thumbs.zig");
     _ = @import("gui/window.zig");
     _ = @import("gui/fonts.zig");

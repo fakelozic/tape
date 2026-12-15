@@ -128,6 +128,8 @@ const sponsor = Color.rgba(0xd68c6e, 0.45);
 const track_bg = Color.white(0.22);
 
 const title_style: Style = .{ .size = 13, .weight = .semibold };
+/// The word on the pill that goes back to the list.
+const back_words = "List";
 const time_style: Style = .{ .size = 14, .tabular = true };
 const time_dim_style: Style = .{ .size = 14, .weight = .medium, .tabular = true };
 const chip_style: Style = .{ .size = 12, .weight = .semibold };
@@ -968,7 +970,7 @@ pub const Player = struct {
 
         // The video fills the window, opaque (black where mpv leaves bands, whatever alpha it
         // writes there): the window tells the compositor so, and nothing need go under it.
-        if (self.texture != 0) p.opaqueImage(self.texture, full, radius) else p.box(full, radius, .squircle, Color.hex(0x000000));
+        if (self.texture != 0) p.opaqueImage(self.texture, full, radius, .window) else p.box(full, radius, .window, Color.hex(0x000000));
         if (self.failed) |words| {
             const tw = @min(self.fonts.width(words, message_style, p.scale), w - 48);
             _ = self.fonts.drawText(p, words, message_style, (w - tw) / 2, baseline(h * 0.42, 13), theme.dim, w - 48);
@@ -1062,9 +1064,7 @@ pub const Player = struct {
         defer p.opacity = 1;
 
         // Top: "‹ List" and the title.
-        const back_words = "List";
-        const bw = 14 + 18 + 6 + self.fonts.width(back_words, title_style, p.scale) + 16;
-        const back: Rect = .{ .x = edge, .y = edge, .w = bw, .h = pill_h };
+        const back = backRect(backWidth(self.fonts, p.scale));
         self.glass(p, back, pill_h / 2, .squircle);
         const back_look = controls_mod.look(controls_mod.colors.plain, self.react(.back));
         if (back_look.fill.a > 0) p.box(back, pill_h / 2, .squircle, back_look.fill);
@@ -1083,7 +1083,7 @@ pub const Player = struct {
         }
 
         // The panel.
-        const panel: Rect = .{ .x = edge, .y = h - edge - panel_h, .w = w - 2 * edge, .h = panel_h };
+        const panel = panelRect(w, h);
         self.glass(p, panel, panel_radius, .squircle);
         self.hit(panel, .panel);
         const inner_x = panel.x + 16;
@@ -1193,6 +1193,21 @@ pub const Player = struct {
             self.glass(p, box, 9, .squircle);
             _ = self.fonts.drawText(p, words, tip_style, box.x + 8, centred(box.y + box.h / 2, 11.5), theme.text, tw);
         };
+    }
+
+    /// How wide the "‹ List" pill is at `scale`: the chevron and the word, with room round them.
+    fn backWidth(fonts: *fonts_mod.Fonts, scale: f32) f32 {
+        return 14 + 18 + 6 + fonts.width(back_words, title_style, scale) + 16;
+    }
+
+    /// The "‹ List" pill, `bw` wide, in the top-left corner.
+    fn backRect(bw: f32) Rect {
+        return .{ .x = edge, .y = edge, .w = bw, .h = pill_h };
+    }
+
+    /// The controls' panel along the bottom of a `w`×`h` window.
+    fn panelRect(w: f32, h: f32) Rect {
+        return .{ .x = edge, .y = h - edge - panel_h, .w = w - 2 * edge, .h = panel_h };
     }
 
     /// The badge: a frosted circle (a capsule when the words need more room) on the left for a
@@ -1633,4 +1648,46 @@ test "SponsorBlock chapter titles" {
     try t.expect(!chapterName("[SponsorBlock]: Intermission/Intro Animation").sponsor);
     try t.expectEqualStrings("", chapterName("<Untitled Chapter 2>").name);
     try t.expectEqualStrings("Main part", chapterName("Main part").name);
+}
+
+test "the window's corner is the house corner, and keeps clear of the panel and the List pill" {
+    const t = std.testing;
+    const zui_draw = @import("zui").draw;
+    const concentric = @import("concentric.zig");
+    // Folio's corner, which every one of the person's windows shares. The panel and the pills are
+    // tape's own and aren't fitted to it (see `gfx.window_radius`).
+    try t.expectEqual(@as(f32, 10), gfx.window_radius);
+    try t.expectEqual(gfx.window_radius, theme.window_radius);
+    try t.expectApproxEqAbs(std.math.pow(f32, 2, 1.25), gfx.window_exponent, 1e-5);
+    // Device shapes as the painter draws them: offset by the shadow's margin, scaled, snapped.
+    const Device = struct {
+        fn shape(r: Rect, scale: f32, radius: f32, corner: gfx.Corner) zui_draw.canvas.Shape {
+            const m: f32 = @floatFromInt(window_mod.margin);
+            const b = gfx.snap(.{ (r.x + m) * scale, (r.y + m) * scale, r.w * scale, r.h * scale });
+            const d: zui_draw.DeviceRect = .{ .x0 = @intFromFloat(b[0]), .y0 = @intFromFloat(b[1]), .x1 = @intFromFloat(b[0] + b[2]), .y1 = @intFromFloat(b[1] + b[3]) };
+            return .init(d, radius * scale, gfx.Painter.exponent(corner));
+        }
+    };
+    const Part = struct { rect: Rect, radius: f32, at: concentric.Corner };
+    const min_w: f32 = @floatFromInt(window_mod.min_width);
+    const min_h: f32 = @floatFromInt(window_mod.min_height);
+    var fonts = try fonts_mod.Fonts.init(t.allocator);
+    defer fonts.deinit();
+    for ([_]f32{ 1, 1.25, 1.5, 2, 2.5 }) |scale| for ([_][2]f32{ .{ min_w, min_h }, .{ 860, 660 }, .{ 961, 541 }, .{ 1283, 777 } }) |size| {
+        const window = Device.shape(.{ .x = 0, .y = 0, .w = size[0], .h = size[1] }, scale, theme.window_radius, .window);
+        const parts = [_]Part{
+            .{ .rect = Player.panelRect(size[0], size[1]), .radius = panel_radius, .at = .bottom_left },
+            .{ .rect = Player.panelRect(size[0], size[1]), .radius = panel_radius, .at = .bottom_right },
+            .{ .rect = Player.backRect(Player.backWidth(&fonts, scale)), .radius = pill_h / 2, .at = .top_left },
+        };
+        for (parts) |part| {
+            const b = concentric.band(window, Device.shape(part.rect, scale, part.radius, .squircle), part.at);
+            // All along the part's corner the window's edge stays outside it, and comes no nearer
+            // than the window's sides do. Both shapes are snapped, so the sides are whole device
+            // pixels and the curve's ends meet them: the tolerance is only for float error.
+            const clear = b.least > 0 and b.least >= @min(b.side_x, b.side_y) - 1e-3;
+            if (!clear) std.debug.print("{d}x{d} at {d}, {t}: {any}\n", .{ size[0], size[1], scale, part.at, b });
+            try t.expect(clear);
+        }
+    };
 }

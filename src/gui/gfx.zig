@@ -85,16 +85,34 @@ pub const Rect = struct {
 };
 
 /// How a corner curves: Apple's continuous squircle (a superellipse, as CSS `corner-shape:
-/// squircle`), or a circle's arc (for things that are circles).
-pub const Corner = enum { squircle, round };
+/// squircle`), a circle's arc (for things that are circles), or the window's own corner
+/// (`window_exponent`).
+pub const Corner = enum { squircle, round, window };
 
 /// The squircle's superellipse exponent: |x|^n + |y|^n = r^n in each corner. Any n above 2
 /// meets the straight sides with zero curvature (G2); higher is tighter. The fragment shader's
-/// `box` builds m^5 by multiplying, and the window's blur and opaque regions
-/// (`window.cornerInset`) use this too.
+/// `box` builds m^5 by multiplying.
 pub const squircle_exponent: f32 = 5;
 comptime {
     std.debug.assert(squircle_exponent == 5); // `box` in fragment_source multiplies out m^5
+}
+
+/// The window's corner while it floats: the house corner, radius 10 at exponent 2^1.25 (CSS
+/// `superellipse(1.25)`), the same as Folio's, tally's, buzz's and glance's, so the person's
+/// windows look alike. Rounder than the squircle, and still above 2, so the curve meets the sides
+/// without a jump in curvature (G2). It leaves the square corner by 2.53 px at 45°.
+/// What sits near the corners (the player's panel and pills, the list's capsules) is tape's own
+/// and isn't fitted to this curve: the gap between it and the window's edge is wider at 45° than
+/// along the sides, and that's accepted. The test in player.zig checks that the curve never comes
+/// nearer the panel or the "List" pill than the sides do. The window's blur and opaque regions
+/// (`window.Drawn`, which mirrors `box` below), its resize corners, its
+/// shadow and the video's clip all use these two numbers.
+pub const window_radius: f32 = 10;
+pub const window_exponent: f32 = 2.3784142;
+comptime {
+    // `box` in fragment_source takes the general power for any exponent between its two exact
+    // cases (2: a circle's arc, 5: the squircle).
+    std.debug.assert(window_exponent > 2.001 and window_exponent < 4.999);
 }
 
 const Kind = enum(u8) { shape = 0, shadow = 1, image = 2, mask = 3, blur = 4 };
@@ -161,18 +179,33 @@ const fragment_source =
     \\flat in vec2 v_half;
     \\uniform sampler2D u_tex;
     \\out vec4 frag;
-    \\// Distance to the edge of a box with corners of radius r: round (e = 2) or squircle (e = 5).
+    \\// Distance to the edge of a box with corners of radius r: round (e = 2), squircle (e = 5),
+    \\// or the window's corner (any e between). window.zig's `Drawn.coverage` copies this and the
+    \\// anti-aliasing below for the blur region: change them together.
     \\float box(vec2 p, vec2 b, float r, float e) {
     \\    // Never 0: n * r below must still give the distance outside a square corner (0 there
     \\    // half-painted a pixel all round square boxes).
     \\    r = max(min(r, min(b.x, b.y)), 1e-3);
     \\    vec2 q = abs(p) - b + r;
+    \\    // Away from the corners, in from both sides by at least the radius, m below is (0, 0),
+    \\    // so its norm is 0 whatever e is: the same value without a pow. That is most of a big
+    \\    // box's pixels, and every pixel inside a square one (radius 0: a maximized window and
+    \\    // its video, which fill the surface, so none of their pixels needs a pow).
+    \\    if (q.x <= 0.0 && q.y <= 0.0) return min(max(q.x, q.y), 0.0) - r;
     \\    vec2 m = max(q, 0.0) / r;
-    \\    // The squircle's 5-norm: the powers by multiplying, so one pow call, not three (each is
-    \\    // an exp and a log). m >= 0, so pow is defined (a 0 base only with a positive exponent).
-    \\    vec2 m2 = m * m;
-    \\    vec2 m5 = m2 * m2 * m;
-    \\    float n = e > 3.0 ? pow(m5.x + m5.y, 0.2) : length(m);
+    \\    // The e-norm of m. m >= 0, so pow is defined (a 0 base only with a positive exponent).
+    \\    float n;
+    \\    if (e < 2.001) {
+    \\        n = length(m);
+    \\    } else if (e > 4.999) {
+    \\        // The squircle's 5-norm: the powers by multiplying, so one pow call, not three
+    \\        // (each is an exp and a log).
+    \\        vec2 m2 = m * m;
+    \\        vec2 m5 = m2 * m2 * m;
+    \\        n = pow(m5.x + m5.y, 0.2);
+    \\    } else {
+    \\        n = pow(pow(m.x, e) + pow(m.y, e), 1.0 / e);
+    \\    }
     \\    return n * r + min(max(q.x, q.y), 0.0) - r;
     \\}
     \\void main() {
@@ -584,8 +617,13 @@ pub const Painter = struct {
         return snap(self.phys(r));
     }
 
-    fn exponent(corner: Corner) f32 {
-        return if (corner == .squircle) squircle_exponent else 2;
+    /// The superellipse exponent the shader draws `corner` with.
+    pub fn exponent(corner: Corner) f32 {
+        return switch (corner) {
+            .squircle => squircle_exponent,
+            .round => 2,
+            .window => window_exponent,
+        };
     }
 
     /// A filled box with rounded corners.
@@ -642,14 +680,14 @@ pub const Painter = struct {
 
     /// `image`, whole and opaque: what the texture leaves uncovered (its alpha) shows black,
     /// never what is behind the window (the video, letterboxed or not).
-    pub fn opaqueImage(self: *Painter, texture: gl.Uint, r: Rect, radius: f32) void {
+    pub fn opaqueImage(self: *Painter, texture: gl.Uint, r: Rect, radius: f32, corner: Corner) void {
         self.add(texture, .{
             .rect = self.snapped(r),
             .clip = self.clip,
             .color = .{ 1, 1, 1, self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = .{ 0, 0, 1, 1 },
-            .params = .{ radius * self.scale, @backingInt(Kind.image), 1, squircle_exponent },
+            .params = .{ radius * self.scale, @backingInt(Kind.image), 1, exponent(corner) },
         });
     }
 
