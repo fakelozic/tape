@@ -558,8 +558,14 @@ pub const Ui = struct {
             p.shadow(win, radius, .window, 22, 12, Color.rgba(0x000000, 0.42));
             p.shadow(win, radius, .window, 2, 0, Color.rgba(0x000000, 0.25));
         }
-        p.boxBorder(win, radius, .window, if (frosted) theme.glass else theme.glass_solid, if (floating) Color.white(0.09) else gfx.clear, if (floating) 1 else 0);
+        const glass = if (frosted) theme.glass else theme.glass_solid;
+        // The edge takes the place of the glass in its pixel, so it is the glass with the white
+        // over it: white alone there let a bright desktop show through as a line round the window.
+        p.boxBorder(win, radius, .window, glass, if (floating) edge.over(glass) else gfx.clear, if (floating) 1 else 0);
     }
+
+    /// The faint highlight round the floating window, over its glass.
+    const edge = Color.white(0.09);
 
     fn narrow(self: *const Ui) bool {
         return self.w < 520;
@@ -1110,6 +1116,22 @@ pub const Ui = struct {
         self.tip_shown = self.hot;
     }
 };
+
+test "the window's edge is its glass with the highlight over it, not see-through" {
+    const t = std.testing;
+    inline for (.{ theme.glass, theme.glass_solid }) |glass| {
+        const e = Ui.edge.over(glass);
+        // At least as solid as the glass: a bright desktop can't show through as a line.
+        try t.expectApproxEqAbs(glass.a + Ui.edge.a * (1 - glass.a), e.a, 1e-6);
+        try t.expect(e.a >= glass.a);
+        // A little lighter than the glass, as it was meant to read.
+        try t.expect(e.r > glass.r and e.g > glass.g and e.b > glass.b);
+        try t.expect(e.r < glass.r + 0.12);
+    }
+    // Over nothing, the colour on top unchanged; nothing over nothing, clear.
+    try t.expectEqual(Ui.edge, Ui.edge.over(gfx.clear));
+    try t.expectEqual(gfx.clear, gfx.clear.over(gfx.clear));
+}
 
 test "the options fit between the top and the dock in the smallest window" {
     const window_h: f32 = 320; // window.min_height

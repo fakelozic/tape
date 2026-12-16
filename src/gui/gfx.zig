@@ -46,6 +46,19 @@ pub const Color = struct {
         return .{ .r = a.r + (b.r - a.r) * t, .g = a.g + (b.g - a.g) * t, .b = a.b + (b.b - a.b) * t, .a = a.a + (b.a - a.a) * t };
     }
 
+    /// `top` painted over `under` (source-over, straight alpha): one colour that looks like both.
+    pub fn over(top: Color, under: Color) Color {
+        const a = top.a + under.a * (1 - top.a);
+        if (a <= 0) return clear;
+        const k = under.a * (1 - top.a);
+        return .{
+            .r = (top.r * top.a + under.r * k) / a,
+            .g = (top.g * top.a + under.g * k) / a,
+            .b = (top.b * top.a + under.b * k) / a,
+            .a = a,
+        };
+    }
+
     fn premultiplied(c: Color) [4]f32 {
         return .{ c.r * c.a, c.g * c.a, c.b * c.a, c.a };
     }
