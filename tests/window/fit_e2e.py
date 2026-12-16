@@ -7,6 +7,7 @@ scripts/make-test-clip.sh's clips in TAPE_MEDIA. Run it with scripts/window-e2e.
 to compare with: `... env TAPE_BIN=/tape/PATH /usr/bin/python3 /tape/tests/window/fit_e2e.py`.
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -106,10 +107,20 @@ def same(one, other):
     return [round(v) for v in one] == [round(v) for v in other]
 
 
+# How far T's size may be from the picture's shape: mpv draws the picture in whole pixels, rounded
+# down, and T takes the size nearest it that mpv fills with no band (fit.zig), a pixel or two off.
+NEAR = 2.5
+
+
 def trimmed(vid, before, after):
     """The window went from `before` to the picture it showed: only the bands are gone."""
     pw, ph = picture(vid, before)
-    return abs(after[0] - max(pw, MIN_W)) <= 0.51 and abs(after[1] - max(ph, MIN_H)) <= 0.51
+    return abs(after[0] - max(pw, MIN_W)) <= NEAR and abs(after[1] - max(ph, MIN_H)) <= NEAR
+
+
+def kept(one, other):
+    """The same, to the pixel or two T may take off the side the picture reaches across."""
+    return 0 <= one - other <= 2
 
 
 def play(vid):
@@ -172,10 +183,10 @@ for name, w, h in (("bigger", 1100, 800), ("smaller", 640, 500), ("wide and flat
     b = t()
 a = drag(0, 150, "bottom")
 b = t()
-check("the bottom edge dragged down: T takes it back", trimmed(WIDE, a, b) and a[0] == b[0], (a, b))
+check("the bottom edge dragged down: T takes it back", trimmed(WIDE, a, b) and kept(a[0], b[0]), (a, b))
 a = drag(170, 0, "right")
 b = t()
-check("the right edge dragged out: T takes it back", trimmed(WIDE, a, b) and a[1] == b[1], (a, b))
+check("the right edge dragged out: T takes it back", trimmed(WIDE, a, b) and kept(a[1], b[1]), (a, b))
 a = drag(90, 160)
 a2 = drag(-30, 40)
 b = t()
@@ -205,13 +216,22 @@ check("a drag right after T, then T", trimmed(WIDE, a, b), (a, b))
 def bands():
     """The black rows and columns around the middle of the window: left, top, right, bottom."""
     g = kwin.window()
-    x, y, w, h = (round(g[k]) for k in "xywh")
+    # T shrinks the window about its middle, so it can sit at half a pixel (286.5): KWin draws it
+    # from the next one, a half rounded up. round() takes 286.5 to 286, a black column that isn't
+    # the window's.
+    global place
+    place = (g["x"], g["y"])
+    x, y, w, h = (math.floor(g[k] + 0.5) for k in "xywh")
     shot = d.shot()[y:y + h, x:x + w].max(axis=2)
     row, column = shot[h // 2 - 20:h // 2 + 20].mean(axis=0) > 25, shot[:, w // 2 - 20:w // 2 + 20].mean(axis=1) > 25
     return int(row.argmax()), int(column.argmax()), int(row[::-1].argmax()), int(column[::-1].argmax())
 
 
-for vid, name, w, h in ((WIDE, "wide", 1000, 760), (TALL, "portrait", 900, 780)):
+# Not even one black row or column: mpv rounds the picture down, and a window rounded to its shape
+# showed a black line down its right edge (1200×420: 747 wide for 746.67), or along its bottom
+# (the small portrait clip 790 high: 444 wide for 444.4, and mpv draws it 789 high).
+for vid, name, w, h in ((WIDE, "wide", 1000, 760), (TALL, "portrait", 900, 780),
+                        (WIDE, "wide, bands at the sides", 1200, 420), (TALL, "portrait, 790 high", 900, 790)):
     begin()
     play(vid)
     t()
@@ -219,14 +239,14 @@ for vid, name, w, h in ((WIDE, "wide", 1000, 760), (TALL, "portrait", 900, 780))
     d.move(5, 5)
     time.sleep(3)  # the controls fade
     before = bands()
-    desk.save_png(d.shot(), f"{OUT}/40-{name}-dragged.png")
+    desk.save_png(d.shot(), f"{OUT}/40-{name.replace(' ', '-')}-dragged.png")
     b = t()
     d.move(6, 6)
     time.sleep(3)
     after = bands()
-    desk.save_png(d.shot(), f"{OUT}/41-{name}-fitted.png")
+    desk.save_png(d.shot(), f"{OUT}/41-{name.replace(' ', '-')}-fitted.png")
     shown = (a[0] - before[0] - before[2], a[1] - before[1] - before[3])
-    check(f"{name}: bands before T, none after", max(before) > 50 and max(after) <= 1, (before, after))
+    check(f"{name}: bands before T, none after", max(before) > 50 and max(after) == 0, (before, after, place))
     check("…and the picture is as big as it was", abs(shown[0] - b[0]) <= 2 and abs(shown[1] - b[1]) <= 2, (shown, b))
 
 # --- Back to the list.
@@ -278,15 +298,15 @@ for vid, name in ((TALL, "a portrait video"), (TURNED, "one filmed sideways")):
     a = begin()
     play(vid)
     b = t()
-    check(f"{name}: T trims the sides", trimmed(vid, a, b) and b[1] == a[1], (a, b))
+    check(f"{name}: T trims the sides", trimmed(vid, a, b) and kept(a[1], b[1]), (a, b))
     check("…T again goes back", (c := t()) == a, c)
     t()
     a = drag_to(1000, 860)
     b = t()
-    check("…dragged bigger, T trims what shows now", trimmed(vid, a, b) and b[1] == a[1], (a, b))
+    check("…dragged bigger, T trims what shows now", trimmed(vid, a, b) and kept(a[1], b[1]), (a, b))
     a = drag_to(380, 820)
     b = t()
-    check("…dragged narrow, T trims the top and bottom", trimmed(vid, a, b) and b[0] == a[0], (a, b))
+    check("…dragged narrow, T trims the top and bottom", trimmed(vid, a, b) and kept(a[0], b[0]), (a, b))
     check("…and the list gets the dragged size", (c := to_list()) == a, c)
 a = begin(MIN_W, 500)
 play(TALL)
@@ -393,7 +413,7 @@ for scale in ("1.25", "1.5", "1"):
     kwin.run("workspace.activeWindow = w;")
     time.sleep(0.3)
     pw, ph = picture(WIDE, a)
-    check("…a drag and T are right", abs(b[0] - pw) < 1 and abs(b[1] - ph) < 1, (a, b))
+    check("…a drag and T are right", abs(b[0] - pw) <= NEAR and abs(b[1] - ph) <= NEAR, (a, b))
     check("…T again goes back to it, after a focus change", same(c := t(), a), (a, c))
     to_list()
 

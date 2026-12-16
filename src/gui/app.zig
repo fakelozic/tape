@@ -1161,9 +1161,9 @@ pub const App = struct {
         const v = p.videoSize();
         const w = win.width;
         const h = win.height;
-        const size = self.fit.toggle(.{ w, h }, v, .{ window_mod.min_width, window_mod.min_height }) orelse return;
+        const size = self.fit.toggle(.{ w, h }, v, .{ window_mod.min_width, window_mod.min_height }, win.scale) orelse return;
         if (self.fit.made == null) return self.fitBack(size);
-        log.eventf("window.fit", "{d}x{d} -> {d}x{d} video={d}x{d}", .{ w, h, size[0], size[1], v.?[0], v.?[1] });
+        log.eventf("window.fit", "{d}x{d} -> {d}x{d} video={d}x{d} rows={d}", .{ w, h, size[0], size[1], v.?.w, v.?.h, v.?.rows });
         _ = win.setSize(size[0], size[1]);
     }
 

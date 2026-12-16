@@ -22,6 +22,7 @@ const icons = @import("icons.zig");
 const window_mod = @import("window.zig");
 const theme = @import("ui.zig").theme;
 const controls_mod = @import("controls.zig");
+const Picture = @import("fit.zig").Picture;
 const text_mod = @import("../text.zig");
 
 const Rect = gfx.Rect;
@@ -717,14 +718,16 @@ pub const Player = struct {
     }
 
     /// The picture's shape as shown (its display aspect applied, and turned if it was filmed
-    /// sideways), once the video is loaded.
-    pub fn videoSize(self: *Player) ?[2]i64 {
+    /// sideways) and the video's own rows (turned too), once the video is loaded.
+    pub fn videoSize(self: *Player) ?Picture {
         const w = self.getInt("video-out-params/dw") orelse return null;
         const h = self.getInt("video-out-params/dh") orelse return null;
-        if (w <= 0 or h <= 0) return null;
-        // mpv gives the size from before it turns the picture.
+        const columns = self.getInt("video-out-params/w") orelse return null;
+        const rows = self.getInt("video-out-params/h") orelse return null;
+        if (w <= 0 or h <= 0 or columns <= 0 or rows <= 0) return null;
+        // mpv gives the sizes from before it turns the picture.
         const turned = @mod(self.getInt("video-out-params/rotate") orelse 0, 180) == 90;
-        return if (turned) .{ h, w } else .{ w, h };
+        return if (turned) .{ .w = h, .h = w, .rows = columns } else .{ .w = w, .h = h, .rows = rows };
     }
 
     fn getInt(self: *Player, name: [*:0]const u8) ?i64 {
