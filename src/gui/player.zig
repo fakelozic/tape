@@ -2,7 +2,7 @@
 //! (its render API, on the window's OpenGL context), and the controls are drawn over it the way
 //! the approved prototype shows: a frosted "‹ List" pill and the title at the top, and a frosted
 //! panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
-//! volume, the time, the chapter's name, subtitles and fullscreen. The controls fade after 1.5 s
+//! volume, the time, the chapter's name, subtitles and fullscreen. The controls fade after 0.5 s
 //! without the pointer moving, playing or paused (not while the pointer rests on them). How the
 //! buttons behave and fade is zui's (controls.zig).
 //!
@@ -109,8 +109,8 @@ const edge: f32 = 14;
 const panel_h: f32 = 80;
 const panel_radius: f32 = 20;
 const button: f32 = 34;
-const fade_after_ns: u64 = 1500 * std.time.ns_per_ms;
-const fade_ns: f32 = 250 * std.time.ns_per_ms;
+const fade_after_ns: u64 = 500 * std.time.ns_per_ms;
+const fade_ns: f32 = 150 * std.time.ns_per_ms;
 const flash_ns: u64 = 350 * std.time.ns_per_ms;
 const resume_ns: u64 = 4 * std.time.ns_per_s;
 /// A seek mpv hasn't finished: another goes after this long anyway, so dragging stays live.

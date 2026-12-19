@@ -181,8 +181,8 @@ wait_for(lambda: player()["shown"] == 1, 2)
 t_still = time.time()
 faded = wait_for(lambda: player()["shown"] == 0, 6, 0.02)
 took = time.time() - t_still
-# 1.5 s still, then a short fade (the hits are written as frames are drawn).
-check("the controls fade after 1.5 s", faded and 1.2 <= took <= 2.6, round(took, 2))
+# 0.5 s still, then a 0.15 s fade (the hits are written as frames are drawn).
+check("the controls fade after 0.5 s", faded and 0.3 <= took <= 1.4, round(took, 2))
 wake_controls()
 check("…and come back when the pointer moves", wait_for(lambda: player()["shown"] == 1, 2))
 desk.save_png(d.shot(), f"{OUT}/11-controls.png")
@@ -274,7 +274,7 @@ d.key(20)  # t
 check("T fits the window to the video", wait_for(lambda: fits(), 3) and wait_for(lambda: (bottom() or tall) < tall - 100, 3),
       (fits(), tall, bottom()))
 w, h = fits()[-1].split(" -> ")[1].split(" ")[0].split("x")
-vw, vh = fits()[-1].split("video=")[1].split("x")
+vw, vh = fits()[-1].split("video=")[1].split(" ")[0].split("x")
 check("…its shape, the width kept", abs(int(w) / int(h) - int(vw) / int(vh)) < 0.01, fits())
 time.sleep(0.5)
 desk.save_png(d.shot(), f"{OUT}/13-fitted.png")
@@ -381,7 +381,7 @@ check("‹ List goes back", click("player_back") and wait_for(lambda: player() i
 check("playing again", click("play", SONG) and wait_for(lambda: player() and player()["loaded"], 10))
 check("…offers to start over", wait_for(lambda: find("player_start_over"), 3))
 wake_controls()
-time.sleep(0.4)
+wait_for(lambda: player()["shown"] == 1, 2)  # fully shown; they fade 0.5 s after the pointer stops
 shot = d.shot()
 off = look.text_offset(shot, origin(), find("player_start_over"), fx=(0.1, 0.85))
 check("Start over is centred in its pill", look.centred(off), off)
