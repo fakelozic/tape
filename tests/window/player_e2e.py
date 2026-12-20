@@ -94,6 +94,16 @@ def click(action, vid="", at=0.5):
     return True
 
 
+def click_thumb(vid):
+    """Clicks the row's thumbnail where it plays the video (the wide Play hit; the button is 38)."""
+    h = wait_for(lambda: next((x for x in hits() if x["action"] == "play" and x["id"] == vid and x["w"] > 60), None), 6)
+    if not h:
+        return False
+    ox, oy = origin()
+    d.click(ox + h["x"] + h["w"] / 2, oy + h["y"] + h["h"] / 2)
+    return True
+
+
 def wake_controls():
     ox, oy = origin()
     d.move(ox + 300, oy + 250)
@@ -378,7 +388,7 @@ wake_controls()
 check("‹ List goes back", click("player_back") and wait_for(lambda: player() is None, 4))
 
 # --- Start over.
-check("playing again", click("play", SONG) and wait_for(lambda: player() and player()["loaded"], 10))
+check("a click on its thumbnail plays it again", click_thumb(SONG) and wait_for(lambda: player() and player()["loaded"], 10))
 check("…offers to start over", wait_for(lambda: find("player_start_over"), 3))
 wake_controls()
 wait_for(lambda: player()["shown"] == 1, 2)  # fully shown; they fade 0.5 s after the pointer stops

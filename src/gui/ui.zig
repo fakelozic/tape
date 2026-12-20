@@ -695,6 +695,13 @@ pub const Ui = struct {
             self.roundButton(p, b, bx + 19, by, idOf("button", &row.id) ^ @backingInt(b.icon), row_on.hover);
             bx += 46;
         }
+        // The thumbnail plays it too, when the row has a Play: the same action and tip. After the
+        // buttons, so a search of the hits for Play finds the button first.
+        for (row.buttons) |b| if (b.action == .play) {
+            const shown = thumb.intersect(self.list_rect);
+            if (shown.w > 0 and shown.h > 0) self.hit(.{ .rect = shown, .id = idOf("thumb-play", &row.id), .action = b.action, .tip = b.tip, .in_row = true });
+            break;
+        };
 
         // The words.
         const tx = thumb.x + tw + 12;
