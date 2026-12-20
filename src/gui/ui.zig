@@ -236,6 +236,10 @@ pub const Ui = struct {
     last_click: u64 = 0,
     last_click_at: [2]f32 = .{ 0, 0 },
     row_rects: std.ArrayList(struct { rect: Rect, id: youtube.Id }) = .empty,
+    /// The row under the pointer, as the last frame drew the rows. A row lights up under the
+    /// pointer but isn't a hit (a press on it moves the window), so a move from one row to the
+    /// next over its words changes no `hot`: this is what asks for that frame.
+    hot_row: ?youtube.Id = null,
 
     pub fn init(gpa: std.mem.Allocator, fonts: *fonts_mod.Fonts) Ui {
         return .{ .gpa = gpa, .fonts = fonts, .icons = .{ .gpa = gpa }, .controls = .{ .gpa = gpa }, .frame_arena = .init(gpa) };
@@ -355,10 +359,14 @@ pub const Ui = struct {
     /// Finds what is under the pointer now: it `moved`, or what was drawn did. True when that is
     /// something else than before.
     fn rehover(self: *Ui, moved: bool) bool {
+        // A frame just drawn lit the row under the pointer already: only a move needs another.
+        const row = self.rowAt(self.pointer[0], self.pointer[1]);
+        const row_moved = moved and !sameRow(row, self.hot_row);
+        self.hot_row = row;
         const h = self.hitAt(self.pointer[0], self.pointer[1]);
         self.hand = h != null and h.?.action != null;
         const id = if (h) |hh| hh.id else 0;
-        if (id == self.hot) return false;
+        if (id == self.hot) return row_moved;
         self.hot = id;
         // A press put tooltips off until the pointer moves on: what it changed under a still
         // pointer (Download became Stop) doesn't bring one up.
@@ -373,6 +381,7 @@ pub const Ui = struct {
     pub fn leave(self: *Ui) Response {
         self.pointer = .{ -1e4, -1e4 };
         self.hot = 0;
+        self.hot_row = null;
         self.hand = false;
         self.tip_shown = null;
         self.pressed = 0;
@@ -459,6 +468,11 @@ pub const Ui = struct {
     fn rowAt(self: *const Ui, x: f32, y: f32) ?youtube.Id {
         for (self.row_rects.items) |rr| if (rr.rect.contains(x, y)) return rr.id;
         return null;
+    }
+
+    fn sameRow(a: ?youtube.Id, b: ?youtube.Id) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return std.mem.eql(u8, &a.?, &b.?);
     }
 
     pub fn wheel(self: *Ui, dy: f32, discrete: bool) Response {
@@ -1177,6 +1191,27 @@ test "a press acts on release over the same button, and lights no other meanwhil
     try t.expectEqual(Action.toggle_tab, ui.button(79, 29, false, false).action.?);
     // The corner of a round button's box isn't the button.
     try t.expect(!ui.motion(11, 11).cursor_pointer.?);
+}
+
+test "a move from one row to the next over its words asks for a frame" {
+    const t = std.testing;
+    var ui = try testUi(t.allocator);
+    defer ui.deinit();
+    // Two rows under the buttons' box, as a drawn frame leaves them: no hits of their own.
+    try ui.row_rects.append(t.allocator, .{ .rect = .{ .x = 0, .y = 100, .w = 400, .h = 80 }, .id = "aaaaaaaaaaa".* });
+    try ui.row_rects.append(t.allocator, .{ .rect = .{ .x = 0, .y = 180, .w = 400, .h = 80 }, .id = "bbbbbbbbbbb".* });
+    try t.expect(ui.motion(300, 140).redraw); // onto the first row
+    try t.expect(!ui.motion(310, 150).redraw); // along it: nothing changes
+    try t.expect(ui.motion(310, 200).redraw); // onto the next
+    try t.expect(ui.motion(310, 280).redraw); // off the rows
+    try t.expect(!ui.motion(320, 290).redraw);
+    // A frame drawn with the pointer on a row lit it already: no frame more for that.
+    ui.pointer = .{ 300, 120 };
+    try t.expect(!ui.rehover(false));
+    try t.expect(!ui.motion(301, 121).redraw);
+    // Leaving the window forgets the row.
+    _ = ui.leave();
+    try t.expect(ui.motion(300, 120).redraw);
 }
 
 test "the pointer taken away mid-press leaves nothing held" {

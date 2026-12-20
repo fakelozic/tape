@@ -239,6 +239,37 @@ check("offline details aren't asked again in a loop",
       (time.sleep(2) or True) and sum(1 for c in (world.ROOT / "fake.log").read_text().splitlines() if NET in c) <= 2)
 desk.save_png(d.shot(), f"{OUT}/01-list.png")
 
+# --- A row lights up under the pointer, and the next one as the pointer moves on to it over its
+# words (rows aren't hits, so no button is crossed on the way).
+def row_middles():
+    """Where each row on screen is, by its buttons, top to bottom (clear of the dock)."""
+    seen = {}
+    for h in hits():
+        if len(h["id"]) == 11 and h["action"] != "menu-box" and h["y"] > 0 and h["y"] + h["h"] < H - 90:
+            seen.setdefault(h["id"], h["y"] + h["h"] / 2)
+    return sorted(seen.values())
+
+
+def row_light(shot, y):
+    """The row's ground left of its thumbnail, summed over a few pixels."""
+    x, y = ORIGIN[0] + 10, ORIGIN[1] + int(y)
+    return int(shot[y - 2:y + 3, x:x + 4].astype(int).sum())
+
+
+first, second = row_middles()[:2]
+d.move(ORIGIN[0] + 400, ORIGIN[1] + first)
+time.sleep(0.4)
+before = d.shot()
+for i in range(1, 9):
+    d.move(ORIGIN[0] + 400, ORIGIN[1] + first + (second - first) * i / 8)
+    time.sleep(0.02)
+time.sleep(0.4)
+after = d.shot()
+check("a row lights up under the pointer", row_light(before, first) > row_light(before, second) + 100,
+      (row_light(before, first), row_light(before, second)))
+check("…and the next one as the pointer moves on to it over its words", row_light(after, second) > row_light(after, first) + 100,
+      (row_light(after, first), row_light(after, second)))
+
 # --- Download, with progress, then play button.
 check("download starts", click("download", SONG))
 check("download finishes and is recorded", wait_for(lambda: video(SONG).get("file"), 15))
