@@ -113,6 +113,8 @@ const panel_radius: f32 = 20;
 const button: f32 = 34;
 const fade_after_ns: u64 = 500 * std.time.ns_per_ms;
 const fade_ns: f32 = 150 * std.time.ns_per_ms;
+/// Two clicks this close together are a double click.
+const double_click_ns: u64 = 350 * std.time.ns_per_ms;
 const flash_ns: u64 = 350 * std.time.ns_per_ms;
 const resume_ns: u64 = 4 * std.time.ns_per_s;
 /// A seek mpv hasn't finished: another goes after this long anyway, so dragging stays live.
@@ -130,7 +132,7 @@ const glass_border = Color.white(0.09);
 /// Round the speed's words in its button: as much as round the other buttons' icons.
 const speed_words_pad: f32 = 7;
 /// How fast that button grows and shrinks with its words, in logical pixels a second.
-const speed_grow: f32 = 200;
+const speed_grow: f32 = 120;
 /// The slider over the panel, and how far in from its sides the line starts.
 const speed_w: f32 = 308;
 const speed_h: f32 = 44;
@@ -265,6 +267,7 @@ pub const Player = struct {
     pressed: ?What = null,
     press_at: [2]f32 = .{ 0, 0 },
     last_click: u64 = 0,
+    last_speed_click: u64 = 0,
     flash_since: u64 = 0,
     flash_icon: icons.Icon = .play,
     resume_until: u64 = 0,
@@ -1304,7 +1307,7 @@ pub const Player = struct {
         const words = speed_mod.words(&buf, self.speed);
         const tw = self.fonts.width(words, speed_style, p.scale);
         const longest = self.fonts.width("0.25×", speed_style, p.scale);
-        const want = speedButtonWidth(tw, self.speed_button, self.speed_open);
+        const want = speedButtonWidth(tw);
         if (self.speed_button == 0) self.speed_button = want;
         if (self.speed_button != want) {
             const step = speed_grow * dt / std.time.ns_per_s;
@@ -1511,7 +1514,7 @@ pub const Player = struct {
                 if (drag == .volume or drag == .speed) return .redraw;
                 if (drag == .video) {
                     const now = sys.monoNs();
-                    const double = now - self.last_click < 350 * std.time.ns_per_ms;
+                    const double = now - self.last_click < double_click_ns;
                     self.last_click = if (double) 0 else now;
                     // A click pauses or plays; a double click goes fullscreen (and undoes the
                     // first click's pause).
@@ -1537,7 +1540,14 @@ pub const Player = struct {
                         self.muted = !self.muted;
                         self.setFlag("mute", self.muted);
                     },
-                    .speed => self.speed_open = !self.speed_open,
+                    .speed => {
+                        self.speed_open = !self.speed_open;
+                        // A double click: back to 1×, the slider open or closed as it was.
+                        const now = sys.monoNs();
+                        const double = now - self.last_speed_click < double_click_ns;
+                        self.last_speed_click = if (double) 0 else now;
+                        if (double) self.setSpeed(1);
+                    },
                     .subtitles => self.toggleSubtitles(),
                     .fullscreen => return .fullscreen,
                     else => {},
@@ -1690,11 +1700,9 @@ fn subMargin(lift: bool, h: f32) u32 {
 }
 
 /// How wide the speed's button should be, for words `words` wide: never narrower than the other
-/// buttons. While its slider is open it only grows (`now` is its width): dragging through "1.5×"
-/// and "1.55×" it would shake otherwise.
-fn speedButtonWidth(words: f32, now: f32, open: bool) f32 {
-    const fits = @max(button, words + 2 * speed_words_pad);
-    return if (open) @max(fits, now) else fits;
+/// buttons.
+fn speedButtonWidth(words: f32) f32 {
+    return @max(button, words + 2 * speed_words_pad);
 }
 
 const Named = struct { name: []const u8, sponsor: bool };
@@ -1816,11 +1824,8 @@ test "subtitles rise above the panel at any height" {
 
 test "the speed's button is a square like the others, wider only for longer words" {
     const t = std.testing;
-    try t.expectEqual(button, speedButtonWidth(18, 0, false));
-    try t.expectEqual(@as(f32, 52), speedButtonWidth(38, button, false));
-    // Its slider open: it keeps the width it has; closed again, back to its words.
-    try t.expectEqual(@as(f32, 52), speedButtonWidth(18, 52, true));
-    try t.expectEqual(button, speedButtonWidth(18, 52, false));
+    try t.expectEqual(button, speedButtonWidth(18));
+    try t.expectEqual(@as(f32, 52), speedButtonWidth(38));
 }
 
 test "SponsorBlock chapter titles" {

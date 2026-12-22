@@ -297,9 +297,21 @@ check("] goes faster", speed_is(1.05), player()["speed"])
 d.key(26)  # [
 d.key(26)
 check("[ goes slower", speed_is(0.95), player()["speed"])
-check("the button is wider for longer words", 38 < find("player_speed")["w"] < 58, find("player_speed")["w"])
+time.sleep(0.3)
+wide = find("player_speed")["w"]
+check("the button is wider for longer words", 48 < wide < 58, wide)
+d.key(26)  # 0.95 to 0.9, the slider still open
+check("…and narrower again for shorter ones, the slider open", speed_is(0.9)
+      and wait_for(lambda: 34 < find("player_speed")["w"] < wide - 4, 1) and player()["speed_open"], find("player_speed"))
 d.key(1)
 check("Esc closes the slider first", wait_for(lambda: not player()["speed_open"], 2) and player() is not None)
+wake_controls()
+b = wait_for(lambda: find("player_speed"), 2)
+at = origin()[0] + b["x"] + b["w"] / 2, origin()[1] + b["y"] + b["h"] / 2
+d.click(*at)
+d.click(*at)
+check("a double click on the speed goes back to 1×", speed_is(1), player()["speed"])
+check("…and leaves the slider closed", wait_for(lambda: not player()["speed_open"], 1))
 wake_controls()
 click("player_speed")
 wait_for(lambda: player()["speed_open"], 2)

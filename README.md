@@ -60,7 +60,7 @@ where it carries on from, with Start over. At the end the video moves to Watched
 and the list comes back. The volume is remembered from one video, and one day, to the next.
 
 The speed's button (`1×`) opens a slider from 0.25× to 4×. Click a mark, drag for anything between
-(steps of 0.05), or turn the wheel over it; `[` and `]` change it from the keyboard. Voices keep
+(steps of 0.05), or turn the wheel over it; `[` and `]` change it from the keyboard. A double click on the button goes back to 1×. Voices keep
 their pitch. The speed is for that video only: every video starts at 1×.
 
 Everything tape starts (yt-dlp, and the ffmpeg and node it runs; curl for thumbnails) belongs
@@ -138,7 +138,7 @@ files. They click and type through Mutter's remote-desktop interface and check w
 the list (108 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
 grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in their
 buttons), the keyboard on a Russian layout (8 checks: shortcuts by the key's Latin letter, typing,
-key repeat) and the player (95 checks, on a generated 30-second clip with chapters, a sponsor part
+key repeat) and the player (98 checks, on a generated 30-second clip with chapters, a sponsor part
 and subtitles: resume, seek, pause, speed, volume kept across videos and restarts, subtitles, fullscreen,
 t after a drag, the end moving it to Watched, closing while playing, centred pills). Then the
 buttons of both (29 checks, run on KWin too when it and a GPU are there): the light fading in and
