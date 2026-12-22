@@ -474,7 +474,7 @@ check("the row says where it carries on from", wait_for(lambda: find("play", SON
 check("the volume is written down", abs(world.state().get("volume", 100) - 95) < 0.6, world.state().get("volume"))
 check("subtitles stay on for the next video", click("play", FILM) and wait_for(lambda: player() and player()["loaded"] and player()["subs_on"], 10))
 check("…and so does the volume", abs(player()["volume"] - 95) < 0.6, player()["volume"])
-check("…and the speed", speed_is(1.5), player()["speed"])
+check("…but the speed was for that video only", speed_is(1), player()["speed"])
 check("a video never played starts at the beginning", player()["time"] < 3, player()["time"])
 wake_controls()
 check("‹ List goes back", click("player_back") and wait_for(lambda: player() is None, 4))
@@ -516,7 +516,6 @@ p = start()
 check("after a restart, the player opens at the volume left",
       click("play", FILM) and wait_for(lambda: player() and player()["loaded"], 10) and abs(player()["volume"] - 95) < 0.6,
       (player() or {}).get("volume"))
-check("…and at 1× again", speed_is(1), player()["speed"])
 ctrl(16)
 check("…and closes cleanly", p.wait(10) == 0)
 errors = [e for e in world.log_events() if e["level"] == "error"]

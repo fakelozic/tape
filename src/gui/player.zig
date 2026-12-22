@@ -221,7 +221,8 @@ pub const Player = struct {
     /// mpv has reported the time at least once.
     time_known: bool = false,
     muted: bool = false,
-    /// How fast it plays (tape's own: nothing else changes it).
+    /// How fast it plays (tape's own: nothing else changes it). For this video only: the next
+    /// one starts at 1×. Voices keep their pitch at any speed (mpv's default).
     speed: f64 = 1,
     chapter: i64 = -1,
     chapters: std.ArrayList(Chapter) = .empty,
@@ -289,7 +290,7 @@ pub const Player = struct {
     /// Starts playing `file` from `start` seconds. The window's GL context must be current
     /// (it is, between `begin` and `present`, and the app calls this from input handling after
     /// a `begin` below).
-    pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool, volume: f64, speed: f64) why.Error!*Player {
+    pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool, volume: f64) why.Error!*Player {
         const api = Mpv.get() catch {
             log.warnf("player.no_libmpv", "{f}", .{&why.Why.last});
             return why.fail(.library, "libmpv isn't installed, so videos can't play here. Install it with: sudo dnf install mpv-libs", .{});
@@ -308,9 +309,6 @@ pub const Player = struct {
         const level = if (std.math.isNan(volume)) 100 else std.math.clamp(volume, 0, 100);
         var volume_buf: [32]u8 = undefined;
         const volume_z = std.fmt.bufPrintSentinel(&volume_buf, "{d:.1}", .{level}, 0) catch unreachable;
-        const pace = speed_mod.tidy(speed);
-        var speed_buf: [32]u8 = undefined;
-        const speed_z = std.fmt.bufPrintSentinel(&speed_buf, "{d:.2}", .{pace}, 0) catch unreachable;
         const options = [_][2][*:0]const u8{
             .{ "vo", "libmpv" },
             // Not the person's mpv.conf or scripts: they would draw their own controls.
@@ -343,8 +341,6 @@ pub const Player = struct {
             .{ "start", start_z.ptr },
             // As the person left it last time.
             .{ "volume", volume_z.ptr },
-            // As for the last video. The voices keep their pitch at any speed (mpv's default).
-            .{ "speed", speed_z.ptr },
             .{ "sid", "no" },
             .{ "sub-font", "Inter" },
             .{ "sub-font-size", "40" },
@@ -393,7 +389,6 @@ pub const Player = struct {
             .started_at = start,
             .subs_wanted = subs_on,
             .volume = level,
-            .speed = pace,
             .last_motion = sys.monoNs(),
         };
         if (start > 5) self.resume_until = sys.monoNs() + resume_ns;

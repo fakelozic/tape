@@ -210,8 +210,6 @@ pub const App = struct {
     fit: Fit = .{},
     /// Subtitles stay on from one video to the next, once turned on.
     subs_on: bool = false,
-    /// The speed stays from one video to the next too, until tape closes.
-    speed: f64 = 1,
     /// When the place in the playing video was last written down, and what was written (or
     /// read when it opened).
     last_saved: u64 = 0,
@@ -1137,7 +1135,7 @@ pub const App = struct {
             self.refresh();
             return;
         }
-        self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on, self.view.?.lib.volume, self.speed) catch {
+        self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on, self.view.?.lib.volume) catch {
             self.say("{f}", .{&why.Why.last}, null);
             return;
         };
@@ -1178,7 +1176,6 @@ pub const App = struct {
         const finished = p.finished();
         const volume = p.volume;
         self.subs_on = p.subtitlesOn();
-        self.speed = p.speed;
         p.close();
         // libmpv's decoders and buffers are freed now: give the memory back to the system.
         _ = malloc_trim(0);
