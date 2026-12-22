@@ -169,6 +169,7 @@ test {
     _ = @import("gui/fonts.zig");
     _ = @import("gui/icons.zig");
     _ = @import("gui/player.zig");
+    _ = @import("gui/speed.zig");
     _ = @import("gui/controls.zig");
     _ = @import("gui/fit.zig");
     _ = @import("gui/settle_test.zig");

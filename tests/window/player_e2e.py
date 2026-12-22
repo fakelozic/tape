@@ -242,6 +242,94 @@ check("Down turns it down", wait_for(lambda: player()["volume"] <= 95.5, 2), pla
 wake_controls()
 check("the speaker button mutes", click("player_mute") and wait_for(lambda: player()["muted"], 2))
 check("…and unmutes", click("player_mute") and wait_for(lambda: not player()["muted"], 2))
+
+# --- The speed: its button opens a slider; the marks, a drag, the wheel and [ ] change it.
+def speed_is(v, timeout=2):
+    """tape shows `v`, and mpv plays at it."""
+    return wait_for(lambda: abs(player()["speed"] - v) < 0.001 and abs(player()["mpv_speed"] - v) < 0.001, timeout)
+
+
+def on_slider(place):
+    """Where `place` (0 to 1 along the slider's line) is on the screen."""
+    h = find("player_speed_slider")
+    ox, oy = origin()
+    return ox + h["x"] + 20 + (h["w"] - 40) * place, oy + h["y"] + 16
+
+
+d.key(57)  # paused: the clip is only 30 s
+wait_for(lambda: player()["paused"], 2)
+wake_controls()
+check("the speed starts at 1×", speed_is(1), player()["speed"])
+check("its button opens the slider", click("player_speed") and wait_for(lambda: find("player_speed_slider"), 2))
+d.move(*on_slider(0.9))
+time.sleep(1.2)
+check("…which stays while the pointer is on it", player()["shown"] == 1 and player()["speed_open"], player()["shown"])
+for i, v in enumerate((0.25, 0.35, 0.5, 0.75, 1, 1.5, 2, 3, 4)):
+    x, y = on_slider(i / 8)
+    d.click(x + (5 if i < 8 else -5), y)  # not quite on it
+    check(f"a click by the {v} mark plays at {v}×", speed_is(v), player()["speed"])
+    if v in (0.35, 1.5):
+        desk.save_png(d.shot(), f"{OUT}/12-speed-{v}.png")
+x0, y0 = on_slider(0.75)
+d.move(x0, y0)
+d.button(True)
+time.sleep(0.05)
+seen = set()
+for i in range(1, 41):
+    d.move(x0 - i * 3, y0 - i)  # off the slider's line too: still held
+    time.sleep(0.02)
+    seen.add(player()["speed"])
+d.button(False)
+time.sleep(0.2)
+check("a drag runs through the speeds between the marks", len(seen) > 8 and player()["speed"] < 1, sorted(seen))
+d.click(*on_slider(0.5))
+speed_is(1)
+d.wheel(-2)
+check("the wheel over it goes faster, a step a notch", speed_is(1.1), player()["speed"])
+d.wheel(2)
+check("…and slower", speed_is(1), player()["speed"])
+check("…and leaves the volume", abs(player()["volume"] - 95) < 0.6, player()["volume"])
+d.key(27)  # ]
+check("] goes faster", speed_is(1.05), player()["speed"])
+d.key(26)  # [
+d.key(26)
+check("[ goes slower", speed_is(0.95), player()["speed"])
+d.key(1)
+check("Esc closes the slider first", wait_for(lambda: not player()["speed_open"], 2) and player() is not None)
+wake_controls()
+click("player_speed")
+wait_for(lambda: player()["speed_open"], 2)
+ox, oy = origin()
+d.click(ox + 300, oy + 250)
+check("a click on the video closes it", wait_for(lambda: not player()["speed_open"], 2))
+time.sleep(0.4)
+check("…and doesn't play", player()["paused"])
+wake_controls()
+click("player_speed")
+wait_for(lambda: player()["speed_open"], 2)
+d.move(ox + 300, oy + 250)
+check("left alone, it goes with the controls", wait_for(lambda: player()["shown"] == 0, 4) and not player()["speed_open"])
+wake_controls()
+click("player_speed")
+wait_for(lambda: find("player_speed_slider"), 2)
+d.click(*on_slider(0.75))
+speed_is(2)
+d.key(1)
+d.key(105)  # back a little, so the clip doesn't end
+time.sleep(0.5)
+d.key(57)
+wait_for(lambda: not player()["paused"], 2)
+time.sleep(0.4)
+a0, b0 = time.time(), player()["mpv_time"]
+time.sleep(1.5)
+rate = (player()["mpv_time"] - b0) / (time.time() - a0)
+check("at 2× a second plays two", 1.7 <= rate <= 2.3, round(rate, 2))
+for _ in range(20):
+    d.key(26)
+check("back to 1×", speed_is(1), player()["speed"])
+d.key(105)
+d.key(105)
+
 wake_controls()
 check("the subtitles button turns them on", click("player_subtitles") and wait_for(lambda: player()["subs_on"], 2))
 time.sleep(2.5)  # let the controls fade, so only the subtitle is light at the bottom
@@ -372,6 +460,9 @@ check("fitted again", wait_for(lambda: (bottom() or tall) < tall - 100, 3))
 # --- Back to the list keeps the place.
 d.key(57)
 wait_for(lambda: player()["paused"], 2)
+for _ in range(10):
+    d.key(27)
+speed_is(1.5)
 pos = player()["time"]
 d.key(1)
 check("Esc goes back to the list", wait_for(lambda: player() is None and find("paste"), 4))
@@ -383,6 +474,7 @@ check("the row says where it carries on from", wait_for(lambda: find("play", SON
 check("the volume is written down", abs(world.state().get("volume", 100) - 95) < 0.6, world.state().get("volume"))
 check("subtitles stay on for the next video", click("play", FILM) and wait_for(lambda: player() and player()["loaded"] and player()["subs_on"], 10))
 check("…and so does the volume", abs(player()["volume"] - 95) < 0.6, player()["volume"])
+check("…and the speed", speed_is(1.5), player()["speed"])
 check("a video never played starts at the beginning", player()["time"] < 3, player()["time"])
 wake_controls()
 check("‹ List goes back", click("player_back") and wait_for(lambda: player() is None, 4))
@@ -424,6 +516,7 @@ p = start()
 check("after a restart, the player opens at the volume left",
       click("play", FILM) and wait_for(lambda: player() and player()["loaded"], 10) and abs(player()["volume"] - 95) < 0.6,
       (player() or {}).get("volume"))
+check("…and at 1× again", speed_is(1), player()["speed"])
 ctrl(16)
 check("…and closes cleanly", p.wait(10) == 0)
 errors = [e for e in world.log_events() if e["level"] == "error"]

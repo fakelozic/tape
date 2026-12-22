@@ -2,9 +2,10 @@
 //! (its render API, on the window's OpenGL context), and the controls are drawn over it the way
 //! the approved prototype shows: a frosted "‹ List" pill and the title at the top, and a frosted
 //! panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
-//! volume, the time, the chapter's name, subtitles and fullscreen. The controls fade after 0.5 s
-//! without the pointer moving, playing or paused (not while the pointer rests on them). How the
-//! buttons behave and fade is zui's (controls.zig).
+//! volume, the time, the chapter's name, the speed, subtitles and fullscreen. The speed's button
+//! opens a slider above the panel (speed.zig). The controls fade after 0.5 s without the pointer
+//! moving, playing or paused (not while the pointer rests on them). How the buttons behave and
+//! fade is zui's (controls.zig).
 //!
 //! libmpv is loaded when the first video plays, so the list works without it.
 
@@ -22,6 +23,7 @@ const icons = @import("icons.zig");
 const window_mod = @import("window.zig");
 const theme = @import("ui.zig").theme;
 const controls_mod = @import("controls.zig");
+const speed_mod = @import("speed.zig");
 const Picture = @import("fit.zig").Picture;
 const text_mod = @import("../text.zig");
 
@@ -125,6 +127,19 @@ const nudge_h: f32 = 72;
 const narrow_below: f32 = 520;
 const glass_tint = Color.rgba(0x17191a, 0.5);
 const glass_border = Color.white(0.09);
+/// The speed's button, as wide for "1×" as for "1.25×": nothing beside it moves.
+const speed_button_w: f32 = 58;
+/// The slider over the panel, and how far in from its sides the line starts.
+const speed_w: f32 = 308;
+const speed_h: f32 = 44;
+const speed_radius: f32 = 15;
+const speed_pad: f32 = 20;
+const speed_gap: f32 = 6;
+const speed_fade_ns: f32 = 140 * std.time.ns_per_ms;
+/// Darker than the rest of the glass: its numbers are small.
+const speed_tint = Color.rgba(0x17191a, 0.62);
+const speed_on = Color.hex(0xa9cc84);
+const speed_mark = Color.hex(0xd5dbd0);
 const sponsor = Color.rgba(0xd68c6e, 0.45);
 const track_bg = Color.white(0.22);
 
@@ -132,6 +147,8 @@ const title_style: Style = .{ .size = 13, .weight = .semibold };
 /// The word on the pill that goes back to the list.
 const back_words = "List";
 const time_style: Style = .{ .size = 14, .tabular = true };
+const speed_style: Style = .{ .size = 13.5, .weight = .semibold, .tabular = true };
+const speed_mark_style: Style = .{ .size = 11, .weight = .medium, .tabular = true };
 const time_dim_style: Style = .{ .size = 14, .weight = .medium, .tabular = true };
 const chip_style: Style = .{ .size = 12, .weight = .semibold };
 const tip_style: Style = .{ .size = 11.5, .tabular = true };
@@ -162,7 +179,7 @@ test "0, keypad 0 and Home start the video over" {
     try std.testing.expect(!startsOver(ks.End));
 }
 
-pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, subtitles, fullscreen, panel, top };
+pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, speed, speed_slider, subtitles, fullscreen, panel, top };
 
 pub const Hit = struct { rect: Rect, what: What };
 
@@ -204,6 +221,8 @@ pub const Player = struct {
     /// mpv has reported the time at least once.
     time_known: bool = false,
     muted: bool = false,
+    /// How fast it plays (tape's own: nothing else changes it).
+    speed: f64 = 1,
     chapter: i64 = -1,
     chapters: std.ArrayList(Chapter) = .empty,
     sub_tracks: usize = 0,
@@ -233,7 +252,13 @@ pub const Player = struct {
     last_motion: u64,
     shown: f32 = 1,
     last_frame: u64 = 0,
-    drag: enum { none, seek, volume, video } = .none,
+    drag: enum { none, seek, volume, speed, video } = .none,
+    /// The speed's slider is open, how far it has faded in, whether a drag on it has moved yet,
+    /// and the wheel's turn that hasn't made a whole step.
+    speed_open: bool = false,
+    speed_shown: f32 = 0,
+    speed_dragged: bool = false,
+    speed_wheel: f32 = 0,
     pressed: ?What = null,
     press_at: [2]f32 = .{ 0, 0 },
     last_click: u64 = 0,
@@ -264,7 +289,7 @@ pub const Player = struct {
     /// Starts playing `file` from `start` seconds. The window's GL context must be current
     /// (it is, between `begin` and `present`, and the app calls this from input handling after
     /// a `begin` below).
-    pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool, volume: f64) why.Error!*Player {
+    pub fn open(gpa: std.mem.Allocator, renderer: *gfx.Renderer, window: *Window, fonts: *fonts_mod.Fonts, file: []const u8, start: f64, title: []const u8, subs_on: bool, volume: f64, speed: f64) why.Error!*Player {
         const api = Mpv.get() catch {
             log.warnf("player.no_libmpv", "{f}", .{&why.Why.last});
             return why.fail(.library, "libmpv isn't installed, so videos can't play here. Install it with: sudo dnf install mpv-libs", .{});
@@ -283,6 +308,9 @@ pub const Player = struct {
         const level = if (std.math.isNan(volume)) 100 else std.math.clamp(volume, 0, 100);
         var volume_buf: [32]u8 = undefined;
         const volume_z = std.fmt.bufPrintSentinel(&volume_buf, "{d:.1}", .{level}, 0) catch unreachable;
+        const pace = speed_mod.tidy(speed);
+        var speed_buf: [32]u8 = undefined;
+        const speed_z = std.fmt.bufPrintSentinel(&speed_buf, "{d:.2}", .{pace}, 0) catch unreachable;
         const options = [_][2][*:0]const u8{
             .{ "vo", "libmpv" },
             // Not the person's mpv.conf or scripts: they would draw their own controls.
@@ -315,6 +343,8 @@ pub const Player = struct {
             .{ "start", start_z.ptr },
             // As the person left it last time.
             .{ "volume", volume_z.ptr },
+            // As for the last video. The voices keep their pitch at any speed (mpv's default).
+            .{ "speed", speed_z.ptr },
             .{ "sid", "no" },
             .{ "sub-font", "Inter" },
             .{ "sub-font-size", "40" },
@@ -363,6 +393,7 @@ pub const Player = struct {
             .started_at = start,
             .subs_wanted = subs_on,
             .volume = level,
+            .speed = pace,
             .last_motion = sys.monoNs(),
         };
         if (start > 5) self.resume_until = sys.monoNs() + resume_ns;
@@ -576,6 +607,30 @@ pub const Player = struct {
         if (self.muted and self.volume > 0) {
             self.muted = false;
             self.setFlag("mute", false);
+        }
+    }
+
+    fn setSpeed(self: *Player, v: f64) void {
+        const pace = speed_mod.tidy(v);
+        if (pace == self.speed) return;
+        self.speed = pace;
+        self.setDouble("speed", pace);
+    }
+
+    /// The speed mpv itself plays at, for the window tests.
+    pub fn mpvSpeed(self: *Player) f64 {
+        return self.getDouble("speed") orelse 0;
+    }
+
+    /// The wheel over the speed's button or slider, turned `turn` notches down: a step for each.
+    fn wheelSpeed(self: *Player, turn: f32) void {
+        // Turned the other way: what was left of the first way doesn't count.
+        if (self.speed_wheel * turn < 0) self.speed_wheel = 0;
+        self.speed_wheel += turn;
+        while (@abs(self.speed_wheel) >= 1) {
+            const down = self.speed_wheel > 0;
+            self.setSpeed(speed_mod.step(self.speed, !down));
+            self.speed_wheel -= if (down) 1 else -1;
         }
     }
 
@@ -822,7 +877,7 @@ pub const Player = struct {
     fn canHide(self: *const Player) bool {
         if (!self.loaded or self.failed != null or self.drag != .none) return false;
         if (self.pointer) |pt| for (self.hits.items) |h| {
-            if ((h.what == .panel or h.what == .top or h.what == .back) and h.rect.contains(pt[0], pt[1])) return false;
+            if ((h.what == .panel or h.what == .top or h.what == .back or h.what == .speed_slider) and h.rect.contains(pt[0], pt[1])) return false;
         };
         return true;
     }
@@ -942,12 +997,16 @@ pub const Player = struct {
 
     /// Frosted glass over the video in `r`.
     fn glass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32, corner: gfx.Corner) void {
+        self.tintedGlass(p, r, radius, corner, glass_tint);
+    }
+
+    fn tintedGlass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32, corner: gfx.Corner, shade: Color) void {
         if (self.texture != 0 and self.w > 0 and self.h > 0) {
             self.glass_used = true;
             const uv = [4]f32{ r.x / self.w, r.y / self.h, (r.x + r.w) / self.w, (r.y + r.h) / self.h };
             p.blur(self.texture, r, radius, corner, uv, 4 + std.math.log2(@max(p.scale, 1)));
         }
-        p.boxBorder(r, radius, corner, if (self.texture != 0) glass_tint else theme.glass_solid, glass_border, 1);
+        p.boxBorder(r, radius, corner, if (self.texture != 0) shade else theme.glass_solid, glass_border, 1);
     }
 
     pub fn draw(self: *Player, p: *gfx.Painter, ic: *icons.Cache, w: f32, h: f32, now: u64, floating: bool) void {
@@ -1062,7 +1121,18 @@ pub const Player = struct {
             }
         }
 
-        if (self.shown <= 0) return;
+        // The speed's slider goes when the controls do.
+        if (self.shown <= 0) {
+            self.speed_open = false;
+            self.speed_shown = 0;
+            return;
+        }
+        const speed_want: f32 = if (self.speed_open) 1 else 0;
+        if (self.speed_shown != speed_want) {
+            const step = dt / speed_fade_ns;
+            self.speed_shown = if (self.speed_open) @min(1, self.speed_shown + step) else @max(0, self.speed_shown - step);
+            if (self.speed_shown != speed_want) self.animating = true;
+        }
         p.opacity = self.shown;
         defer p.opacity = 1;
 
@@ -1152,6 +1222,12 @@ pub const Player = struct {
             if (self.reaction(.volume).hovered or self.drag == .volume) p.circle(vol.x + vol.w * level, cy, 5.5, theme.text);
             x = vol.x + vol.w + 6;
         }
+        // From the right: fullscreen, subtitles, the speed.
+        var rx = panel.x + panel.w - 16 + 6;
+        rx = self.controlButtonLeft(p, ic, rx, cy, if (self.window.states.fullscreen) .unfullscreen else .fullscreen, .fullscreen, false);
+        if (self.sub_tracks > 0) rx = self.controlButtonLeft(p, ic, rx, cy, .subtitles, .subtitles, self.subs_on);
+        rx = self.drawSpeedButton(p, rx, cy);
+
         // The time.
         var ab: [16]u8 = undefined;
         var bb: [16]u8 = undefined;
@@ -1161,13 +1237,14 @@ pub const Player = struct {
         const tx = x + 6;
         const tb = centred(cy, 14);
         const nw = self.fonts.drawText(p, now_text, time_style, tx, tb, theme.text, null);
-        const dw = self.fonts.drawText(p, total_words, time_dim_style, tx + nw, tb, theme.dim, null);
-        const time_end = tx + nw + dw;
+        // The smallest windows have no room for how long it is. Measured with the time at its
+        // widest (as wide as the end's), so it doesn't come and go as the video plays.
+        const dw = self.fonts.width(total_words, time_dim_style, p.scale);
+        const fits = tx + dw * 2 - self.fonts.width(" / ", time_dim_style, p.scale) <= rx;
+        if (fits) _ = self.fonts.drawText(p, total_words, time_dim_style, tx + nw, tb, theme.dim, null);
+        const time_end = tx + nw + if (fits) dw else 0;
 
-        // From the right: fullscreen, subtitles, then the chapter's name in what is left.
-        var rx = panel.x + panel.w - 16 + 6;
-        rx = self.controlButtonLeft(p, ic, rx, cy, if (self.window.states.fullscreen) .unfullscreen else .fullscreen, .fullscreen, false);
-        if (self.sub_tracks > 0) rx = self.controlButtonLeft(p, ic, rx, cy, .subtitles, .subtitles, self.subs_on);
+        // The chapter's name in what is left.
         if (!narrow and self.chapter >= 0 and self.chapter < self.chapters.items.len) {
             const name = self.chapters.items[@intCast(self.chapter)].name;
             const room = rx - 8 - (time_end + 16);
@@ -1175,6 +1252,12 @@ pub const Player = struct {
                 const cw = @min(self.fonts.width(name, chip_style, p.scale), room);
                 _ = self.fonts.drawText(p, name, chip_style, rx - 8 - cw, centred(cy, 12), theme.dim, room);
             }
+        }
+
+        if (self.speed_shown > 0) {
+            p.opacity = self.shown * self.speed_shown;
+            self.drawSpeedSlider(p, speedRect(panel));
+            p.opacity = self.shown;
         }
 
         // What the pointer is over on the seek bar: the time and chapter there.
@@ -1192,7 +1275,10 @@ pub const Player = struct {
             const tw = @min(self.fonts.width(words, tip_style, p.scale), @max(20, w - 32));
             const ww = tw + 16;
             const bx = std.math.clamp(pt[0] - ww / 2, 8, @max(8, w - ww - 8));
-            const box: Rect = .{ .x = bx, .y = panel.y - 30, .w = ww, .h = 24 };
+            // Above the speed's slider, where that is in the way.
+            const slider = speedRect(panel);
+            const over = self.speed_open and bx < slider.right() and bx + ww > slider.x;
+            const box: Rect = .{ .x = bx, .y = if (over) slider.y - 30 else panel.y - 30, .w = ww, .h = 24 };
             self.glass(p, box, 9, .squircle);
             _ = self.fonts.drawText(p, words, tip_style, box.x + 8, centred(box.y + box.h / 2, 11.5), theme.text, tw);
         };
@@ -1211,6 +1297,53 @@ pub const Player = struct {
     /// The controls' panel along the bottom of a `w`×`h` window.
     fn panelRect(w: f32, h: f32) Rect {
         return .{ .x = edge, .y = h - edge - panel_h, .w = w - 2 * edge, .h = panel_h };
+    }
+
+    /// The speed's slider, over the panel's right end (all along a narrow one).
+    fn speedRect(panel: Rect) Rect {
+        const w = @min(speed_w, panel.w);
+        return .{ .x = panel.right() - w, .y = panel.y - speed_gap - speed_h, .w = w, .h = speed_h };
+    }
+
+    /// The speed's button: the speed itself, green when it isn't 1×, lit while its slider is open.
+    /// Returns the next right edge.
+    fn drawSpeedButton(self: *Player, p: *gfx.Painter, right: f32, cy: f32) f32 {
+        const r: Rect = .{ .x = right - speed_button_w, .y = cy - button / 2, .w = speed_button_w, .h = button };
+        const look = controls_mod.look(if (self.speed_open) controls_mod.colors.player_open else controls_mod.colors.player, self.react(.speed));
+        if (look.fill.a > 0) p.box(r, 11, .squircle, look.fill);
+        var buf: [16]u8 = undefined;
+        const words = speed_mod.words(&buf, self.speed);
+        const tw = self.fonts.width(words, speed_style, p.scale);
+        _ = self.fonts.drawText(p, words, speed_style, r.x + (r.w - tw) / 2, centred(cy, speed_style.size), if (self.speed != 1) speed_on else look.text, null);
+        self.hit(r, .speed);
+        return r.x - 6;
+    }
+
+    fn drawSpeedSlider(self: *Player, p: *gfx.Painter, r: Rect) void {
+        self.tintedGlass(p, r, speed_radius, .squircle, speed_tint);
+        // Fading out it is gone already: a click there is the video's.
+        if (self.speed_open) self.hit(r, .speed_slider);
+        const left = r.x + speed_pad;
+        const width = r.w - 2 * speed_pad;
+        const line_y = r.y + 16;
+        const knob_x = left + speed_mod.place(self.speed) * width;
+        const one = left + speed_mod.place(1) * width;
+        p.box(.{ .x = left, .y = line_y - 2, .w = width, .h = 4 }, 2, .round, track_bg);
+        // Filled from 1×: how much slower or faster than that.
+        if (self.speed != 1) p.box(.{ .x = @min(one, knob_x), .y = line_y - 2, .w = @abs(knob_x - one), .h = 4 }, 2, .round, theme.accent);
+        for (speed_mod.marks) |m| {
+            const mx = left + speed_mod.place(m.speed) * width;
+            const h: f32 = if (m.words != null) 8 else 4;
+            p.box(.{ .x = mx - 1, .y = line_y - h / 2, .w = 2, .h = h }, 1, .round, speed_mark.alpha(if (m.words != null) 1 else 0.69));
+            const words = m.words orelse continue;
+            const tw = self.fonts.width(words, speed_mark_style, p.scale);
+            _ = self.fonts.drawText(p, words, speed_mark_style, mx - tw / 2, centred(r.y + 31, speed_mark_style.size), if (self.speed == m.speed) Color.hex(0xffffff) else theme.dim, null);
+        }
+        const near = self.react(.speed_slider);
+        const ring = @max(near.hover, near.press);
+        if (ring > 0) p.circle(knob_x, line_y, 6.5 + 4 * ring, Color.white(0.14 * ring));
+        p.shadow(.{ .x = knob_x - 6.5, .y = line_y - 6.5, .w = 13, .h = 13 }, 6.5, .round, 2, 1, Color.rgba(0x000000, 0.4));
+        p.circle(knob_x, line_y, 6.5, Color.hex(0xffffff));
     }
 
     /// The badge: a frosted circle (a capsule when the words need more room) on the left for a
@@ -1283,6 +1416,11 @@ pub const Player = struct {
         return self.volume;
     }
 
+    fn speedAt(self: *const Player, x: f32) f64 {
+        const r = speedRect(panelRect(self.w, self.h));
+        return speed_mod.at(x - r.x - speed_pad, r.w - 2 * speed_pad, if (self.speed_dragged) .drag else .press);
+    }
+
     fn woke(self: *Player) void {
         self.last_motion = sys.monoNs();
         if (self.cursor_hidden) {
@@ -1303,6 +1441,11 @@ pub const Player = struct {
                 switch (self.drag) {
                     .seek => self.seekTo(self.seekFraction(m.x) * self.duration, false),
                     .volume => self.setVolume(self.volumeAt(m.x)),
+                    .speed => {
+                        // A click that trembles stays on the mark it chose.
+                        if (@abs(m.x - self.press_at[0]) > 3) self.speed_dragged = true;
+                        if (self.speed_dragged) self.setSpeed(self.speedAt(m.x));
+                    },
                     .video => if (@abs(m.x - self.press_at[0]) + @abs(m.y - self.press_at[1]) > 5) {
                         self.drag = .none;
                         return .move;
@@ -1344,7 +1487,15 @@ pub const Player = struct {
                             self.drag = .volume;
                             self.setVolume(self.volumeAt(b.x));
                         },
+                        .speed_slider => {
+                            self.drag = .speed;
+                            self.speed_dragged = false;
+                            self.setSpeed(self.speedAt(b.x));
+                        },
                         else => {},
+                    } else if (self.speed_open) {
+                        // A click beside the open slider only closes it.
+                        self.speed_open = false;
                     } else self.drag = .video;
                     return .redraw;
                 }
@@ -1357,7 +1508,7 @@ pub const Player = struct {
                     self.seekTo(self.seekFraction(b.x) * self.duration, true);
                     return .redraw;
                 }
-                if (drag == .volume) return .redraw;
+                if (drag == .volume or drag == .speed) return .redraw;
                 if (drag == .video) {
                     const now = sys.monoNs();
                     const double = now - self.last_click < 350 * std.time.ns_per_ms;
@@ -1386,6 +1537,7 @@ pub const Player = struct {
                         self.muted = !self.muted;
                         self.setFlag("mute", self.muted);
                     },
+                    .speed => self.speed_open = !self.speed_open,
                     .subtitles => self.toggleSubtitles(),
                     .fullscreen => return .fullscreen,
                     else => {},
@@ -1394,6 +1546,10 @@ pub const Player = struct {
             },
             .scroll => |s| {
                 self.woke();
+                if (self.under()) |on| if (on == .speed or on == .speed_slider) {
+                    self.wheelSpeed(if (s.notches != 0) s.notches else s.dy / 15);
+                    return .redraw;
+                };
                 const step: f64 = if (s.wheel) -s.dy / 15 * 5 else -s.dy / 3;
                 self.setVolume(self.volume + step);
                 return .redraw;
@@ -1424,7 +1580,14 @@ pub const Player = struct {
                         if (!k.repeat) self.togglePause();
                         break :blk .redraw;
                     },
-                    ks.Escape => if (window.states.fullscreen) .fullscreen else .close,
+                    '[', ']' => blk: {
+                        self.setSpeed(speed_mod.step(self.speed, sym == ']'));
+                        break :blk .redraw;
+                    },
+                    ks.Escape => if (self.speed_open) blk: {
+                        self.speed_open = false;
+                        break :blk .redraw;
+                    } else if (window.states.fullscreen) .fullscreen else .close,
                     ks.Up => blk: {
                         self.setVolume(self.volume + 5);
                         break :blk .redraw;

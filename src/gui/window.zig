@@ -44,7 +44,9 @@ pub const Input = union(enum) {
     leave,
     button: struct { x: f32, y: f32, button: u32, pressed: bool, serial: u32 },
     /// Logical pixels; positive is down / right. `wheel` for a mouse wheel's clicks.
-    scroll: struct { dx: f32, dy: f32, wheel: bool },
+    /// `notches`: how far a wheel turned down, in clicks of it, whatever the desktop makes of one
+    /// (15 on KWin, 10 on Mutter, times the person's scroll speed); 0 from a touchpad.
+    scroll: struct { dx: f32, dy: f32, wheel: bool, notches: f32 = 0 },
     key: Key,
     focus: bool,
     /// The size or scale changed.
@@ -1062,7 +1064,7 @@ pub const Window = struct {
                 if (self.scroll_dy == 0 and self.wheel120_y != 0) self.scroll_dy = @as(f32, @floatFromInt(self.wheel120_y)) * 15 / 120;
                 if (self.scroll_dx == 0 and self.wheel120_x != 0) self.scroll_dx = @as(f32, @floatFromInt(self.wheel120_x)) * 15 / 120;
                 if (self.scroll_dx != 0 or self.scroll_dy != 0) {
-                    self.push(.{ .scroll = .{ .dx = self.scroll_dx, .dy = self.scroll_dy, .wheel = self.scroll_wheel } });
+                    self.push(.{ .scroll = .{ .dx = self.scroll_dx, .dy = self.scroll_dy, .wheel = self.scroll_wheel, .notches = @as(f32, @floatFromInt(self.wheel120_y)) / 120 } });
                 }
                 self.scroll_dx = 0;
                 self.scroll_dy = 0;

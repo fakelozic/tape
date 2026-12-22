@@ -65,6 +65,8 @@ pub const colors = struct {
     pub const row: Colors = .{ .fill = none, .hover = white(0.045), .pressed = white(0.045), .text = text };
     /// The player's buttons, on glass over the video.
     pub const player: Colors = .{ .fill = none, .hover = white(0.10), .pressed = white(0.16), .text = text };
+    /// The player's speed while its slider is open.
+    pub const player_open: Colors = .{ .fill = white(0.10), .hover = white(0.14), .pressed = white(0.20), .text = text };
 };
 
 fn white(a: f32) zui.draw.Color {

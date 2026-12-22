@@ -53,11 +53,15 @@ open in a browser and click through.
 
 Play opens the player in the same window: a frosted `‹ List` and the title at the top; at the
 bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, volume, time, the
-chapter's name, subtitles and fullscreen. The controls fade after 0.5 s, paused or not. Space pauses, ← →
+chapter's name, speed, subtitles and fullscreen. The controls fade after 0.5 s, paused or not. Space pauses, ← →
 skip 5 s (a badge on that side adds up quick taps), j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, t fits the window to the
 video (trims the black bands, at whatever size you dragged it to; t again, or going back, restores that size), 0 or Home starts over at 00:00, Esc goes back. It says
 where it carries on from, with Start over. At the end the video moves to Watched (with Undo)
 and the list comes back. The volume is remembered from one video, and one day, to the next.
+
+The speed's button (`1×`) opens a slider from 0.25× to 4×. Click a mark, drag for anything between
+(steps of 0.05), or turn the wheel over it; `[` and `]` change it from the keyboard. Voices keep
+their pitch. The speed stays for the next video, until tape closes.
 
 Everything tape starts (yt-dlp, and the ffmpeg and node it runs; curl for thumbnails) belongs
 to tape's own systemd unit, so a system monitor shows one application with one memory total.
@@ -131,16 +135,16 @@ scripts/install.sh                   # build, then install for this user (--unin
 The window tests (`tests/window/`) run `tape window` in a sandbox (bubblewrap) with its own
 headless Mutter, D-Bus and PipeWire, so nothing shows on your screen and nothing reaches your
 files. They click and type through Mutter's remote-desktop interface and check what is drawn:
-the list (106 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
+the list (108 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
 grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in their
 buttons), the keyboard on a Russian layout (8 checks: shortcuts by the key's Latin letter, typing,
-key repeat) and the player (68 checks, on a generated 30-second clip with chapters, a sponsor part
-and subtitles: resume, seek, pause, volume kept across videos and restarts, subtitles, fullscreen,
+key repeat) and the player (94 checks, on a generated 30-second clip with chapters, a sponsor part
+and subtitles: resume, seek, pause, speed, volume kept across videos and restarts, subtitles, fullscreen,
 t after a drag, the end moving it to Watched, closing while playing, centred pills). Then the
 buttons of both (29 checks, run on KWin too when it and a GPU are there): the light fading in and
 out, a held button showing it is held, dragging off one and back on, letting go somewhere else, Tab
 and Escape, and no frames drawn once nothing moves. tape paints its buttons itself, but how they
-react, their shades and their timing are zui's (`src/gui/controls.zig`). Last, on KWin only, t (80
+react, their shades and their timing are zui's (`src/gui/controls.zig`). Last, on KWin only, t (84
 checks): real drags of the window's edges after it, wide, portrait and sideways-filmed videos, the
 smallest window, fullscreen, maximized, snapped, other scales, and the size the list gets back.
 

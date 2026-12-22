@@ -210,6 +210,8 @@ pub const App = struct {
     fit: Fit = .{},
     /// Subtitles stay on from one video to the next, once turned on.
     subs_on: bool = false,
+    /// The speed stays from one video to the next too, until tape closes.
+    speed: f64 = 1,
     /// When the place in the playing video was last written down, and what was written (or
     /// read when it opened).
     last_saved: u64 = 0,
@@ -1135,7 +1137,7 @@ pub const App = struct {
             self.refresh();
             return;
         }
-        self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on, self.view.?.lib.volume) catch {
+        self.player = player_mod.Player.open(self.gpa, &self.renderer, self.window, &self.fonts, file, v.position, v.title, self.subs_on, self.view.?.lib.volume, self.speed) catch {
             self.say("{f}", .{&why.Why.last}, null);
             return;
         };
@@ -1176,6 +1178,7 @@ pub const App = struct {
         const finished = p.finished();
         const volume = p.volume;
         self.subs_on = p.subtitlesOn();
+        self.speed = p.speed;
         p.close();
         // libmpv's decoders and buffers are freed now: give the memory back to the system.
         _ = malloc_trim(0);
@@ -1561,7 +1564,7 @@ pub const App = struct {
         // `time` is what the seek bar shows (a seek's place until mpv is there), `mpv_time` mpv's;
         // `nudge` the seconds on the ±badge (negative: back), 0 when none shows.
         const nudge: f64 = if (p.nudge) |n| (if (n.forward) n.seconds else -n.seconds) else 0;
-        out.print(arena, "{{\"action\":\"player_state\",\"id\":\"\",\"time\":{d:.2},\"mpv_time\":{d:.2},\"duration\":{d:.2},\"paused\":{},\"loaded\":{},\"chapters\":{d},\"subs\":{d},\"subs_on\":{},\"volume\":{d:.1},\"muted\":{},\"shown\":{d:.2},\"failed\":{},\"nudge\":{d:.0},\"x\":0,\"y\":0,\"w\":0,\"h\":0}}\n", .{ p.shownTime(), p.time, p.duration, p.paused, p.loaded, p.chapters.items.len, p.sub_tracks, p.subs_on, p.volume, p.muted, p.shown, p.failed != null, nudge }) catch return;
+        out.print(arena, "{{\"action\":\"player_state\",\"id\":\"\",\"time\":{d:.2},\"mpv_time\":{d:.2},\"duration\":{d:.2},\"paused\":{},\"loaded\":{},\"chapters\":{d},\"subs\":{d},\"subs_on\":{},\"volume\":{d:.1},\"muted\":{},\"shown\":{d:.2},\"failed\":{},\"nudge\":{d:.0},\"speed\":{d:.2},\"mpv_speed\":{d:.2},\"speed_open\":{},\"x\":0,\"y\":0,\"w\":0,\"h\":0}}\n", .{ p.shownTime(), p.time, p.duration, p.paused, p.loaded, p.chapters.items.len, p.sub_tracks, p.subs_on, p.volume, p.muted, p.shown, p.failed != null, nudge, p.speed, p.mpvSpeed(), p.speed_open }) catch return;
         private_file.replace(path, out.items) catch {};
     }
 
