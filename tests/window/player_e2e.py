@@ -477,7 +477,7 @@ check("…and so does the volume", abs(player()["volume"] - 95) < 0.6, player()[
 check("…but the speed was for that video only", speed_is(1), player()["speed"])
 check("a video never played starts at the beginning", player()["time"] < 3, player()["time"])
 wake_controls()
-check("‹ List goes back", click("player_back") and wait_for(lambda: player() is None, 4))
+check("‹ goes back", click("player_back") and wait_for(lambda: player() is None, 4))
 
 # --- Start over.
 check("a click on its thumbnail plays it again", click_thumb(SONG) and wait_for(lambda: player() and player()["loaded"], 10))
@@ -487,8 +487,8 @@ wait_for(lambda: player()["shown"] == 1, 2)  # fully shown; they fade 0.5 s afte
 shot = d.shot()
 off = look.text_offset(shot, origin(), find("player_start_over"), fx=(0.1, 0.85))
 check("Start over is centred in its pill", look.centred(off), off)
-off = look.text_offset(shot, origin(), find("player_back"), fx=(0.48, 0.8))
-check("‹ List is centred in its pill", look.centred(off), off)
+off = look.text_offset(shot, origin(), find("player_back"), fx=(0.2, 0.8))
+check("‹ is centred in its button", look.centred(off), off)
 check("Start over goes to the beginning", click("player_start_over") and wait_for(lambda: player()["time"] < 3, 3), player()["time"])
 
 # --- The end: moved to Watched, with undo.

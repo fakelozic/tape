@@ -205,7 +205,7 @@ if world.STATE.exists() and "/media/clip.mkv" in world.STATE.read_text():
     check("dragged off it, letting go does nothing", state()["paused"])
     check("…and it is at rest again", abs(light(play) - play0) < 3, (play0, light(play)))
     on(back)
-    check("‹ List lights up", light(back) > back0 + 4, (back0, light(back)))
+    check("‹ lights up", light(back) > back0 + 4, (back0, light(back)))
     d.click(*middle(play))
     check("a click on play plays", wait_for(lambda: not state()["paused"]))
     d.click(*middle(play))
@@ -215,7 +215,7 @@ if world.STATE.exists() and "/media/clip.mkv" in world.STATE.read_text():
     time.sleep(2)
     check("paused, resting on a button draws nothing", HITS.stat().st_mtime_ns == drawn)
     d.click(*middle(back))
-    check("‹ List goes back", wait_for(lambda: find("paste")))
+    check("‹ goes back", wait_for(lambda: find("paste")))
 
 p.terminate()
 check("it closes cleanly", p.wait(10) == 0)

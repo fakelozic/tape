@@ -1,6 +1,6 @@
 //! The player, inside the window: libmpv decodes and draws each frame into a texture of ours
 //! (its render API, on the window's OpenGL context), and the controls are drawn over it the way
-//! the approved prototype shows: a frosted "‹ List" pill and the title at the top, and a frosted
+//! the approved prototype shows: a frosted ‹ button (back to the list) and the title at the top, and a frosted
 //! panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
 //! volume, the time, the chapter's name, the speed, subtitles and fullscreen. The speed's button
 //! opens a slider above the panel (speed.zig). The controls fade after 0.5 s without the pointer
@@ -144,8 +144,6 @@ const sponsor = Color.rgba(0xd68c6e, 0.45);
 const track_bg = Color.white(0.22);
 
 const title_style: Style = .{ .size = 13, .weight = .semibold };
-/// The word on the pill that goes back to the list.
-const back_words = "List";
 const time_style: Style = .{ .size = 14, .tabular = true };
 const speed_style: Style = .{ .size = 13.5, .weight = .semibold, .tabular = true };
 const speed_mark_style: Style = .{ .size = 11, .weight = .medium, .tabular = true };
@@ -1131,13 +1129,13 @@ pub const Player = struct {
         p.opacity = self.shown;
         defer p.opacity = 1;
 
-        // Top: "‹ List" and the title.
-        const back = backRect(backWidth(self.fonts, p.scale));
+        // Top: back to the list, and the title.
+        const back = back_rect;
         self.glass(p, back, pill_h / 2, .squircle);
         const back_look = controls_mod.look(controls_mod.colors.plain, self.react(.back));
         if (back_look.fill.a > 0) p.box(back, pill_h / 2, .squircle, back_look.fill);
-        ic.draw(&self.fonts.alpha, p, .back, back.x + 14 + 9, back.y + pill_h / 2, 18, theme.text);
-        _ = self.fonts.drawText(p, back_words, title_style, back.x + 14 + 18 + 6, centred(back.y + pill_h / 2, 13), theme.text, null);
+        // A hair left of the middle: the chevron's weight is on its open side.
+        ic.draw(&self.fonts.alpha, p, .back, back.x + back.w / 2 - 0.5, back.y + pill_h / 2, 18, theme.text);
         self.hit(back, .back);
         if (self.title.len > 0) {
             const max_w = @min(if (narrow) @as(f32, 220) else 420, w - back.x - back.w - 8 - edge);
@@ -1279,15 +1277,8 @@ pub const Player = struct {
         };
     }
 
-    /// How wide the "‹ List" pill is at `scale`: the chevron and the word, with room round them.
-    fn backWidth(fonts: *fonts_mod.Fonts, scale: f32) f32 {
-        return 14 + 18 + 6 + fonts.width(back_words, title_style, scale) + 16;
-    }
-
-    /// The "‹ List" pill, `bw` wide, in the top-left corner.
-    fn backRect(bw: f32) Rect {
-        return .{ .x = edge, .y = edge, .w = bw, .h = pill_h };
-    }
+    /// The button back to the list, in the top-left corner: as wide as it is high.
+    const back_rect: Rect = .{ .x = edge, .y = edge, .w = pill_h, .h = pill_h };
 
     /// The controls' panel along the bottom of a `w`×`h` window.
     fn panelRect(w: f32, h: f32) Rect {
@@ -1811,7 +1802,7 @@ test "SponsorBlock chapter titles" {
     try t.expectEqualStrings("Main part", chapterName("Main part").name);
 }
 
-test "the window's corner is the house corner, and keeps clear of the panel and the List pill" {
+test "the window's corner is the house corner, and keeps clear of the panel and the back button" {
     const t = std.testing;
     const zui_draw = @import("zui").draw;
     const concentric = @import("concentric.zig");
@@ -1832,14 +1823,12 @@ test "the window's corner is the house corner, and keeps clear of the panel and 
     const Part = struct { rect: Rect, radius: f32, at: concentric.Corner };
     const min_w: f32 = @floatFromInt(window_mod.min_width);
     const min_h: f32 = @floatFromInt(window_mod.min_height);
-    var fonts = try fonts_mod.Fonts.init(t.allocator);
-    defer fonts.deinit();
     for ([_]f32{ 1, 1.25, 1.5, 2, 2.5 }) |scale| for ([_][2]f32{ .{ min_w, min_h }, .{ 860, 660 }, .{ 961, 541 }, .{ 1283, 777 } }) |size| {
         const window = Device.shape(.{ .x = 0, .y = 0, .w = size[0], .h = size[1] }, scale, theme.window_radius, .window);
         const parts = [_]Part{
             .{ .rect = Player.panelRect(size[0], size[1]), .radius = panel_radius, .at = .bottom_left },
             .{ .rect = Player.panelRect(size[0], size[1]), .radius = panel_radius, .at = .bottom_right },
-            .{ .rect = Player.backRect(Player.backWidth(&fonts, scale)), .radius = pill_h / 2, .at = .top_left },
+            .{ .rect = Player.back_rect, .radius = pill_h / 2, .at = .top_left },
         };
         for (parts) |part| {
             const b = concentric.band(window, Device.shape(part.rect, scale, part.radius, .squircle), part.at);
