@@ -1,7 +1,7 @@
 //! The player, inside the window: libmpv decodes and draws each frame into a texture of ours
 //! (its render API, on the window's OpenGL context), and the controls are drawn over it the way
-//! the approved prototype shows: a frosted ‹ button (back to the list) and the title at the top, and a frosted
-//! panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
+//! the approved prototype shows: a round frosted ‹ button (back to the list) and the title at
+//! the top, and a frosted panel at the bottom with the seek bar (chapters marked, sponsor parts in orange), play, ±10 s,
 //! volume, the time, the chapter's name, the speed, subtitles and fullscreen. The speed's button
 //! opens a slider above the panel (speed.zig). The controls fade after 0.5 s without the pointer
 //! moving, playing or paused (not while the pointer rests on them). How the buttons behave and
@@ -1131,9 +1131,9 @@ pub const Player = struct {
 
         // Top: back to the list, and the title.
         const back = back_rect;
-        self.glass(p, back, pill_h / 2, .squircle);
+        self.glass(p, back, pill_h / 2, .round);
         const back_look = controls_mod.look(controls_mod.colors.plain, self.react(.back));
-        if (back_look.fill.a > 0) p.box(back, pill_h / 2, .squircle, back_look.fill);
+        if (back_look.fill.a > 0) p.box(back, pill_h / 2, .round, back_look.fill);
         // A hair left of the middle: the chevron's weight is on its open side.
         ic.draw(&self.fonts.alpha, p, .back, back.x + back.w / 2 - 0.5, back.y + pill_h / 2, 18, theme.text);
         self.hit(back, .back);
@@ -1277,7 +1277,7 @@ pub const Player = struct {
         };
     }
 
-    /// The button back to the list, in the top-left corner: as wide as it is high.
+    /// The button back to the list, a circle in the top-left corner.
     const back_rect: Rect = .{ .x = edge, .y = edge, .w = pill_h, .h = pill_h };
 
     /// The controls' panel along the bottom of a `w`×`h` window.
@@ -1820,7 +1820,7 @@ test "the window's corner is the house corner, and keeps clear of the panel and 
             return .init(d, radius * scale, gfx.Painter.exponent(corner));
         }
     };
-    const Part = struct { rect: Rect, radius: f32, at: concentric.Corner };
+    const Part = struct { rect: Rect, radius: f32, corner: gfx.Corner = .squircle, at: concentric.Corner };
     const min_w: f32 = @floatFromInt(window_mod.min_width);
     const min_h: f32 = @floatFromInt(window_mod.min_height);
     for ([_]f32{ 1, 1.25, 1.5, 2, 2.5 }) |scale| for ([_][2]f32{ .{ min_w, min_h }, .{ 860, 660 }, .{ 961, 541 }, .{ 1283, 777 } }) |size| {
@@ -1828,10 +1828,10 @@ test "the window's corner is the house corner, and keeps clear of the panel and 
         const parts = [_]Part{
             .{ .rect = Player.panelRect(size[0], size[1]), .radius = panel_radius, .at = .bottom_left },
             .{ .rect = Player.panelRect(size[0], size[1]), .radius = panel_radius, .at = .bottom_right },
-            .{ .rect = Player.back_rect, .radius = pill_h / 2, .at = .top_left },
+            .{ .rect = Player.back_rect, .radius = pill_h / 2, .corner = .round, .at = .top_left },
         };
         for (parts) |part| {
-            const b = concentric.band(window, Device.shape(part.rect, scale, part.radius, .squircle), part.at);
+            const b = concentric.band(window, Device.shape(part.rect, scale, part.radius, part.corner), part.at);
             // All along the part's corner the window's edge stays outside it, and comes no nearer
             // than the window's sides do. Both shapes are snapped, so the sides are whole device
             // pixels and the curve's ends meet them: the tolerance is only for float error.

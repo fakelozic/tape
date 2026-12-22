@@ -51,7 +51,7 @@ open in a browser and click through.
   come from the system's packages too.
 - Editing `links.jsonc` in another program updates the window at once.
 
-Play opens the player in the same window: a frosted `‹` (back to the list) and the title at the top; at the
+Play opens the player in the same window: a round, frosted `‹` (back to the list) and the title at the top; at the
 bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, volume, time, the
 chapter's name, speed, subtitles and fullscreen. The controls fade after 0.5 s, paused or not. Space pauses, ← →
 skip 5 s (a badge on that side adds up quick taps), j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, t fits the window to the
