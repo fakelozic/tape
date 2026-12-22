@@ -127,8 +127,10 @@ const nudge_h: f32 = 72;
 const narrow_below: f32 = 520;
 const glass_tint = Color.rgba(0x17191a, 0.5);
 const glass_border = Color.white(0.09);
-/// The speed's button, as wide for "1×" as for "1.25×": nothing beside it moves.
-const speed_button_w: f32 = 58;
+/// Round the speed's words in its button: as much as round the other buttons' icons.
+const speed_words_pad: f32 = 7;
+/// How fast that button grows and shrinks with its words, in logical pixels a second.
+const speed_grow: f32 = 200;
 /// The slider over the panel, and how far in from its sides the line starts.
 const speed_w: f32 = 308;
 const speed_h: f32 = 44;
@@ -256,6 +258,8 @@ pub const Player = struct {
     /// and the wheel's turn that hasn't made a whole step.
     speed_open: bool = false,
     speed_shown: f32 = 0,
+    /// The speed's button as wide as drawn, on its way to its words' width (0: not drawn yet).
+    speed_button: f32 = 0,
     speed_dragged: bool = false,
     speed_wheel: f32 = 0,
     pressed: ?What = null,
@@ -1118,6 +1122,7 @@ pub const Player = struct {
         if (self.shown <= 0) {
             self.speed_open = false;
             self.speed_shown = 0;
+            self.speed_button = 0;
             return;
         }
         const speed_want: f32 = if (self.speed_open) 1 else 0;
@@ -1219,7 +1224,7 @@ pub const Player = struct {
         var rx = panel.x + panel.w - 16 + 6;
         rx = self.controlButtonLeft(p, ic, rx, cy, if (self.window.states.fullscreen) .unfullscreen else .fullscreen, .fullscreen, false);
         if (self.sub_tracks > 0) rx = self.controlButtonLeft(p, ic, rx, cy, .subtitles, .subtitles, self.subs_on);
-        rx = self.drawSpeedButton(p, rx, cy);
+        rx = self.drawSpeedButton(p, rx, cy, dt);
 
         // The time.
         var ab: [16]u8 = undefined;
@@ -1292,17 +1297,26 @@ pub const Player = struct {
     }
 
     /// The speed's button: the speed itself, green when it isn't 1×, lit while its slider is open.
-    /// Returns the next right edge.
-    fn drawSpeedButton(self: *Player, p: *gfx.Painter, right: f32, cy: f32) f32 {
-        const r: Rect = .{ .x = right - speed_button_w, .y = cy - button / 2, .w = speed_button_w, .h = button };
-        const look = controls_mod.look(if (self.speed_open) controls_mod.colors.player_open else controls_mod.colors.player, self.react(.speed));
-        if (look.fill.a > 0) p.box(r, 11, .squircle, look.fill);
+    /// A square like the others for "1×", wider for longer words. Returns the next right edge,
+    /// which leaves room for the longest: nothing beside it moves.
+    fn drawSpeedButton(self: *Player, p: *gfx.Painter, right: f32, cy: f32, dt: f32) f32 {
         var buf: [16]u8 = undefined;
         const words = speed_mod.words(&buf, self.speed);
         const tw = self.fonts.width(words, speed_style, p.scale);
+        const longest = self.fonts.width("0.25×", speed_style, p.scale);
+        const want = speedButtonWidth(tw, self.speed_button, self.speed_open);
+        if (self.speed_button == 0) self.speed_button = want;
+        if (self.speed_button != want) {
+            const step = speed_grow * dt / std.time.ns_per_s;
+            self.speed_button = if (want > self.speed_button) @min(want, self.speed_button + step) else @max(want, self.speed_button - step);
+            if (self.speed_button != want) self.animating = true;
+        }
+        const r: Rect = .{ .x = right - self.speed_button, .y = cy - button / 2, .w = self.speed_button, .h = button };
+        const look = controls_mod.look(if (self.speed_open) controls_mod.colors.player_open else controls_mod.colors.player, self.react(.speed));
+        if (look.fill.a > 0) p.box(r, 11, .squircle, look.fill);
         _ = self.fonts.drawText(p, words, speed_style, r.x + (r.w - tw) / 2, centred(cy, speed_style.size), if (self.speed != 1) speed_on else look.text, null);
         self.hit(r, .speed);
-        return r.x - 6;
+        return right - @max(button, longest + 2 * speed_words_pad) - 6;
     }
 
     fn drawSpeedSlider(self: *Player, p: *gfx.Painter, r: Rect) void {
@@ -1675,6 +1689,14 @@ fn subMargin(lift: bool, h: f32) u32 {
     return @intFromFloat(std.math.clamp(@round(margin), 1, 720));
 }
 
+/// How wide the speed's button should be, for words `words` wide: never narrower than the other
+/// buttons. While its slider is open it only grows (`now` is its width): dragging through "1.5×"
+/// and "1.55×" it would shake otherwise.
+fn speedButtonWidth(words: f32, now: f32, open: bool) f32 {
+    const fits = @max(button, words + 2 * speed_words_pad);
+    return if (open) @max(fits, now) else fits;
+}
+
 const Named = struct { name: []const u8, sponsor: bool };
 
 /// A chapter's title as yt-dlp's SponsorBlock marks write it, made short; sponsor-like parts
@@ -1790,6 +1812,15 @@ test "subtitles rise above the panel at any height" {
     try t.expect(subMargin(true, 1080) < subMargin(true, 600));
     try t.expect(subMargin(true, 600) > 34);
     try t.expect(subMargin(true, 1) <= 720);
+}
+
+test "the speed's button is a square like the others, wider only for longer words" {
+    const t = std.testing;
+    try t.expectEqual(button, speedButtonWidth(18, 0, false));
+    try t.expectEqual(@as(f32, 52), speedButtonWidth(38, button, false));
+    // Its slider open: it keeps the width it has; closed again, back to its words.
+    try t.expectEqual(@as(f32, 52), speedButtonWidth(18, 52, true));
+    try t.expectEqual(button, speedButtonWidth(18, 52, false));
 }
 
 test "SponsorBlock chapter titles" {

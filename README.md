@@ -138,7 +138,7 @@ files. They click and type through Mutter's remote-desktop interface and check w
 the list (108 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
 grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in their
 buttons), the keyboard on a Russian layout (8 checks: shortcuts by the key's Latin letter, typing,
-key repeat) and the player (93 checks, on a generated 30-second clip with chapters, a sponsor part
+key repeat) and the player (95 checks, on a generated 30-second clip with chapters, a sponsor part
 and subtitles: resume, seek, pause, speed, volume kept across videos and restarts, subtitles, fullscreen,
 t after a drag, the end moving it to Watched, closing while playing, centred pills). Then the
 buttons of both (29 checks, run on KWin too when it and a GPU are there): the light fading in and
