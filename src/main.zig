@@ -24,6 +24,9 @@ fn keepStandardFds() void {
     }
 }
 
+/// Less memory in every thread (see zui's `os.signal_stack_size`).
+pub const std_options: std.Options = .{ .signal_stack_size = @import("zui").os.signal_stack_size };
+
 /// A panic is logged first, then reported as usual.
 pub const panic = std.debug.FullPanic(struct {
     fn onPanic(msg: []const u8, address: ?usize) noreturn {
