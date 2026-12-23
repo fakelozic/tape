@@ -1,15 +1,18 @@
 # <img src="packaging/tape.svg" width="64" height="64" align="middle" alt=""> tape
 
-YouTube videos to watch later, downloaded, without a browser.
+Save YouTube links, download videos and watch them offline. tape keeps your queue
+in one editable file and remembers where you stopped watching.
 
-Keep the links in one file instead of dozens of open tabs. Download the ones you want to watch,
-with a progress bar and the time left, and watch them offline. A browser can use 2 GB to play four
-videos; a downloaded file in a player uses a small part of that.
+## First download
 
-**Status: all four steps built.** The window shows the list with thumbnails and plays videos
-inside it, carrying on where you stopped. The commands in a terminal do everything the window
-does. The design came first, as [`design/prototype.html`](design/prototype.html), which you can
-open in a browser and click through.
+After [building and installing tape](#build-and-test), run `tape add LINK` with a
+YouTube URL. Run `tape list` to find the video's number, then `tape download N`
+with that number. If you interrupt the download with Ctrl+C, repeat the command
+to resume it.
+
+Run `tape window` for the thumbnail list and built-in player. Running `tape` alone
+prints the list in the terminal. See the [command reference](#use) or try the
+[original interactive design](design/prototype.html).
 
 ## What it does
 
