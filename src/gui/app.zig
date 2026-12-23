@@ -144,6 +144,8 @@ pub const App = struct {
     /// The search box is open; what is typed in it.
     search_open: bool = false,
     search_buf: [200]u8 = undefined,
+    /// The text asked for from the clipboard is for the search box, not a link to add.
+    paste_to_search: bool = false,
     search_len: usize = 0,
     offset: i64 = 0,
     last_refresh: u64 = 0,
@@ -716,7 +718,7 @@ pub const App = struct {
                 }
                 self.startDetails(&.{id});
             },
-            .paste => if (!self.window.paste()) self.say("The clipboard doesn't hold any text.", .{}, null),
+            .paste => self.paste(false),
             .toggle_tab => self.showTab(if (self.tab == .watched) .to_watch else .watched),
             .toggle_removed => self.showTab(if (self.tab == .removed) .to_watch else .removed),
             .put_back => |id| self.putBack(id),
@@ -754,6 +756,13 @@ pub const App = struct {
         self.ui.scrollTo(0);
         self.ui.scroll = 0;
         self.dirty = true;
+    }
+
+    /// Puts `text` after what is in the search box, if there is room for all of it.
+    fn addToSearch(self: *App, text: []const u8) void {
+        if (self.search_len + text.len > self.search_buf.len) return;
+        @memcpy(self.search_buf[self.search_len..][0..text.len], text);
+        self.setSearch(self.search_buf[0 .. self.search_len + text.len]);
     }
 
     /// What is typed in the search box, if it is open ("" otherwise).
@@ -1084,7 +1093,17 @@ pub const App = struct {
         self.children.append(self.gpa, pid) catch {};
     }
 
+    fn paste(self: *App, to_search: bool) void {
+        self.paste_to_search = to_search;
+        if (!self.window.paste()) self.say("The clipboard doesn't hold any text.", .{}, null);
+    }
+
     fn pasted(self: *App, text: []const u8, dropped: bool) void {
+        if (self.paste_to_search and !dropped) {
+            // Closed before the text came: it was not meant as a link.
+            if (self.search_open) self.addToSearch(oneLine(text));
+            return;
+        }
         var words: std.ArrayList([]const u8) = .empty;
         defer words.deinit(self.gpa);
         var it = std.mem.tokenizeAny(u8, text, " \t\r\n,");
@@ -1644,14 +1663,10 @@ pub const App = struct {
                 return self.setSearch(text[0..n]);
             }
             const typed = k.text();
-            if (!k.ctrl and typed.len > 0) {
-                if (self.search_len + typed.len > self.search_buf.len) return;
-                @memcpy(self.search_buf[self.search_len..][0..typed.len], typed);
-                return self.setSearch(self.search_buf[0 .. self.search_len + typed.len]);
-            }
+            if (!k.ctrl and typed.len > 0) return self.addToSearch(typed);
         } else if (!k.ctrl and !k.alt and k.sym == '/') return self.openSearch();
         if (k.ctrl and sym == 'v') {
-            if (!k.repeat) self.act(.paste);
+            if (!k.repeat) self.paste(self.search_open);
             return;
         }
         if (k.ctrl and (sym == 'q' or sym == 'w')) {
@@ -2107,6 +2122,17 @@ pub const keysyms = struct {
     pub const F5: u32 = 0xffc2;
     pub const F11: u32 = 0xffc8;
 };
+
+/// The first line of what was pasted that has something in it, or nothing where it isn't text.
+fn oneLine(text: []const u8) []const u8 {
+    if (!std.unicode.utf8ValidateSlice(text)) return "";
+    return std.mem.trim(u8, std.mem.sliceTo(std.mem.trim(u8, text, " \t\r\n"), '\n'), " \t\r");
+}
+
+test "only one line is pasted into the search" {
+    for ([_][2][]const u8{ .{ "lo-fi", "lo-fi" }, .{ "\n  slow TV \r\nmore\n", "slow TV" }, .{ "  \n", "" }, .{ "\xff\xfe", "" } }) |c|
+        try std.testing.expectEqualStrings(c[1], oneLine(c[0]));
+}
 
 test "a search's rows are kept for the same view, tab and words only" {
     const t = std.testing;
