@@ -84,6 +84,8 @@ pub const Action = union(enum) {
     toggle_removed,
     toggle_search,
     clear_search,
+    /// A press on the words of the search: where, from the left of the window.
+    point_search: f32,
     update_ytdlp,
     toggle_speed,
     toggle_settings,
@@ -152,8 +154,8 @@ pub const Screen = struct {
     tab: Tab,
     watched_count: usize,
     removed_count: usize,
-    /// The search box: null when closed, else what is typed.
-    search: ?[]const u8 = null,
+    /// The search box: null when closed, else what is typed, where the caret is and what is selected.
+    search: ?struct { text: []const u8, caret: usize, picked: [2]usize } = null,
     /// "Search all videos" or "Search the bin".
     search_hint: []const u8 = "Search",
     /// How many rows match what is typed.
@@ -207,6 +209,10 @@ pub const Ui = struct {
     scroll_target: f32 = 0,
     content_h: f32 = 0,
     list_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// The search box's words, as the last frame drew them: from where on the screen, and from which byte.
+    search_x: f32 = 0,
+    search_from: usize = 0,
+    search_scale: f32 = 1,
     /// Dragging the scroll bar: where the drag started.
     dragging_bar: ?struct { pointer_y: f32, scroll: f32 } = null,
     menu_for: ?youtube.Id = null,
@@ -411,6 +417,7 @@ pub const Ui = struct {
             if (h) |hh| {
                 self.pressed = if (right) 0 else hh.id;
                 self.press_on_nothing = false;
+                if (hh.id == search_id and !right) r.action = .{ .point_search = x };
                 if (hh.id == bar_id and !right) self.dragging_bar = .{ .pointer_y = y, .scroll = self.scroll };
             } else {
                 self.pressed = 0;
@@ -521,6 +528,7 @@ pub const Ui = struct {
     // Drawing.
 
     const bar_id: u64 = 0x5c7011ba7;
+    const search_id: u64 = 0x5ea4c4b0c;
     /// How much of the scroll bar shows when the list is still.
     const bar_rest: f32 = 0.55;
     const bar_in_ns: u64 = 90 * std.time.ns_per_ms;
@@ -895,11 +903,11 @@ pub const Ui = struct {
         const box: Rect = .{ .x = inset, .y = dock.y, .w = w, .h = h };
         p.shadow(box, h / 2, .round, 10, 4, Color.rgba(0x000000, 0.38));
         p.boxBorder(box, h / 2, .round, if (screen.frosted) Color.rgba(0x202223, 0.82) else Color.rgba(0x202223, 0.97), Color.white(0.10), 1);
-        self.hit(.{ .rect = box, .id = idOf("search-box", ""), .action = null });
+        self.hit(.{ .rect = box, .id = search_id, .action = null });
         const cy = box.y + h / 2;
         const cx = box.x + pad + d / 2;
         self.dockButton(p, cx, cy, .{ .icon = .search, .tip = if (typed != null) "Close the search (Esc)" else "Search (Ctrl+F or /)", .action = .toggle_search }, typed != null, null);
-        const q = typed orelse return;
+        const q = (typed orelse return).text;
         var right = box.x + box.w - pad;
         if (q.len > 0) {
             // Clear: a small round × at the right end.
@@ -922,21 +930,71 @@ pub const Ui = struct {
         const left = cx + d / 2 + 10;
         const room_w = right - left;
         if (room_w < 20) return;
+        self.search_x = left;
+        self.search_from = 0;
+        self.search_scale = p.scale;
         if (q.len == 0) {
             _ = self.fonts.drawText(p, screen.search_hint, body_style, left, centred(cy, 13), theme.faint, room_w);
             p.box(.{ .x = left, .y = cy - 8, .w = 1.5, .h = 16 }, 0, .squircle, theme.accent);
             return;
         }
-        // Too long to fit: its end shows, where the typing is.
-        var shown = q;
-        while (shown.len > 0 and self.fonts.width(shown, body_style, p.scale) > room_w - 4) {
-            var cut: usize = 1;
-            while (cut < shown.len and (shown[cut] & 0xc0) == 0x80) cut += 1;
-            shown = shown[cut..];
+        // Too long to fit: what is before the caret shows, and what still fits behind it.
+        const caret = typed.?.caret;
+        const from = caret - self.fitting(q[0..caret], room_w - 4, p.scale, .end).len;
+        const shown = self.fitting(q[from..], room_w - 4, p.scale, .start);
+        self.search_from = from;
+        const picked = typed.?.picked;
+        if (picked[0] != picked[1]) {
+            const a = self.fonts.width(shown[0 .. std.math.clamp(picked[0], from, from + shown.len) - from], body_style, p.scale);
+            const b = self.fonts.width(shown[0 .. std.math.clamp(picked[1], from, from + shown.len) - from], body_style, p.scale);
+            p.box(.{ .x = left + a, .y = cy - 9, .w = b - a, .h = 18 }, 2, .round, theme.accent.alpha(0.35));
         }
         _ = self.fonts.drawText(p, shown, body_style, left, centred(cy, 13), theme.text, null);
-        const caret_x = left + self.fonts.width(shown, body_style, p.scale) + 1;
+        if (picked[0] != picked[1]) return;
+        // After the last letter with a little air, else in the middle between two.
+        const air: f32 = if (caret == q.len) 1 else -0.75;
+        const caret_x = left + self.fonts.width(q[from..caret], body_style, p.scale) + air;
         p.box(.{ .x = caret_x, .y = cy - 8, .w = 1.5, .h = 16 }, 0, .squircle, theme.accent);
+    }
+
+    /// The longest start or end of `text` that is at most `room` wide, cut between code points.
+    fn fitting(self: *Ui, text: []const u8, room: f32, scale: f32, side: enum { start, end }) []const u8 {
+        // `fits` bytes do, `over` bytes don't.
+        var fits: usize = 0;
+        var over: usize = text.len + 1;
+        var best: []const u8 = "";
+        while (over - fits > 1) {
+            // All of it first: nearly always it fits.
+            const n = if (over > text.len) text.len else fits + (over - fits) / 2;
+            var cut = if (side == .start) n else text.len - n;
+            while (cut > 0 and cut < text.len and (text[cut] & 0xc0) == 0x80) if (side == .start) {
+                cut -= 1;
+            } else {
+                cut += 1;
+            };
+            const piece = if (side == .start) text[0..cut] else text[cut..];
+            if (self.fonts.width(piece, body_style, scale) <= room) {
+                fits = n;
+                best = piece;
+            } else over = n;
+        }
+        return best;
+    }
+
+    /// The byte of the search's words nearest to `x`.
+    pub fn searchByte(self: *Ui, text: []const u8, x: f32) usize {
+        var best = @min(self.search_from, text.len);
+        var near = std.math.inf(f32);
+        var i = best;
+        while (true) {
+            const d = @abs(self.search_x + self.fonts.width(text[@min(self.search_from, text.len)..i], body_style, self.search_scale) - x);
+            if (d >= near) return best; // further away again
+            near = d;
+            best = i;
+            if (i == text.len) return best;
+            i += 1;
+            while (i < text.len and (text[i] & 0xc0) == 0x80) i += 1;
+        }
     }
 
     fn dockButton(self: *Ui, p: *gfx.Painter, cx: f32, cy: f32, b: Button, on: bool, letter: ?[]const u8) void {

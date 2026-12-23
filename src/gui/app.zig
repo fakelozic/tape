@@ -19,7 +19,9 @@ const library = @import("../library.zig");
 const links_mod = @import("../links.zig");
 const youtube = @import("../youtube.zig");
 const ytdlp = @import("../ytdlp.zig");
-const fuzzy = @import("../fuzzy.zig");
+const Field = @import("zui").Field;
+const Question = @import("zui").find.Question;
+const fieldKey = @import("zui").runner.fieldKey;
 const progress = @import("../progress.zig");
 const order = @import("../order.zig");
 const private_file = @import("zui").os.private_file;
@@ -143,10 +145,9 @@ pub const App = struct {
     tab: ui_mod.Tab = .to_watch,
     /// The search box is open; what is typed in it.
     search_open: bool = false,
-    search_buf: [200]u8 = undefined,
+    search: Field = .{},
     /// The text asked for from the clipboard is for the search box, not a link to add.
     paste_to_search: bool = false,
-    search_len: usize = 0,
     offset: i64 = 0,
     last_refresh: u64 = 0,
     /// The name of the file `links.jsonc` links to, when it is a link (its edits count too).
@@ -724,7 +725,8 @@ pub const App = struct {
             .put_back => |id| self.putBack(id),
             .forget => |id| self.forget(id),
             .toggle_search => if (self.search_open) self.closeSearch() else self.openSearch(),
-            .clear_search => self.setSearch(""),
+            .clear_search => self.clearSearch(),
+            .point_search => |x| self.search.place(self.ui.searchByte(self.search.text(), x), false),
             .update_ytdlp => self.startTools(.update),
             .toggle_speed => self.toggleSpeed(),
             .toggle_settings, .menu => {},
@@ -745,30 +747,37 @@ pub const App = struct {
 
     fn closeSearch(self: *App) void {
         self.search_open = false;
-        self.setSearch("");
+        self.search.set(self.gpa, "", 0);
+        self.searchChanged();
     }
 
-    fn setSearch(self: *App, text: []const u8) void {
-        const n = @min(text.len, self.search_buf.len);
-        std.mem.copyForwards(u8, self.search_buf[0..n], text[0..n]);
-        self.search_len = n;
+    /// Empties the box; Ctrl+Z brings the words back.
+    fn clearSearch(self: *App) void {
+        self.search.pickAll();
+        self.search.erase(self.gpa, .back, .letter);
+        self.searchChanged();
+    }
+
+    /// Gives the search box a key. False: it means something else.
+    fn searchKey(self: *App, k: *const window_mod.Key) bool {
+        const was = self.search.changes;
+        if (!fieldKey(&self.search, self.gpa, &k.event())) return false;
+        // Moving the caret leaves the list where it is.
+        if (self.search.changes != was) self.searchChanged();
+        return true;
+    }
+
+    fn searchChanged(self: *App) void {
         // The best match is at the top: show it.
         self.ui.scrollTo(0);
         self.ui.scroll = 0;
         self.dirty = true;
     }
 
-    /// Puts `text` after what is in the search box, if there is room for all of it.
-    fn addToSearch(self: *App, text: []const u8) void {
-        if (self.search_len + text.len > self.search_buf.len) return;
-        @memcpy(self.search_buf[self.search_len..][0..text.len], text);
-        self.setSearch(self.search_buf[0 .. self.search_len + text.len]);
-    }
-
     /// What is typed in the search box, if it is open ("" otherwise).
     fn query(self: *const App) []const u8 {
         if (!self.search_open) return "";
-        return std.mem.trim(u8, self.search_buf[0..self.search_len], " ");
+        return std.mem.trim(u8, self.search.text(), " ");
     }
 
     /// `matching`, kept until the view, the tab or the words change: every frame (a hover, a
@@ -789,12 +798,18 @@ pub const App = struct {
                 return a.score > b.score;
             }
         };
+        const question: Question = .init(q);
         var hits: std.ArrayList(Scored) = .empty;
-        for (list) |*row| {
-            const v = view.videoOf(row) orelse continue;
-            const note = if (row.entry) |e| e.note else "";
-            const s = fuzzy.score(q, &.{ v.title, v.channel, note, &row.id }) orelse continue;
-            try hits.append(arena, .{ .row = row.*, .score = s });
+        // Mistakes are forgiven only when nothing fits without them.
+        for ([_]bool{ false, true }) |slips| {
+            for (list) |*row| {
+                const v = view.videoOf(row) orelse continue;
+                const note = if (row.entry) |e| e.note else "";
+                const s = question.score(&.{ v.title, v.channel, note }, .{ .slips = slips, .shorter = false });
+                // A whole id finds its video, too.
+                if (s > 0 or std.mem.eql(u8, q, &row.id)) try hits.append(arena, .{ .row = row.*, .score = s });
+            }
+            if (hits.items.len > 0) break;
         }
         // A stable sort: equally good ones keep the list's order.
         std.mem.sort(Scored, hits.items, {}, Scored.better);
@@ -1101,7 +1116,10 @@ pub const App = struct {
     fn pasted(self: *App, text: []const u8, dropped: bool) void {
         if (self.paste_to_search and !dropped) {
             // Closed before the text came: it was not meant as a link.
-            if (self.search_open) self.addToSearch(oneLine(text));
+            if (self.search_open) {
+                self.search.paste(self.gpa, oneLine(text));
+                self.searchChanged();
+            }
             return;
         }
         var words: std.ArrayList([]const u8) = .empty;
@@ -1477,7 +1495,7 @@ pub const App = struct {
         const rows_now = self.rows(arena);
         return .{
             .rows = rows_now,
-            .search = if (self.search_open) self.search_buf[0..self.search_len] else null,
+            .search = if (self.search_open) .{ .text = self.search.text(), .caret = self.search.caret, .picked = self.search.range() } else null,
             .search_hint = if (self.tab == .removed) "Search the bin" else "Search all videos",
             .found = rows_now.len,
             .ytdlp_words = self.ytdlp_words[0..self.ytdlp_words_len],
@@ -1650,20 +1668,9 @@ pub const App = struct {
         // The key's own letter: neither Caps Lock nor another layout turns the shortcuts off.
         const sym = k.shortcut;
         if (k.ctrl and sym == 'f') return self.openSearch();
-        if (self.search_open and !k.alt) {
-            const text = self.search_buf[0..self.search_len];
-            if (k.ctrl and (sym == 'u' or sym == xk.BackSpace)) return self.setSearch("");
-            if (!k.ctrl and k.sym == xk.BackSpace) {
-                // One character back (UTF-8: past its continuation bytes).
-                var n = text.len;
-                while (n > 0) {
-                    n -= 1;
-                    if ((text[n] & 0xc0) != 0x80) break;
-                }
-                return self.setSearch(text[0..n]);
-            }
-            const typed = k.text();
-            if (!k.ctrl and typed.len > 0) return self.addToSearch(typed);
+        if (self.search_open) {
+            if (k.ctrl and !k.alt and sym == 'u') return self.clearSearch();
+            if (self.searchKey(&k)) return;
         } else if (!k.ctrl and !k.alt and k.sym == '/') return self.openSearch();
         if (k.ctrl and sym == 'v') {
             if (!k.repeat) self.paste(self.search_open);
@@ -1982,6 +1989,7 @@ pub const App = struct {
         self.children.deinit(self.gpa);
         self.arena.deinit();
         self.search_cache.arena.deinit();
+        self.search.deinit(self.gpa);
         self.undo_arena.deinit();
         self.frame_arena.deinit();
         for ([_]sys.fd_t{ self.queue.wake_fd, self.thumb_queue.wake_fd, self.details_stop, self.tools_stop, self.download_stop, self.thumb_stop, self.inotify }) |fd| {
@@ -1998,7 +2006,7 @@ const SearchCache = struct {
     arena: std.heap.ArenaAllocator,
     gen: u64 = 0,
     tab: ui_mod.Tab = .to_watch,
-    words: [200]u8 = undefined,
+    words: [Field.most]u8 = undefined,
     words_len: usize = 0,
     rows: ?[]const model.Row = null,
 
@@ -2016,7 +2024,6 @@ const SearchCache = struct {
     }
 
     fn put(self: *SearchCache, gen: u64, tab: ui_mod.Tab, q: []const u8, made: []const model.Row) void {
-        if (q.len > self.words.len) return;
         @memcpy(self.words[0..q.len], q);
         self.words_len = q.len;
         self.gen = gen;
@@ -2118,6 +2125,7 @@ pub const keysyms = struct {
     pub const Page_Down: u32 = 0xff56;
     pub const Home: u32 = 0xff50;
     pub const End: u32 = 0xff57;
+    pub const Delete: u32 = 0xffff;
     pub const KP_0: u32 = 0xffb0;
     pub const F5: u32 = 0xffc2;
     pub const F11: u32 = 0xffc8;
@@ -2132,6 +2140,131 @@ fn oneLine(text: []const u8) []const u8 {
 test "only one line is pasted into the search" {
     for ([_][2][]const u8{ .{ "lo-fi", "lo-fi" }, .{ "\n  slow TV \r\nmore\n", "slow TV" }, .{ "  \n", "" }, .{ "\xff\xfe", "" } }) |c|
         try std.testing.expectEqualStrings(c[1], oneLine(c[0]));
+}
+
+test "what a search finds, and what comes first" {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const videos = [_][4][]const u8{
+        .{ "aaaaaaaaaaa", "Paper Boats – Live Session | Harbour Sound | Mira Lane", "Harbour Records", "" },
+        .{ "bbbbbbbbbbb", "Big Buck Bunny 60fps 4K – Official Blender Foundation Short Film", "Blender", "" },
+        .{ "Mq7_Tz2-Lw4", "How an SSD actually stores your data", "Branch Education", "for the weekend" },
+        .{ "ddddddddddd", "Café con leche: un día en Bogotá", "Rutas Lentas", "" },
+        .{ "eeeeeeeeeee", "दिल से रे — ए. आर. रहमान | 千与千寻 主题曲 🎵", "Live Archive", "" },
+        .{ "fffffffffff", "Rain on a tin roof", "Quiet Hours", "" },
+        .{ "ggggggggggg", "Roofs of old towns", "Rain Channel", "" },
+    };
+    var view: model.View = undefined;
+    view.lib = .{ .arena = arena };
+    var entries: [videos.len]@import("../links.zig").Entry = undefined;
+    var list: [videos.len]model.Row = undefined;
+    for (videos, &entries, &list, 0..) |v, *e, *r, i| {
+        try view.lib.videos.append(arena, .{ .id = v[0], .title = v[1], .channel = v[2] });
+        e.* = .{ .line = 1, .note = v[3] };
+        r.* = .{ .entry = e, .id = v[0][0..11].*, .at = @intCast(i), .item = .{ .when = 0, .line = 1, .channel = v[2] } };
+    }
+    // What is typed, and the first letters of the ids it finds, in order.
+    for ([_][2][]const u8{
+        .{ "boats", "a" },       .{ "SESSION live", "a" }, .{ "bbb", "b" },
+        .{ "60 bunny", "b" },    .{ "ssd branch", "M" },   .{ "weekend", "M" },
+        .{ "ssd cooking", "" },  .{ "cafe bogota", "d" },
+        .{ "CAFÉ", "d" },
+        .{ "दिल", "e" },
+        .{ "千寻", "e" },
+        // The title before the channel; as good as each other, in the list's order.
+        .{ "live", "ae" },       .{ "rain", "fg" },        .{ "roof", "gf" },
+        // A mistake counts only when nothing fits without it.
+        .{ "bunney", "b" },      .{ "blendr film", "b" },  .{ "harbuor", "a" },
+        .{ "Mq7_Tz2-Lw4", "M" }, .{ "zzzzz", "" },
+    }) |c| {
+        const found = try App.matching(arena, &view, &list, c[0]);
+        var got: [videos.len]u8 = undefined;
+        for (found, got[0..found.len]) |r, *g| g.* = r.id[0];
+        t.expectEqualStrings(c[1], got[0..found.len]) catch |e| {
+            std.debug.print("typed: {s}\n", .{c[0]});
+            return e;
+        };
+    }
+}
+
+test "keys while the search is open and while it isn't" {
+    const t = std.testing;
+    const xk = keysyms;
+    // Only what the keys touch.
+    var app: App = undefined;
+    app.gpa = t.allocator;
+    app.ui = .init(t.allocator, &app.fonts);
+    defer app.ui.deinit();
+    app.ui.content_h = 5000;
+    app.search = .{};
+    defer app.search.deinit(t.allocator);
+    app.search_open = false;
+    app.running = true;
+    const press = struct {
+        fn it(a: *App, sym: u32, mods: struct { ctrl: bool = false, shift: bool = false }) void {
+            var k: window_mod.Key = .{ .sym = sym, .shortcut = sym, .pressed = true, .ctrl = mods.ctrl, .shift = mods.shift, .alt = false };
+            if (sym < 0x7f and !mods.ctrl) {
+                k.text_buf[0] = @intCast(sym);
+                k.text_len = 1;
+            }
+            a.key(k);
+        }
+    }.it;
+    // Closed: Space, Home and End are the list's, and a letter types nothing.
+    for ([_]u32{ ' ', xk.Home, xk.End, xk.Home, xk.Left, xk.Delete, 's' }) |s| press(&app, s, .{});
+    try t.expectEqualStrings("", app.search.text());
+    press(&app, ' ', .{});
+    const down = app.ui.scroll_target;
+    try t.expect(down > 0);
+    // Opened, the letters go into it, "/" and Space too; the best match shows from the top.
+    press(&app, '/', .{});
+    try t.expect(app.search_open and app.search.text().len == 0);
+    for ("slow tv/x") |c| press(&app, c, .{});
+    try t.expectEqualStrings("slow tv/x", app.search.text());
+    try t.expectEqual(0, app.ui.scroll_target);
+    // The caret moves and nothing else does; Up and Down are still the list's.
+    press(&app, xk.Down, .{});
+    const at = app.ui.scroll_target;
+    try t.expect(at > 0);
+    press(&app, xk.Left, .{});
+    press(&app, xk.End, .{});
+    press(&app, xk.Home, .{});
+    try t.expectEqual(0, app.search.caret);
+    try t.expectEqual(at, app.ui.scroll_target);
+    press(&app, xk.Delete, .{});
+    try t.expectEqualStrings("low tv/x", app.search.text());
+    try t.expectEqual(0, app.ui.scroll_target);
+    press(&app, xk.Right, .{ .shift = true });
+    try t.expectEqualStrings("l", app.search.picked());
+    press(&app, 'g', .{});
+    press(&app, xk.End, .{});
+    press(&app, xk.BackSpace, .{ .ctrl = true });
+    try t.expectEqualStrings("gow tv/", app.search.text());
+    press(&app, 'z', .{ .ctrl = true });
+    try t.expectEqualStrings("gow tv/x", app.search.text());
+    press(&app, 'z', .{ .ctrl = true, .shift = true });
+    try t.expectEqualStrings("gow tv/", app.search.text());
+    press(&app, 'a', .{ .ctrl = true });
+    press(&app, 'r', .{});
+    try t.expectEqualStrings("r", app.search.text());
+    // Ctrl+U and the × empty it, and that can be taken back.
+    press(&app, 'u', .{ .ctrl = true });
+    try t.expectEqualStrings("", app.search.text());
+    press(&app, 'z', .{ .ctrl = true });
+    try t.expectEqualStrings("r", app.search.text());
+    // Pasted text goes where the caret is.
+    press(&app, xk.Home, .{});
+    app.paste_to_search = true;
+    app.pasted("lo-fi \n more", false);
+    try t.expectEqualStrings("lo-fir", app.search.text());
+    // Escape closes it, and nothing of it is left.
+    press(&app, xk.Escape, .{});
+    try t.expect(!app.search_open and app.running);
+    press(&app, 'f', .{ .ctrl = true });
+    press(&app, 'z', .{ .ctrl = true });
+    try t.expect(app.search_open and app.search.text().len == 0);
 }
 
 test "a search's rows are kept for the same view, tab and words only" {

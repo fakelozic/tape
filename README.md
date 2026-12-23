@@ -47,7 +47,8 @@ prints the list in the terminal. See the [command reference](#use) or try the
   details; or forget it now, which deletes its file too.
 - Search, bottom left (or Ctrl+F, or `/`): type and the list narrows to the videos whose title,
   channel or note matches, best first, To watch and Watched together (the bin on its own).
-  Letters needn't be side by side: "bbb" finds Big Buck Bunny. Escape closes it.
+  Words come in any order, accents don't count, and first letters do: "bbb" finds Big Buck
+  Bunny. When nothing fits, small typing mistakes are forgiven. Escape closes it.
 - The options show yt-dlp's version, with an Update button that updates it the way it was
   installed: `uv tool upgrade yt-dlp` for uv, `pipx upgrade` for pipx, `yt-dlp -U` for its own
   build. A copy from the system's packages is left to the system's updater. ffmpeg and libmpv

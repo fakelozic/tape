@@ -93,6 +93,19 @@ pub const Key = struct {
     pub fn text(k: *const Key) []const u8 {
         return k.text_buf[0..k.text_len];
     }
+
+    /// The same press for `zui.runner.fieldKey`.
+    pub fn event(k: *const Key) zui.input.KeyEvent {
+        return .{
+            .key = .from(0), // the symbol and the letter say which one it is
+            .state = if (!k.pressed) .released else if (k.repeat) .repeated else .pressed,
+            .sym = k.sym,
+            .label = if (k.shortcut >= 'a' and k.shortcut <= 'z') k.shortcut else zui.input.keys.keysym.none,
+            .text_buf = k.text_buf,
+            .text_len = k.text_len,
+            .mods = .{ .ctrl = k.ctrl, .shift = k.shift, .alt = k.alt },
+        };
+    }
 };
 
 pub const button_left: u32 = 0x110;
