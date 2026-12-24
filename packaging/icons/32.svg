@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Recorder</title>
+  <defs>
+    <linearGradient id="a" gradientUnits="userSpaceOnUse" x1="0" y1="5" x2="0" y2="27"><stop offset="0" stop-color="#e6f9b8"/><stop offset="0.045" stop-color="#e6f9b8"/><stop offset="0.047" stop-color="#c2e78c"/><stop offset="0.5" stop-color="#a8d571"/><stop offset="0.955" stop-color="#86b661"/><stop offset="0.956" stop-color="#527643"/><stop offset="1" stop-color="#527643"/></linearGradient>
+  </defs>
+  <path fill="url(#a)" d="M7 5H25C28.295 5 30 6.705 30 10V22C30 25.295 28.295 27 25 27H7C3.705 27 2 25.295 2 22V10C2 6.705 3.705 5 7 5Z"/>
+  <path fill="#1b2326" d="M7 8H25C26.977 8 28 9.023 28 11V18C28 19.977 26.977 21 25 21H7C5.023 21 4 19.977 4 18V11C4 9.023 5.023 8 7 8Z"/>
+  <path fill="#f6f3dc" d="M7 9H25C26.318 9 27 9.682 27 11V18C27 19.318 26.318 20 25 20H7C5.682 20 5 19.318 5 18V11C5 9.682 5.682 9 7 9Z"/>
+  <path fill="#f0683f" d="M5 10H27V11H5Z"/>
+  <path fill="#f6bf4b" d="M5 11H27V12H5Z"/>
+  <path fill="#1b2326" d="M9 12H23C25.636 12 27 13.364 27 16V16C27 18.636 25.636 20 23 20H9C6.364 20 5 18.636 5 16V16C5 13.364 6.364 12 9 12Z"/>
+  <path fill="#fdf7dc" d="M9 13H9C10.977 13 12 14.023 12 16V16C12 17.977 10.977 19 9 19H9C7.023 19 6 17.977 6 16V16C6 14.023 7.023 13 9 13Z"/>
+  <path fill="#1b2326" d="M8 15H10V17H8Z"/>
+  <path fill="#fdf7dc" d="M23 13H23C24.977 13 26 14.023 26 16V16C26 17.977 24.977 19 23 19H23C21.023 19 20 17.977 20 16V16C20 14.023 21.023 13 23 13Z"/>
+  <path fill="#1b2326" d="M22 15H24V17H22Z"/>
+  <path fill="#daf797" d="M14.500 13.500L18.500 16L14.500 18.500Z"/>
+  <path fill="#3b4a3b" d="M7 26L9 23H23L25 26Z"/>
+</svg>
