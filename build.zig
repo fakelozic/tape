@@ -5,7 +5,7 @@
 const std = @import("std");
 
 /// The Wayland protocols the window speaks, turned into libwayland tables at build time
-/// (tools/wlgen.zig). The files are zui's.
+/// (tools/wlgen.zig). The files are zui's, but for those in `protocols`.
 const protocols = [_][]const u8{
     "wayland",
     "xdg-shell",
@@ -38,6 +38,7 @@ pub fn build(b: *std.Build) void {
     const generated = gen.addOutputFileArg("wayland.zig");
     const zui = b.dependency("zui", .{ .target = target, .optimize = optimize });
     for (protocols) |name| gen.addFileArg(zui.path(b.fmt("protocols/{s}.xml", .{name})));
+    gen.addFileArg(b.path("protocols/content-type-v1.xml"));
     const wayland = b.createModule(.{ .root_source_file = generated });
 
     const module = b.createModule(.{

@@ -157,6 +157,7 @@ pub const Window = struct {
     viewporter: ?*Proxy = null,
     decoration_manager: ?*Proxy = null,
     effect_manager: ?*Proxy = null,
+    content_manager: ?*Proxy = null,
 
     surface: *Proxy = undefined,
     xdg_surface: *Proxy = undefined,
@@ -164,6 +165,7 @@ pub const Window = struct {
     viewport: ?*Proxy = null,
     fractional: ?*Proxy = null,
     effect: ?*Proxy = null,
+    content: ?*Proxy = null,
     decoration: ?*Proxy = null,
 
     gpu: egl.Gpu = undefined,
@@ -301,6 +303,7 @@ pub const Window = struct {
         if (self.effect_manager) |em| {
             self.effect = p.ext_background_effect_manager_v1.get_background_effect(c, em, self.surface) catch null;
         }
+        if (self.content_manager) |cm| self.content = p.wp_content_type_manager_v1.get_surface_content_type(c, cm, self.surface) catch null;
         errdefer self.destroyExtras();
         // The first commit has no buffer: the compositor answers with the first configure.
         p.wl_surface.commit(c, self.surface);
@@ -334,6 +337,8 @@ pub const Window = struct {
     fn destroyExtras(self: *Window) void {
         const c = self.c;
         if (self.effect) |e| p.ext_background_effect_surface_v1.destroy(c, e);
+        if (self.content) |x| p.wp_content_type_v1.destroy(c, x);
+        self.content = null;
         if (self.viewport) |v| p.wp_viewport.destroy(c, v);
         if (self.fractional) |f| p.wp_fractional_scale_v1.destroy(c, f);
         if (self.decoration) |d| p.zxdg_toplevel_decoration_v1.destroy(c, d);
@@ -661,6 +666,13 @@ pub const Window = struct {
         if (on) p.xdg_toplevel.set_fullscreen(self.c, self.toplevel, null) else p.xdg_toplevel.unset_fullscreen(self.c, self.toplevel);
     }
 
+    /// Tells the desktop that the window shows a film from its next picture on, or doesn't any more. RyOS lets
+    /// a film grow to full screen; a screen or the card may choose better settings for it.
+    pub fn setFilm(self: *Window, on: bool) void {
+        const T = p.wp_content_type_v1.Type;
+        if (self.content) |x| p.wp_content_type_v1.set_content_type(self.c, x, if (on) T.video else T.none);
+    }
+
     pub fn minimize(self: *Window) void {
         p.xdg_toplevel.set_minimized(self.c, self.toplevel);
     }
@@ -781,6 +793,7 @@ pub const Window = struct {
                     .{ "wp_viewporter", p.wp_viewporter.interface, 1 },
                     .{ "zxdg_decoration_manager_v1", p.zxdg_decoration_manager_v1.interface, 1 },
                     .{ "ext_background_effect_manager_v1", p.ext_background_effect_manager_v1.interface, 1 },
+                    .{ "wp_content_type_manager_v1", p.wp_content_type_manager_v1.interface, 1 },
                 };
                 for (wants, 0..) |want, i| {
                     if (!std.mem.eql(u8, name, want[0])) continue;
@@ -807,6 +820,7 @@ pub const Window = struct {
                             self.effect_manager = proxy;
                             c.listen(proxy, p.ext_background_effect_manager_v1, self, onEffectManager);
                         },
+                        9 => self.content_manager = proxy,
                         else => {},
                     }
                 }

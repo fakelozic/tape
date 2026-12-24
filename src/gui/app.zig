@@ -1182,6 +1182,7 @@ pub const App = struct {
         self.last_saved_vol = self.view.?.lib.volume;
         // The video covers the window: no blur behind it, and nothing under it drawn.
         self.window.setOpaque(true);
+        self.window.setFilm(true);
         _ = self.ui.leave();
         self.ui.controls.reset();
         self.window.setAppCursor(.default);
@@ -1219,6 +1220,7 @@ pub const App = struct {
         self.player = null;
         self.playing_id = null;
         self.window.setOpaque(false);
+        self.window.setFilm(false);
         // Closing down (or the compositor is gone): record the place, ask nothing of the window.
         const live = self.running and !self.window.broken;
         if (live) {

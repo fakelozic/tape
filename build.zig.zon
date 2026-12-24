@@ -9,5 +9,5 @@
             .hash = "zui-0.2.0-dev-AKvLmNjhXgC5neBpeOnOyBYmaz8q-r3td5MMSLBhv31g",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "protocols", "tests", "README.md" },
 }
