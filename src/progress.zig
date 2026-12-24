@@ -132,9 +132,10 @@ pub fn clock(buf: []u8, seconds: u64) []const u8 {
 pub fn size(buf: []u8, bytes: u64) []const u8 {
     const b: f64 = @floatFromInt(bytes);
     if (bytes < 1000) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch buf[0..0];
-    if (bytes < 1_000_000) return std.fmt.bufPrint(buf, "{d:.0} KB", .{b / 1e3}) catch buf[0..0];
-    if (bytes < 10_000_000) return std.fmt.bufPrint(buf, "{d:.1} MB", .{b / 1e6}) catch buf[0..0];
-    if (bytes < 1_000_000_000) return std.fmt.bufPrint(buf, "{d:.0} MB", .{b / 1e6}) catch buf[0..0];
+    // What rounds up to a thousand is one of the next.
+    if (bytes < 999_500) return std.fmt.bufPrint(buf, "{d:.0} KB", .{b / 1e3}) catch buf[0..0];
+    if (bytes < 9_950_000) return std.fmt.bufPrint(buf, "{d:.1} MB", .{b / 1e6}) catch buf[0..0];
+    if (bytes < 999_500_000) return std.fmt.bufPrint(buf, "{d:.0} MB", .{b / 1e6}) catch buf[0..0];
     return std.fmt.bufPrint(buf, "{d:.1} GB", .{b / 1e9}) catch buf[0..0];
 }
 
@@ -198,4 +199,11 @@ test "clock and size read naturally" {
     try testing.expectEqualStrings("3.8 MB", size(&buf, 3_784_034));
     try testing.expectEqualStrings("48 MB", size(&buf, 48_072_767));
     try testing.expectEqualStrings("1.4 GB", size(&buf, 1_400_000_000));
+    // Never "1000 KB", "10.0 MB" or "1000 MB".
+    try testing.expectEqualStrings("999 KB", size(&buf, 999_499));
+    try testing.expectEqualStrings("1.0 MB", size(&buf, 999_600));
+    try testing.expectEqualStrings("9.9 MB", size(&buf, 9_949_999));
+    try testing.expectEqualStrings("10 MB", size(&buf, 9_960_000));
+    try testing.expectEqualStrings("999 MB", size(&buf, 999_499_999));
+    try testing.expectEqualStrings("1.0 GB", size(&buf, 999_600_000));
 }
