@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Version=1.5
-Name=tape
+Name=Watch Later
 GenericName=Watch Later
 Comment=Save YouTube links, download them and watch them later
 Exec="@BIN@" window
@@ -9,7 +9,7 @@ TryExec=@BIN@
 Icon=tape
 Terminal=false
 Categories=AudioVideo;Video;Player;
-Keywords=youtube;video;watch later;download;queue;
+Keywords=tape;youtube;video;watch later;download;queue;
 StartupNotify=true
 StartupWMClass=tape
 SingleMainWindow=true
