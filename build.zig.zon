@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zui = .{
-            .url = "git+https://github.com/fakelozic/zui#ac67cd5b2688ef1442ac1cbba9d8ce49c7cbe9df6d3f0e7d01170693b43b50c2",
-            .hash = "zui-0.2.0-dev-AKvLmG0zYAC5wDmqrfJfY8oXg-4OIvYEHdAsU_8z7qdL",
+            .url = "git+https://github.com/fakelozic/zui#c284b0aba39f473dc6a051b54b44e92cb3d461b5d189ccb97ec0dc81c4b42153",
+            .hash = "zui-0.2.0-dev-AKvLmMpKYQBB6QITB2lEjBDRhyPFnmJytlVpIeHDcp2Y",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "protocols", "tests", "README.md" },
