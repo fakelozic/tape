@@ -29,6 +29,11 @@ pub const Icon = enum {
     folder,
     search,
     close,
+    /// The window's own buttons, as `zui.ui.window_buttons` draws them.
+    minimize,
+    maximize,
+    restore,
+    shut,
     /// Double chevrons, for the player's seek badge.
     rewind,
     fast_forward,
@@ -93,6 +98,10 @@ fn parts(icon: Icon) []const Part {
             .{ .path = .{ .d = "M15.5 15.5L20 20", .width = 2.2 } },
         },
         .close => &.{.{ .path = .{ .d = "M7 7l10 10M17 7L7 17", .width = 2.2 } }},
+        .minimize => &.{.{ .path = .{ .d = "M6 12h12", .width = 2.6 } }},
+        .maximize => &.{.{ .path = .{ .d = "M7.5 6h9a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5h-9a1.5 1.5 0 0 1-1.5-1.5v-9a1.5 1.5 0 0 1 1.5-1.5Z", .width = 2.6 } }},
+        .restore => &.{.{ .path = .{ .d = "M6 9h7.5a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5h-7.5a1.5 1.5 0 0 1-1.5-1.5v-7.5a1.5 1.5 0 0 1 1.5-1.5ZM9 4.5h7.5a3 3 0 0 1 3 3v7.5", .width = 2.6 } }},
+        .shut => &.{.{ .path = .{ .d = "M6 6l12 12M18 6L6 18", .width = 2.6 } }},
         .folder => &.{.{ .path = .{ .d = "M3.5 7.5A2 2 0 0 1 5.5 5.5h3.6l2 2.2h7.4a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" } }},
     };
 }

@@ -693,6 +693,11 @@ pub const App = struct {
     fn act(self: *App, action: ui_mod.Action) void {
         self.dirty = true;
         switch (action) {
+            .window => |which| switch (which) {
+                .minimize => self.window.minimize(),
+                .maximize => self.window.toggleMaximized(),
+                .close => self.running = false,
+            },
             .download => |id| {
                 const v = self.video(id) orelse return;
                 // "Download again" on a watched video brings it back to To watch.
@@ -1523,6 +1528,8 @@ pub const App = struct {
             .toast = self.toast,
             .frosted = self.window.blur_available,
             .floating = self.window.floating(),
+            .active = self.window.states.activated,
+            .maximized = self.window.states.maximized,
         };
     }
 
@@ -1624,6 +1631,9 @@ pub const App = struct {
                 .close => self.playerClosed(),
                 .fullscreen => self.window.setFullscreen(!self.window.states.fullscreen),
                 .move => self.window.startMove(),
+                .minimize => self.window.minimize(),
+                .maximize => self.window.toggleMaximized(),
+                .shut => self.running = false,
                 .fit => self.fitToVideo(p),
             }
             if (input == .close) self.running = false;

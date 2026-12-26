@@ -19,6 +19,7 @@ const gl = @import("gl.zig");
 const egl = @import("egl.zig");
 const gfx = @import("gfx.zig");
 const fonts_mod = @import("fonts.zig");
+const ui_mod = @import("ui.zig");
 const icons = @import("icons.zig");
 const window_mod = @import("window.zig");
 const theme = @import("ui.zig").theme;
@@ -164,7 +165,7 @@ fn baseline(top: f32, size: f32) f32 {
 /// Words centred in a box: see fonts.centredBaseline.
 const centred = fonts_mod.centredBaseline;
 
-pub const Reply = enum { none, redraw, close, fullscreen, move, fit };
+pub const Reply = enum { none, redraw, close, fullscreen, move, fit, minimize, maximize, shut };
 
 /// The keys that jump back to 00:00: Home, and 0 on the number row or the keypad (YouTube's 0).
 pub fn startsOver(sym: u32) bool {
@@ -181,7 +182,7 @@ test "0, keypad 0 and Home start the video over" {
     try std.testing.expect(!startsOver(ks.End));
 }
 
-pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, speed, speed_slider, subtitles, fullscreen, panel, top };
+pub const What = enum { back, start_over, seek, play, back10, forward10, mute, volume, speed, speed_slider, subtitles, fullscreen, panel, top, minimize, maximize, shut };
 
 pub const Hit = struct { rect: Rect, what: What };
 
@@ -877,7 +878,7 @@ pub const Player = struct {
     fn canHide(self: *const Player) bool {
         if (!self.loaded or self.failed != null or self.drag != .none) return false;
         if (self.pointer) |pt| for (self.hits.items) |h| {
-            if ((h.what == .panel or h.what == .top or h.what == .back or h.what == .speed_slider) and h.rect.contains(pt[0], pt[1])) return false;
+            if ((h.what == .panel or h.what == .top or h.what == .back or h.what == .speed_slider or h.what == .minimize or h.what == .maximize or h.what == .shut) and h.rect.contains(pt[0], pt[1])) return false;
         };
         return true;
     }
@@ -1146,7 +1147,7 @@ pub const Player = struct {
         ic.draw(&self.fonts.alpha, p, .back, back.x + back.w / 2 - 0.5, back.y + pill_h / 2, 18, theme.text);
         self.hit(back, .back);
         if (self.title.len > 0) {
-            const max_w = @min(if (narrow) @as(f32, 220) else 420, w - back.x - back.w - 8 - edge);
+            const max_w = @min(if (narrow) @as(f32, 220) else 420, w - back.x - back.w - 8 - ui_mod.windowButtons(w).room() - 8);
             if (max_w > 60) {
                 const tw = @min(self.fonts.width(self.title, title_style, p.scale), max_w - 28);
                 const tr: Rect = .{ .x = back.x + back.w + 8, .y = edge, .w = tw + 28, .h = pill_h };
@@ -1154,6 +1155,14 @@ pub const Player = struct {
                 _ = self.fonts.drawText(p, self.title, title_style, tr.x + 14, centred(tr.y + pill_h / 2, 13), theme.text, tw);
                 self.hit(tr, .top);
             }
+        }
+
+        // The window's own buttons.
+        const first = ui_mod.windowReach(.minimize, w);
+        self.glass(p, .{ .x = first.x - 2, .y = 3, .w = w - 6 - first.x + 2, .h = 30 }, 7, .squircle);
+        for ([_]ui_mod.WindowButton{ .minimize, .maximize, .close }, [_]What{ .minimize, .maximize, .shut }) |which, what| {
+            ui_mod.drawWindowButton(p, ic, self.fonts, which, w, self.react(what).hover, true, self.window.states.maximized);
+            self.hit(ui_mod.windowReach(which, w), what);
         }
 
         // The panel.
@@ -1550,6 +1559,9 @@ pub const Player = struct {
                     },
                     .subtitles => self.toggleSubtitles(),
                     .fullscreen => return .fullscreen,
+                    .minimize => return .minimize,
+                    .maximize => return if (window.states.fullscreen) .fullscreen else .maximize,
+                    .shut => return .shut,
                     else => {},
                 }
                 return .redraw;

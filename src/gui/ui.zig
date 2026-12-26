@@ -8,7 +8,8 @@
 //! and fades is zui's (controls.zig).
 
 const std = @import("std");
-const Anim = @import("zui").ui.anim.Anim;
+const zui = @import("zui");
+const Anim = zui.ui.anim.Anim;
 const controls_mod = @import("controls.zig");
 const gfx = @import("gfx.zig");
 const fonts_mod = @import("fonts.zig");
@@ -93,7 +94,35 @@ pub const Action = union(enum) {
     open_videos,
     open_links,
     undo,
+    window: WindowButton,
 };
+
+pub const WindowButton = zui.ui.window_buttons.Button;
+
+/// Where minimize, maximize and close are, as in every app, and the bar they are in.
+pub fn windowButtons(w: f32) zui.ui.WindowButtons {
+    return .{ .width = w };
+}
+pub const bar_h: f32 = zui.ui.WindowButtons.bar;
+
+/// Draws one of them, `hover` of the way lit.
+pub fn drawWindowButton(p: *gfx.Painter, ic: *icons.Cache, fonts: *fonts_mod.Fonts, which: WindowButton, w: f32, hover: f32, active: bool, maximized: bool) void {
+    const r = windowButtons(w).at(which) orelse return;
+    if (hover > 0) p.box(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, 5, .squircle, Color.white(0.12 * hover));
+    const icon: Icon = switch (which) {
+        .minimize => .minimize,
+        .maximize => if (maximized) .restore else .maximize,
+        .close => .shut,
+    };
+    const ink = if (active) theme.dim else theme.dim.alpha(zui.ui.window_buttons.quiet);
+    ic.draw(&fonts.alpha, p, icon, r.x + r.w / 2, r.y + r.h / 2, 16, ink.mix(theme.text, hover));
+}
+
+/// Where a click means it.
+pub fn windowReach(which: WindowButton, w: f32) Rect {
+    const r = windowButtons(w).reach(which).?;
+    return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+}
 
 pub const ButtonKind = enum { normal, primary, plain };
 
@@ -177,6 +206,9 @@ pub const Screen = struct {
     frosted: bool = true,
     /// The window floats (rounded, with a shadow).
     floating: bool = true,
+    /// It is the one in use, and as big as the screen.
+    active: bool = true,
+    maximized: bool = false,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -326,6 +358,8 @@ pub const Ui = struct {
             i -= 1;
             const h = &self.hits.items[i];
             if (!h.rect.contains(x, y)) continue;
+            // What scrolled under the title bar can't be pressed there.
+            if (h.in_row and !self.list_rect.contains(x, y)) continue;
             if (h.round) {
                 const cx = h.rect.x + h.rect.w / 2;
                 const cy = h.rect.y + h.rect.h / 2;
@@ -552,6 +586,11 @@ pub const Ui = struct {
         if (self.fades.count() > 4096) self.fades.clearRetainingCapacity();
 
         self.drawList(p, screen);
+        for (std.enums.values(WindowButton)) |which| {
+            const id = idOf("window", @tagName(which));
+            drawWindowButton(p, &self.icons, self.fonts, which, w, self.react(id).hover, screen.active, screen.maximized);
+            self.hit(.{ .rect = windowReach(which, w), .id = id, .action = .{ .window = which } });
+        }
         self.drawDock(p, screen);
         // The open menu goes over everything, the dock too (its hits come last, so first).
         if (self.menu_for) |id| {
@@ -615,10 +654,10 @@ pub const Ui = struct {
     }
 
     fn drawList(self: *Ui, p: *gfx.Painter, screen: *const Screen) void {
-        const list: Rect = .{ .x = 0, .y = 0, .w = self.w, .h = self.h };
+        const list: Rect = .{ .x = 0, .y = bar_h, .w = self.w, .h = @max(0, self.h - bar_h) };
         self.list_rect = list;
         const pad_x: f32 = 8;
-        const top: f32 = 10;
+        const top: f32 = 2;
         const bottom: f32 = 84;
 
         // Content height first, for scrolling.
@@ -646,11 +685,11 @@ pub const Ui = struct {
             _ = self.fonts.drawText(p, words, body_style, x, baseline(self.h * 0.42, 13), theme.faint, max);
             return;
         }
-        var y: f32 = top - self.scroll;
+        var y: f32 = list.y + top - self.scroll;
         for (screen.rows, 0..) |*row, i| {
             if (row.heading) |words| {
                 const hh = headingHeight(i == 0);
-                if (y + hh > 0 and y < self.h) {
+                if (y + hh > list.y and y < self.h) {
                     const ty = y + (if (i == 0) @as(f32, 4) else 14);
                     _ = self.fonts.drawText(p, words, heading_style, pad_x + 10, baseline(ty, heading_style.size), theme.faint, self.w - 40);
                 }
@@ -658,15 +697,15 @@ pub const Ui = struct {
             }
             const rh = self.rowHeight(row);
             const rect: Rect = .{ .x = pad_x, .y = y, .w = self.w - 2 * pad_x, .h = rh };
-            if (y + rh > 0 and y < self.h) self.drawRow(p, row, rect);
+            if (y + rh > list.y and y < self.h) self.drawRow(p, row, rect);
             y += rh;
         }
         // The scroll bar, when there is more than fits.
-        if (self.content_h > self.h + 1) {
-            const track = self.h - 16;
-            const thumb = @max(36, track * self.h / self.content_h);
+        if (self.content_h > list.h + 1) {
+            const track = list.h - 16;
+            const thumb = @max(36, track * list.h / self.content_h);
             const room = track - thumb;
-            const at = 8 + room * (self.scroll / @max(1, self.content_h - self.h));
+            const at = list.y + 8 + room * (self.scroll / @max(1, self.content_h - list.h));
             const bar: Rect = .{ .x = self.w - 9, .y = at, .w = 6, .h = thumb };
             const bar_on = self.react(bar_id);
             // Only for scrolling: a button's fade elsewhere doesn't light it.
