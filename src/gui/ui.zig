@@ -204,7 +204,7 @@ pub const Screen = struct {
     toast: ?Toast = null,
     /// The compositor blurs behind the window.
     frosted: bool = true,
-    /// The window floats (rounded, with a shadow).
+    /// tape draws its frame: round corners, an edge and a shadow (`Window.framed`).
     floating: bool = true,
     /// It is the one in use, and as big as the screen.
     active: bool = true,

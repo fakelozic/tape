@@ -1527,7 +1527,7 @@ pub const App = struct {
             .group = if (lib) |l| l.group else .none,
             .toast = self.toast,
             .frosted = self.window.blur_available,
-            .floating = self.window.floating(),
+            .floating = self.window.framed(),
             .active = self.window.states.activated,
             .maximized = self.window.states.maximized,
         };
@@ -1563,10 +1563,10 @@ pub const App = struct {
         const w: f32 = @floatFromInt(self.window.width);
         const h: f32 = @floatFromInt(self.window.height);
         if (self.player) |p| {
-            p.draw(&self.painter, &self.ui.icons, w, h, now, self.window.floating());
+            p.draw(&self.painter, &self.ui.icons, w, h, now, self.window.framed());
             if (hits_file) |path| self.dumpPlayerHits(arena, path, p);
         } else {
-            ui_mod.Ui.drawWindow(&self.painter, w, h, self.window.floating(), self.window.blur_available);
+            ui_mod.Ui.drawWindow(&self.painter, w, h, self.window.framed(), self.window.blur_available);
             const s = self.screen(arena);
             const hand = self.ui.hand;
             self.ui.draw(&self.painter, &s, w, h, now);

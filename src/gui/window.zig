@@ -13,6 +13,7 @@ const wl = @import("wl.zig");
 const egl = @import("egl.zig");
 const load = @import("load.zig");
 const why = @import("../why.zig");
+const env = @import("../env.zig");
 const sys = @import("zui").os.sys;
 const log = @import("zui").os.log;
 const gfx = @import("gfx.zig");
@@ -181,6 +182,8 @@ pub const Window = struct {
     pending_height: i32 = 0,
     pending_states: States = .{},
     states: States = .{},
+    /// The desktop rounds every window and draws its edge itself, as RyOS does (`framed`).
+    desktop_frames: bool = false,
     configured: bool = false,
     /// Physical pixels per logical one.
     scale: f32 = 1,
@@ -266,7 +269,7 @@ pub const Window = struct {
         // is dispatched to the `self` that is freed.
         errdefer c.api.wl_display_disconnect(display);
         const self = gpa.create(Window) catch return why.fail(.library, "out of memory", .{});
-        self.* = .{ .gpa = gpa, .c = c, .display = display, .registry = undefined };
+        self.* = .{ .gpa = gpa, .c = c, .display = display, .registry = undefined, .desktop_frames = env.environ.onRyos() };
         errdefer gpa.destroy(self);
         self.registry = p.wl_display.get_registry(c, display) catch return why.fail(.library, "out of memory", .{});
         c.listen(self.registry, p.wl_registry, self, onRegistry);
@@ -382,6 +385,12 @@ pub const Window = struct {
     /// Whether the window floats (and so has its shadow and rounded corners).
     pub fn floating(self: *const Window) bool {
         return !(self.states.maximized or self.states.fullscreen or self.states.tiled);
+    }
+
+    /// Whether tape cuts the window's corners and draws its edge and shadow: only while it floats, and not on
+    /// RyOS, which does all three for every window. Two curves on top of each other never quite meet.
+    pub fn framed(self: *const Window) bool {
+        return self.floating() and !self.desktop_frames;
     }
 
     pub fn marginNow(self: *const Window) i32 {
@@ -578,7 +587,7 @@ pub const Window = struct {
         const m = self.marginNow();
         const w = self.width;
         const h = self.height;
-        if (!self.floating() or radius <= 0) {
+        if (!self.framed() or radius <= 0) {
             out[0] = .{ .x = m, .y = m, .w = w, .h = h };
             return out[0..1];
         }
@@ -618,7 +627,7 @@ pub const Window = struct {
         const m = self.marginNow();
         const w = self.width;
         const h = self.height;
-        if (!self.floating() or radius <= 0) {
+        if (!self.framed() or radius <= 0) {
             out[0] = .{ .x = m, .y = m, .w = w, .h = h };
             return out[0..1];
         }
@@ -1606,6 +1615,17 @@ test "maximized, tiled and full-screen windows blur and cover the whole rectangl
         try t.expectEqualSlices(RegionRect, &full, win.blurRects(gfx.window_radius, &buf));
         try t.expectEqualSlices(RegionRect, &full, win.solidRects(gfx.window_radius, &buf));
     }
+}
+
+test "on a desktop that rounds every window itself, a floating one reaches into its corners" {
+    const t = std.testing;
+    var win = testWindow(400, 300, 120);
+    win.desktop_frames = true;
+    try t.expect(win.floating() and !win.framed());
+    var buf: [most_rects]RegionRect = undefined;
+    const full = [_]RegionRect{.{ .x = margin, .y = margin, .w = 400, .h = 300 }};
+    try t.expectEqualSlices(RegionRect, &full, win.blurRects(gfx.window_radius, &buf));
+    try t.expectEqualSlices(RegionRect, &full, win.solidRects(gfx.window_radius, &buf));
 }
 
 test "the opaque region claims only pixels the window covers fully, at every scale" {
