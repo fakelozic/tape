@@ -1,6 +1,6 @@
-# <img src="packaging/tape.svg" width="64" height="64" align="middle" alt=""> tape
+# <img src="packaging/tape.svg" width="64" height="64" align="middle" alt=""> Watch Later
 
-Save YouTube links, download videos and watch them offline. tape keeps your queue
+Save YouTube links, download videos and watch them offline. Watch Later, whose program is called `tape`, keeps your queue
 in one editable file and remembers where you stopped watching.
 
 ## First download
