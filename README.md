@@ -41,6 +41,7 @@ prints the list in the terminal. See the [command reference](#use) or try the
   the rest: mark as watched, delete the file now, open the YouTube page, remove from the list.
 - The dock at the bottom right: paste a link (or Ctrl+V anywhere), To watch / Watched, the bin,
   the speed (F full, H half), and the options (grouping, where the videos are, the links file).
+- "Downloaded", top left (or Ctrl+D), shows only the videos whose file is here.
 - Removing a row or marking it watched shows an Undo for a few seconds.
 - The bin lists what was removed in the last 14 days (also lines deleted from `links.jsonc` by
   hand), with how long each stays. Put one back and it returns where it was, with its file and

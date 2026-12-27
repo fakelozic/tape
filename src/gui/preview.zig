@@ -1,7 +1,7 @@
 //! Draws the list screen without a window (Mesa's surfaceless EGL) into a PNG, with made-up rows
 //! like the prototype's: for looking at the design, and for tests that check it draws.
 //!
-//!     tape preview OUT.png [WIDTHxHEIGHT] [SCALE] [list|watched|settings|menu|empty]
+//!     tape preview OUT.png [WIDTHxHEIGHT] [SCALE] [list|watched|settings|menu|empty|downloaded]
 
 const std = @import("std");
 const egl = @import("egl.zig");
@@ -14,7 +14,7 @@ const why = @import("../why.zig");
 const sys = @import("zui").os.sys;
 const private_file = @import("zui").os.private_file;
 
-pub const Scene = enum { list, watched, removed, search, settings, menu, empty };
+pub const Scene = enum { list, watched, removed, search, settings, menu, empty, downloaded };
 
 fn id(s: *const [11]u8) [11]u8 {
     return s.*;
@@ -80,6 +80,7 @@ pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, 
         .{ .id = id("kkkkkkkkkkk"), .title = "Kerala backwaters by houseboat", .meta = "Slow Travel · removed 5 days ago · leaves the bin in 9 days", .thumb = thumbs[5], .length = "24:50", .watched = true, .dim = true, .buttons = &.{ .{ .icon = .undo, .kind = .primary, .tip = "Put back in Watched", .action = .{ .put_back = id("kkkkkkkkkkk") } }, more } },
     };
     const screen: ui_mod.Screen = .{
+        .downloaded = scene == .downloaded,
         .rows = switch (scene) {
             .watched => &watched,
             .removed => &removed,

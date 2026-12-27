@@ -48,6 +48,7 @@ const meta_style: Style = .{ .size = 12 };
 const note_style: Style = .{ .size = 11.5, .italic = true };
 const small_style: Style = .{ .size = 11.5, .tabular = true };
 const heading_style: Style = .{ .size = 12, .weight = .semibold };
+const filter_style: Style = .{ .size = 12, .weight = .semibold };
 const body_style: Style = .{ .size = 13 };
 const bold_body: Style = .{ .size = 13, .weight = .semibold };
 const badge_style: Style = .{ .size = 10.5, .weight = .semibold, .tabular = true };
@@ -83,6 +84,7 @@ pub const Action = union(enum) {
     paste,
     toggle_tab,
     toggle_removed,
+    toggle_downloaded,
     toggle_search,
     clear_search,
     /// A press on the words of the search: where, from the left of the window.
@@ -194,6 +196,8 @@ pub const Screen = struct {
     /// Checking or updating: no Update button meanwhile.
     ytdlp_busy: bool = false,
     empty_words: []const u8,
+    /// Only videos whose file is here are in `rows`.
+    downloaded: bool = false,
     speed_half: bool,
     /// "Full · 11.2 MB/s" and "H = half, 5.6 MB/s".
     speed_words: []const u8,
@@ -591,6 +595,7 @@ pub const Ui = struct {
             drawWindowButton(p, &self.icons, self.fonts, which, w, self.react(id).hover, screen.active, screen.maximized);
             self.hit(.{ .rect = windowReach(which, w), .id = id, .action = .{ .window = which } });
         }
+        if (screen.tab != .removed) self.drawFilter(p, screen.downloaded);
         self.drawDock(p, screen);
         // The open menu goes over everything, the dock too (its hits come last, so first).
         if (self.menu_for) |id| {
@@ -890,6 +895,21 @@ pub const Ui = struct {
             self.hit(.{ .rect = ir, .id = id, .action = item.action });
             iy += 31;
         }
+    }
+
+    /// At the left of the title bar: shows only what is downloaded.
+    fn drawFilter(self: *Ui, p: *gfx.Painter, on: bool) void {
+        const words = "Downloaded";
+        const id = idOf("downloaded", "");
+        const over = self.react(id).hover;
+        const h: f32 = 24;
+        const w = 8 + 14 + 6 + @ceil(self.fonts.width(words, filter_style, p.scale)) + 10;
+        const r: Rect = .{ .x = 10, .y = (bar_h - h) / 2, .w = w, .h = h };
+        p.box(r, 5, .squircle, if (on) theme.accent.alpha(0.18 + 0.08 * over) else Color.white(0.06 + 0.06 * over));
+        const ink = if (on) theme.text else theme.dim.mix(theme.text, over);
+        self.icons.draw(&self.fonts.alpha, p, .down, r.x + 15, bar_h / 2, 14, if (on) theme.accent else ink);
+        _ = self.fonts.drawText(p, words, filter_style, r.x + 28, centred(bar_h / 2, filter_style.size), ink, null);
+        self.hit(.{ .rect = r, .id = id, .action = .toggle_downloaded, .tip = if (on) "Show all videos" else "Show only downloaded videos (Ctrl+D)" });
     }
 
     fn drawDock(self: *Ui, p: *gfx.Painter, screen: *const Screen) void {

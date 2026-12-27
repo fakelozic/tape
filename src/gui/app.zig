@@ -145,6 +145,8 @@ pub const App = struct {
     tab: ui_mod.Tab = .to_watch,
     /// The search box is open; what is typed in it.
     search_open: bool = false,
+    /// Only videos whose file is here are shown.
+    downloaded: bool = false,
     search: Field = .{},
     /// The text asked for from the clipboard is for the search box, not a link to add.
     paste_to_search: bool = false,
@@ -727,6 +729,7 @@ pub const App = struct {
             .paste => self.paste(false),
             .toggle_tab => self.showTab(if (self.tab == .watched) .to_watch else .watched),
             .toggle_removed => self.showTab(if (self.tab == .removed) .to_watch else .removed),
+            .toggle_downloaded => self.toggleDownloaded(),
             .put_back => |id| self.putBack(id),
             .forget => |id| self.forget(id),
             .toggle_search => if (self.search_open) self.closeSearch() else self.openSearch(),
@@ -917,6 +920,14 @@ pub const App = struct {
         self.tab = tab;
         self.ui.scrollTo(0);
         self.ui.scroll = 0;
+    }
+
+    fn toggleDownloaded(self: *App) void {
+        self.downloaded = !self.downloaded;
+        if (self.tab == .removed) self.tab = .to_watch;
+        self.ui.scrollTo(0);
+        self.ui.scroll = 0;
+        self.dirty = true;
     }
 
     fn setWatched(self: *App, id: Id, watched: bool, speak: bool) void {
@@ -1298,6 +1309,7 @@ pub const App = struct {
         self.snapshot_lock.unlock();
         for (list) |*row| {
             const v = view.videoOf(row) orelse continue;
+            if (self.downloaded and v.file == null) continue;
             var r: ui_mod.Row = .{ .id = row.id, .title = v.title, .meta = "", .note = row.entry.?.note };
             if (q.len == 0) if (order.heading(row.item, view.lib.group, now, self.offset)) |h| {
                 if (previous == null or !h.eql(previous.?)) r.heading = h.words();
@@ -1508,10 +1520,13 @@ pub const App = struct {
             .ytdlp_words = self.ytdlp_words[0..self.ytdlp_words_len],
             .ytdlp_busy = self.tools_thread != null,
             .tab = self.tab,
+            .downloaded = self.downloaded,
             .watched_count = watched_count,
             .removed_count = removed_count,
             .empty_words = if (self.problem) |p| p else if (self.query().len > 0)
                 std.fmt.allocPrint(arena, "Nothing matches “{s}”.", .{self.query()}) catch ""
+            else if (self.downloaded and self.tab != .removed)
+                "No downloaded videos here."
             else switch (self.tab) {
                 .to_watch => "Nothing left to watch. Copy a link and press the clipboard button.",
                 .watched => "Nothing watched yet.",
@@ -1680,6 +1695,7 @@ pub const App = struct {
         // The key's own letter: neither Caps Lock nor another layout turns the shortcuts off.
         const sym = k.shortcut;
         if (k.ctrl and sym == 'f') return self.openSearch();
+        if (k.ctrl and sym == 'd') return if (!k.repeat) self.toggleDownloaded();
         if (self.search_open) {
             if (k.ctrl and !k.alt and sym == 'u') return self.clearSearch();
             if (self.searchKey(&k)) return;
@@ -2213,6 +2229,8 @@ test "keys while the search is open and while it isn't" {
     app.search = .{};
     defer app.search.deinit(t.allocator);
     app.search_open = false;
+    app.downloaded = false;
+    app.tab = .to_watch;
     app.running = true;
     const press = struct {
         fn it(a: *App, sym: u32, mods: struct { ctrl: bool = false, shift: bool = false }) void {
@@ -2277,6 +2295,11 @@ test "keys while the search is open and while it isn't" {
     press(&app, 'f', .{ .ctrl = true });
     press(&app, 'z', .{ .ctrl = true });
     try t.expect(app.search_open and app.search.text().len == 0);
+    // Only what is downloaded, on and off, also while the search is open.
+    press(&app, 'd', .{ .ctrl = true });
+    try t.expect(app.downloaded and app.tab != .removed);
+    press(&app, 'd', .{ .ctrl = true });
+    try t.expect(!app.downloaded and app.search_open);
 }
 
 test "a search's rows are kept for the same view, tab and words only" {
