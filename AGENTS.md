@@ -18,6 +18,8 @@ think it through to the end before the first line.
 2. **Think from the ground up.** Begin with what has to happen and what today's computers can do. "It is usually done so", "GTK does it" and
    what an AI remembers are no reasons. Read today's documentation, then try it. Today's computer has many cores, a screen with 120 pictures a second
    or more, and memory that is slow beside its processor.
+   The language is no given either. We write Zig, and C, Rust or a new one is fine where it does a job better. Measure it against the Zig
+   we have, count what it adds to building and keeping it up, and ask whoever decides before it goes in.
 3. **Carry nothing old.** The oldest Linux is 7.0. Computers are x86-64, and Intel and AMD count the same, processors and graphics cards alike, and NVIDIA's cards
    with them. We build for 2020 and newer (Intel's 10th generation); the oldest that has to work is from 2017 (Intel's 8th, and AMD's of that age).
    ARM computers come later, perhaps RISC-V too: no work for them yet. Nothing is written, kept or made slower for what is older. When a decision changes,
