@@ -25,7 +25,7 @@ import world  # noqa: E402
 VID = sys.argv[1]
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 2000
 HITS = world.ROOT / "hits.jsonl"
-W, H = 860, 660
+W, H = 960, 640
 OX, OY = (desk.SCREEN_W - W) // 2, (desk.SCREEN_H - H) // 2
 ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 R = {}

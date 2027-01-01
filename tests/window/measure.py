@@ -89,7 +89,7 @@ time.sleep(4)
 secs = 20.0
 result = {"gpu": os.environ.get("TAPE_GPU") == "1", "list": sample(p.pid, secs / 2)}
 h = find("play")
-ox, oy = (desk.SCREEN_W - 860) // 2, (desk.SCREEN_H - 660) // 2
+ox, oy = (desk.SCREEN_W - 960) // 2, (desk.SCREEN_H - 640) // 2
 d.click(ox + h["x"] + h["w"] / 2, oy + h["y"] + h["h"] / 2)
 time.sleep(4)
 result["playing"] = sample(p.pid, secs)

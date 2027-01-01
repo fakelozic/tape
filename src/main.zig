@@ -114,16 +114,19 @@ fn againWithAllVendors(e: why.Error) u8 {
     return fail(e);
 }
 
-/// `tape preview OUT.png [WxH] [SCALE] [SCENE]`: the window's look, drawn off screen (not in the
+/// `tape preview OUT.png [WxH] [SCALE] [SCENE] [light]`: the window's look, drawn off screen (not in the
 /// usage: it is for checking the design and for tests).
 fn preview(args: []const []const u8) u8 {
     const gui_preview = @import("gui/preview.zig");
-    var w: u32 = 860;
-    var h: u32 = 660;
+    var w: u32 = 960;
+    var h: u32 = 640;
     var scale: f32 = 1;
     var scene: gui_preview.Scene = .list;
+    var dark = true;
     for (args[1..]) |a| {
-        if (std.mem.findScalar(u8, a, 'x')) |x| {
+        if (std.mem.eql(u8, a, "light")) {
+            dark = false;
+        } else if (std.mem.findScalar(u8, a, 'x')) |x| {
             w = std.fmt.parseInt(u32, a[0..x], 10) catch w;
             h = std.fmt.parseInt(u32, a[x + 1 ..], 10) catch h;
         } else if (std.meta.stringToEnum(gui_preview.Scene, a)) |s| {
@@ -132,7 +135,7 @@ fn preview(args: []const []const u8) u8 {
             scale = std.fmt.parseFloat(f32, a) catch scale;
         }
     }
-    gui_preview.run(std.heap.c_allocator, args[0], w, h, scale, scene) catch |e| return fail(e);
+    gui_preview.run(std.heap.c_allocator, args[0], w, h, scale, scene, dark) catch |e| return fail(e);
     return 0;
 }
 
@@ -164,7 +167,7 @@ test {
     _ = @import("gui/ui.zig");
     _ = @import("gui/atlas.zig");
     _ = @import("gui/gfx.zig");
-    _ = @import("gui/concentric.zig");
+    _ = @import("gui/palette.zig");
     _ = @import("gui/thumbs.zig");
     _ = @import("gui/window.zig");
     _ = @import("gui/fonts.zig");

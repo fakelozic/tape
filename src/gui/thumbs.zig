@@ -23,12 +23,16 @@ const Webp = load.Library(WebpApi, "libwebp.so.7");
 /// A thumbnail, decoded: straight RGBA, `w`×`h`, owned by the allocator given to `get`.
 pub const Picture = struct { w: u32, h: u32, pixels: []u8 };
 
-/// How wide a thumbnail is drawn, in logical pixels (ui.zig's rows).
-pub const shown_width = 120;
-/// The widest one is kept: 120 logical pixels at up to 2× scale.
-pub const most_width = 240;
+/// How wide a picture is in a row, in logical pixels (`ui.row_picture`).
+pub const shown_width = 112;
+/// The widest one kept for a row: at up to 2× scale.
+pub const most_width = 224;
+/// For a card: all there is of it, 320 by 180.
+pub const card_width = 320;
+/// So many that large are kept (230 KB each); what was drawn longest ago goes back to the size of a row.
+pub const most_large = 64;
 
-/// The width to keep thumbnails at for a window at `scale`: as drawn, so drawing doesn't
+/// The width to keep a row's pictures at for a window at `scale`: as drawn, so drawing doesn't
 /// resample (and blur) them.
 pub fn widthFor(scale: f32) u32 {
     if (!(scale > 0)) return shown_width;

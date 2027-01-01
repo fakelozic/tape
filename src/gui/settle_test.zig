@@ -104,7 +104,7 @@ const Rig = struct {
     fn frame(self: *Rig, screen: *const ui_mod.Screen) void {
         self.fonts.nextFrame();
         self.painter.reset(1);
-        ui_mod.Ui.drawWindow(&self.painter, width, height, true, true);
+        ui_mod.Ui.drawWindow(&self.painter, width, height, true, self.ui.pal.bg);
         self.ui.draw(&self.painter, screen, width, height, self.now);
         self.now += 16 * std.time.ns_per_ms;
         self.fonts.settle(&self.painter, &self.ui.icons);
@@ -200,17 +200,14 @@ const Pair = struct {
     }
 };
 
-const buttons = [_]ui_mod.Button{
-    .{ .icon = .play, .kind = .primary, .tip = "Play", .action = .{ .play = @splat('p') } },
-    .{ .icon = .dots, .kind = .plain, .tip = "More", .action = .{ .menu = @splat('p') } },
-};
-
-/// A row whose words (and size, through `meta`) differ from the others'.
+/// A row whose words (and sizes, through `about`) differ from the others'.
 fn makeRow(arena: std.mem.Allocator, n: usize, emoji: bool) !ui_mod.Row {
     var id: [11]u8 = undefined;
     _ = try std.fmt.bufPrint(&id, "row{d:0>8}", .{n});
     var title: std.ArrayList(u8) = .empty;
     var random = std.Random.DefaultPrng.init(n);
+    // First, so a title cut short still shows them.
+    if (emoji) for (0..6) |_| try title.print(arena, "{u}", .{0x1F600 + @as(u21, random.random().uintLessThan(u8, 64))});
     for (0..24) |_| {
         // Letters most fonts have: Latin, Greek and Cyrillic.
         const c: u21 = switch (random.random().uintLessThan(u8, 4)) {
@@ -221,15 +218,13 @@ fn makeRow(arena: std.mem.Allocator, n: usize, emoji: bool) !ui_mod.Row {
         };
         try title.print(arena, "{u}", .{c});
     }
-    if (emoji) for (0..6) |_| try title.print(arena, "{u}", .{0x1F600 + @as(u21, random.random().uintLessThan(u8, 64))});
     return .{
         .id = id,
         .title = title.items,
-        .meta = try arena.print("Channel {d} · 3:{d:0>2}", .{ n * 37, n % 60 }),
+        .about = try arena.print("Channel {d} · 3:{d:0>2}", .{ n * 37, n % 60 }),
         .length = try arena.print("{d}:{d:0>2}", .{ n, n * 7 % 60 }),
-        .body = .{ .progress = .{ .fraction = @as(f32, @floatFromInt(n % 10)) / 10, .words = "half way" } },
-        .buttons = &buttons,
-        .watched = n % 3 == 0,
+        .seen = if (n % 3 == 0) @as(f32, @floatFromInt(n % 10)) / 10 else null,
+        .button = .{ .main = n % 2 == 0, .ring = if (n % 4 == 1) .{ .part = 0.5, .moving = false } else null, .tip = "Play", .action = .{ .play = id } },
     };
 }
 
@@ -240,7 +235,7 @@ fn makeRows(arena: std.mem.Allocator, count: usize, emoji: bool) ![]ui_mod.Row {
 }
 
 fn screenOf(rows: []const ui_mod.Row) ui_mod.Screen {
-    return .{ .rows = rows, .tab = .to_watch, .watched_count = 1, .removed_count = 2, .empty_words = "", .speed_half = false, .speed_words = "Full", .half_words = "", .disk_words = "", .links_path = "", .group = .none };
+    return .{ .rows = rows, .tab = .later, .name = "Watch later", .counts = .{ rows.len, 3, 1, 2 }, .foot = "some videos" };
 }
 
 test "scrolling past a full atlas, every frame is right the first time" {
@@ -354,7 +349,8 @@ test "past the limit, buttons stay, the rest comes back as soon as it fits, and 
     p.small.pixels(p.b);
     try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(p.a), std.mem.sliceAsBytes(p.b)));
     // Fewer rows: all of it shows again, with words that were left out before.
-    const few = screenOf(rows[0..1]);
+    var few = screenOf(rows[0..1]);
+    few.side = false;
     for (0..3) |_| {
         p.frame(&few);
         p.small.pixels(p.a);

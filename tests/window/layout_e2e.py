@@ -50,6 +50,12 @@ def shown():
     return {h["id"] for h in hits() if len(h["id"]) == 11}
 
 
+def searching():
+    """The search is open: its button is the × in the field then."""
+    h = find("toggle_search")
+    return h and h["w"] == 24
+
+
 def ctrl(code):
     d.key(KEY_CTRL, True)
     time.sleep(0.03)
@@ -83,24 +89,24 @@ check("the list is up", wait_for(lambda: {SONG, FILM} <= shown()), shown())
 ctrl(KEY_F)
 # ы matches no title here; a Latin s would leave some rows.
 d.key(KEY_S)
-check("Ctrl+F opens the search, and typing is Russian", wait_for(lambda: find("clear_search") and not shown()), shown())
+check("Ctrl+F opens the search, and typing is Russian", wait_for(lambda: searching() and not shown()), shown())
 desk.save_png(d.shot(), "/out/layout-search.png")
 for _ in range(5):
     d.key(KEY_S)
 # Six letters: one press takes one off, only a key that repeats takes them all.
 d.key(KEY_BACKSPACE)
 time.sleep(0.3)
-one_press = bool(find("clear_search"))
+one_press = not shown()
 d.key(KEY_BACKSPACE, True)
-emptied = wait_for(lambda: not find("clear_search"), 3)
+emptied = wait_for(lambda: {SONG, FILM} <= shown(), 3)
 d.key(KEY_BACKSPACE, False)
 check("a held Backspace repeats until the search is empty", one_press and emptied and {SONG, FILM} <= shown(), shown())
 ctrl(KEY_X)
 time.sleep(0.3)
-# The search is open and empty: a letter typed into it would show its × and hide every row.
-check("Ctrl with a key that is no shortcut types nothing", not find("clear_search") and {SONG, FILM} <= shown(), shown())
+# The search is open and empty: a letter typed into it would hide every row.
+check("Ctrl with a key that is no shortcut types nothing", searching() and {SONG, FILM} <= shown(), shown())
 d.key(KEY_S)
-check("…while the same box takes a plain key", wait_for(lambda: find("clear_search") and not shown()), shown())
+check("…while the same box takes a plain key", wait_for(lambda: searching() and not shown()), shown())
 d.key(KEY_ESC)
 check("Escape gives the list back", wait_for(lambda: {SONG, FILM} <= shown()), shown())
 ctrl(KEY_W)

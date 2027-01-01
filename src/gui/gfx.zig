@@ -1,5 +1,5 @@
 //! Drawing with OpenGL ES 3: every shape is one instance of a quad, drawn by one shader that
-//! knows a few kinds: rounded boxes (squircle or round corners, with an optional border), soft
+//! knows a few kinds: rounded boxes (Apple's corner curve or round ones, with an optional border), soft
 //! shadows, images clipped to a rounded box, and alpha masks (glyphs and icons) in a colour.
 //!
 //! Callers give logical pixels; the painter multiplies by the scale. Instances are drawn in the
@@ -9,9 +9,10 @@ const std = @import("std");
 const gl = @import("gl.zig");
 const why = @import("../why.zig");
 const Use = @import("atlas.zig").Use;
-const sys = @import("zui").os.sys;
-const log = @import("zui").os.log;
-const private_file = @import("zui").os.private_file;
+const zui = @import("zui");
+const sys = zui.os.sys;
+const log = zui.os.log;
+const private_file = zui.os.private_file;
 
 pub const Color = struct {
     r: f32,
@@ -31,6 +32,15 @@ pub const Color = struct {
         var c = hex(h);
         c.a = a;
         return c;
+    }
+
+    /// zui's, and back to it.
+    pub fn from(c: zui.draw.Color) Color {
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
+    }
+
+    pub fn toZui(c: Color) zui.draw.Color {
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
     }
 
     pub fn white(a: f32) Color {
@@ -97,38 +107,16 @@ pub const Rect = struct {
     }
 };
 
-/// How a corner curves: Apple's continuous squircle (a superellipse, as CSS `corner-shape:
-/// squircle`), a circle's arc (for things that are circles), or the window's own corner
-/// (`window_exponent`).
-pub const Corner = enum { squircle, round, window };
+/// How a corner curves: the one of everything square (`exponent`), or a circle's arc, for things that are circles.
+pub const Corner = enum { square, round };
 
-/// The squircle's superellipse exponent: |x|^n + |y|^n = r^n in each corner. Any n above 2
-/// meets the straight sides with zero curvature (G2); higher is tighter. The fragment shader's
-/// `box` builds m^5 by multiplying.
-pub const squircle_exponent: f32 = 5;
-comptime {
-    std.debug.assert(squircle_exponent == 5); // `box` in fragment_source multiplies out m^5
-}
+/// The corner of every RyOS app, windows, menus and buttons alike: |x|^n + |y|^n = r^n. Above 2 it meets the straight
+/// sides without a jump in its bend. On RyOS the desktop cuts the window itself, with the same curve.
+pub const exponent: f32 = 3.3;
+/// The corner of the window while it floats.
+pub const window_radius: f32 = 12;
 
-/// The window's corner while it floats: the house corner, radius 10 at exponent 2^1.25 (CSS
-/// `superellipse(1.25)`), the same as Folio's, tally's, buzz's and glance's, so the person's
-/// windows look alike. Rounder than the squircle, and still above 2, so the curve meets the sides
-/// without a jump in curvature (G2). It leaves the square corner by 2.53 px at 45°.
-/// What sits near the corners (the player's panel and pills, the list's capsules) is tape's own
-/// and isn't fitted to this curve: the gap between it and the window's edge is wider at 45° than
-/// along the sides, and that's accepted. The test in player.zig checks that the curve never comes
-/// nearer the panel or the "List" pill than the sides do. The window's blur and opaque regions
-/// (`window.Drawn`, which mirrors `box` below), its resize corners, its
-/// shadow and the video's clip all use these two numbers.
-pub const window_radius: f32 = 10;
-pub const window_exponent: f32 = 2.3784142;
-comptime {
-    // `box` in fragment_source takes the general power for any exponent between its two exact
-    // cases (2: a circle's arc, 5: the squircle).
-    std.debug.assert(window_exponent > 2.001 and window_exponent < 4.999);
-}
-
-const Kind = enum(u8) { shape = 0, shadow = 1, image = 2, mask = 3, blur = 4 };
+const Kind = enum(u8) { shape = 0, shadow = 1, image = 2, mask = 3, blur = 4, ring = 5 };
 
 /// One quad, as the shader reads it. Everything in physical pixels.
 const Instance = extern struct {
@@ -192,9 +180,8 @@ const fragment_source =
     \\flat in vec2 v_half;
     \\uniform sampler2D u_tex;
     \\out vec4 frag;
-    \\// Distance to the edge of a box with corners of radius r: round (e = 2), squircle (e = 5),
-    \\// or the window's corner (any e between). window.zig's `Drawn.coverage` copies this and the
-    \\// anti-aliasing below for the blur region: change them together.
+    \\// Distance to the edge of a box with corners of radius r, a circle's (e = 2) or not. window.zig's
+    \\// `Drawn.coverage` copies this and the anti-aliasing below for the opaque region: change them together.
     \\float box(vec2 p, vec2 b, float r, float e) {
     \\    // Never 0: n * r below must still give the distance outside a square corner (0 there
     \\    // half-painted a pixel all round square boxes).
@@ -208,17 +195,7 @@ const fragment_source =
     \\    vec2 m = max(q, 0.0) / r;
     \\    // The e-norm of m. m >= 0, so pow is defined (a 0 base only with a positive exponent).
     \\    float n;
-    \\    if (e < 2.001) {
-    \\        n = length(m);
-    \\    } else if (e > 4.999) {
-    \\        // The squircle's 5-norm: the powers by multiplying, so one pow call, not three
-    \\        // (each is an exp and a log).
-    \\        vec2 m2 = m * m;
-    \\        vec2 m5 = m2 * m2 * m;
-    \\        n = pow(m5.x + m5.y, 0.2);
-    \\    } else {
-    \\        n = pow(pow(m.x, e) + pow(m.y, e), 1.0 / e);
-    \\    }
+    \\    if (e < 2.001) n = length(m); else n = pow(pow(m.x, e) + pow(m.y, e), 1.0 / e);
     \\    return n * r + min(max(q.x, q.y), 0.0) - r;
     \\}
     \\void main() {
@@ -226,6 +203,18 @@ const fragment_source =
     \\    float kind = v_params.y;
     \\    if (kind == 3.0) {
     \\        frag = v_color * texture(u_tex, v_uv).r;
+    \\        return;
+    \\    }
+    \\    if (kind == 5.0) {
+    \\        // A piece of a ring, from the top and clockwise, its two ends round.
+    \\        float thick = v_params.z;
+    \\        float r = v_half.x - thick * 0.5;
+    \\        float turn = v_border.x * 6.2831853;
+    \\        float at = atan(v_local.x, -v_local.y);
+    \\        if (at < 0.0) at += 6.2831853;
+    \\        float off = at <= turn ? abs(length(v_local) - r)
+    \\            : min(distance(v_local, vec2(0.0, -r)), distance(v_local, r * vec2(sin(turn), -cos(turn))));
+    \\        frag = v_color * clamp(0.5 + thick * 0.5 - off, 0.0, 1.0);
     \\        return;
     \\    }
     \\    float d = box(v_local, v_half, v_params.x, v_params.w);
@@ -630,13 +619,9 @@ pub const Painter = struct {
         return snap(self.phys(r));
     }
 
-    /// The superellipse exponent the shader draws `corner` with.
-    pub fn exponent(corner: Corner) f32 {
-        return switch (corner) {
-            .squircle => squircle_exponent,
-            .round => 2,
-            .window => window_exponent,
-        };
+    /// What the shader draws `corner` with.
+    fn bend(corner: Corner) f32 {
+        return if (corner == .round) 2 else exponent;
     }
 
     /// A filled box with rounded corners.
@@ -653,7 +638,7 @@ pub const Painter = struct {
             .color = fill.alpha(self.opacity).premultiplied(),
             .border = border.alpha(self.opacity).premultiplied(),
             .uv = .{ 0, 0, 1, 1 },
-            .params = .{ radius * self.scale, @backingInt(Kind.shape), width * self.scale, exponent(corner) },
+            .params = .{ radius * self.scale, @backingInt(Kind.shape), width * self.scale, bend(corner) },
         });
     }
 
@@ -663,6 +648,19 @@ pub const Painter = struct {
 
     pub fn circleBorder(self: *Painter, cx: f32, cy: f32, radius: f32, fill: Color, border: Color, width: f32) void {
         self.boxBorder(.{ .x = cx - radius, .y = cy - radius, .w = radius * 2, .h = radius * 2 }, radius, .round, fill, border, width);
+    }
+
+    /// A ring `width` thick inside a circle of `radius`, of which `part` (0 to 1) is there: from the top, clockwise.
+    pub fn ring(self: *Painter, cx: f32, cy: f32, radius: f32, width: f32, part: f32, color: Color) void {
+        if (!(part > 0)) return;
+        self.add(0, .{
+            .rect = self.phys(.{ .x = cx - radius, .y = cy - radius, .w = radius * 2, .h = radius * 2 }),
+            .clip = self.clip,
+            .color = color.alpha(self.opacity).premultiplied(),
+            .border = .{ @min(part, 1), 0, 0, 0 },
+            .uv = .{ 0, 0, 1, 1 },
+            .params = .{ 0, @backingInt(Kind.ring), width * self.scale, 2 },
+        });
     }
 
     /// A soft shadow under a box: `soft` is how far it fades, `dy` how far down it falls.
@@ -675,7 +673,7 @@ pub const Painter = struct {
             .color = color.alpha(self.opacity).premultiplied(),
             .border = .{ 0, 0, 0, 0 },
             .uv = .{ 0, 0, 1, 1 },
-            .params = .{ radius * self.scale, @backingInt(Kind.shadow), soft * self.scale, exponent(corner) },
+            .params = .{ radius * self.scale, @backingInt(Kind.shadow), soft * self.scale, bend(corner) },
         });
     }
 
@@ -687,7 +685,7 @@ pub const Painter = struct {
             .color = .{ 1, 1, 1, opacity * self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = uv,
-            .params = .{ radius * self.scale, @backingInt(Kind.image), 0, squircle_exponent },
+            .params = .{ radius * self.scale, @backingInt(Kind.image), 0, exponent },
         });
     }
 
@@ -700,7 +698,7 @@ pub const Painter = struct {
             .color = .{ 1, 1, 1, self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = .{ 0, 0, 1, 1 },
-            .params = .{ radius * self.scale, @backingInt(Kind.image), 1, exponent(corner) },
+            .params = .{ radius * self.scale, @backingInt(Kind.image), 1, bend(corner) },
         });
     }
 
@@ -712,7 +710,7 @@ pub const Painter = struct {
             .color = .{ 1, 1, 1, self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = uv,
-            .params = .{ radius * self.scale, @backingInt(Kind.blur), lod, exponent(corner) },
+            .params = .{ radius * self.scale, @backingInt(Kind.blur), lod, bend(corner) },
         });
     }
 
@@ -724,7 +722,7 @@ pub const Painter = struct {
             .color = .{ 1, 1, 1, opacity * self.opacity },
             .border = .{ 0, 0, 0, 0 },
             .uv = uv,
-            .params = .{ 0, @backingInt(Kind.image), 0, squircle_exponent },
+            .params = .{ 0, @backingInt(Kind.image), 0, exponent },
         });
     }
 

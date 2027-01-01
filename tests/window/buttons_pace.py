@@ -23,7 +23,7 @@ import world  # noqa: E402
 
 HZ = int(os.environ.get("TAPE_HZ") or 60)
 HITS = world.ROOT / "hits.jsonl"
-W, H = 860, 660
+W, H = 960, 640
 OX, OY = (desk.SCREEN_W - W) // 2, (desk.SCREEN_H - H) // 2
 R = {"hz": HZ}
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -142,7 +142,7 @@ while not (HITS.exists() and find("paste")) and time.time() - t0 < 20:
 time.sleep(4)
 
 away = (OX + 430, OY - 60)  # off the window: nothing hovered
-paste, eye = find("paste"), find("toggle_tab")
+paste, eye = find("paste"), find("go_watched")
 rest = lambda: d.move(*away)  # noqa: E731
 rest()
 idle("list: idle, pointer away")

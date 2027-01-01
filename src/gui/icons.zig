@@ -1,23 +1,37 @@
 //! The icons, from the design's SVG paths (24×24, round line ends), drawn on the CPU at the size
 //! they show and kept in the alpha atlas. Strokes are measured by distance to the path, so ends
 //! and joins come out round; fills use the non-zero rule, 4×4 samples a pixel.
+//! AFTER ZUI 0.5.0: these are the signs all our apps share; take zui's own set if it has one then.
 
 const std = @import("std");
 const gfx = @import("gfx.zig");
 const atlas_mod = @import("atlas.zig");
 
 pub const Icon = enum {
+    /// Shows and hides the list of places.
+    side,
+    search,
+    paste,
+    dots,
+    close,
+    /// The places.
+    later,
     down,
+    eye,
+    trash,
+    /// What can be done with a video.
     play,
     pause,
     stop,
-    trash,
-    dots,
-    check,
-    undo,
-    paste,
-    eye,
-    gear,
+    arrow,
+    again,
+    outside,
+    folder,
+    doc,
+    /// The footer.
+    list,
+    grid,
+    /// The player.
     back,
     back10,
     forward10,
@@ -26,83 +40,81 @@ pub const Icon = enum {
     subtitles,
     fullscreen,
     unfullscreen,
-    folder,
-    search,
-    close,
+    /// Double chevrons, for the player's seek badge.
+    rewind,
+    fast_forward,
     /// The window's own buttons, as `zui.ui.window_buttons` draws them.
     minimize,
     maximize,
     restore,
     shut,
-    /// Double chevrons, for the player's seek badge.
-    rewind,
-    fast_forward,
 };
 
-const Part = union(enum) {
-    /// An SVG path: stroked with `width`, filled if `fill`.
-    path: struct { d: []const u8, width: f32 = 2, fill: bool = false, stroke: bool = true },
-    circle: struct { cx: f32, cy: f32, r: f32, width: f32 = 2, fill: bool = false, stroke: bool = true },
-    rect: struct { x: f32, y: f32, w: f32, h: f32, rx: f32, width: f32 = 2, fill: bool = false, stroke: bool = true },
-};
+/// An SVG path: its line, `width` thick, and how much of what it encloses is filled.
+const Part = struct { d: []const u8, width: f32 = 1.75, fill: f32 = 0 };
+
+/// How much a sign's body is filled: as in all our apps, faintly.
+const light = 0.22;
 
 fn parts(icon: Icon) []const Part {
     return switch (icon) {
-        .down => &.{.{ .path = .{ .d = "M12 5v13M6.5 12.5 12 18l5.5-5.5", .width = 2.2 } }},
-        // Its weight (not its outline) in the middle: so it looks centred in a round button.
-        .play => &.{.{ .path = .{ .d = "M7.45 5.4v13.2a1.2 1.2 0 0 0 1.8 1l10.4-6.6a1.2 1.2 0 0 0 0-2L9.25 4.4a1.2 1.2 0 0 0-1.8 1z", .fill = true, .stroke = false } }},
-        .pause => &.{.{ .path = .{ .d = "M7 5h4v14H7zM13 5h4v14h-4z", .fill = true, .stroke = false } }},
-        .stop => &.{.{ .rect = .{ .x = 7, .y = 7, .w = 10, .h = 10, .rx = 2.4, .fill = true, .stroke = false } }},
-        .trash => &.{.{ .path = .{ .d = "M4.5 7h15M9.5 7V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v2M6.5 7l.8 11.6A2 2 0 0 0 9.3 20.5h5.4a2 2 0 0 0 2-1.9L17.5 7" } }},
-        .dots => &.{
-            .{ .circle = .{ .cx = 5, .cy = 12, .r = 1.8, .fill = true, .stroke = false } },
-            .{ .circle = .{ .cx = 12, .cy = 12, .r = 1.8, .fill = true, .stroke = false } },
-            .{ .circle = .{ .cx = 19, .cy = 12, .r = 1.8, .fill = true, .stroke = false } },
+        .side => &.{
+            .{ .d = "M4.5 3.75h15a2.25 2.25 0 0 1 2.25 2.25v12a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6a2.25 2.25 0 0 1 2.25-2.25M8.25 3.75v16.5" },
+            .{ .d = "M2.25 3.75h6v16.5h-6z", .width = 0, .fill = light },
         },
-        .check => &.{.{ .path = .{ .d = "M5 12l5 5 9-10", .width = 2.6 } }},
-        .undo => &.{.{ .path = .{ .d = "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3" } }},
-        .paste => &.{
-            .{ .rect = .{ .x = 8, .y = 3, .w = 8, .h = 4, .rx = 1.2 } },
-            .{ .path = .{ .d = "M16 5h1.5A1.5 1.5 0 0 1 19 6.5v13a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-13A1.5 1.5 0 0 1 6.5 5H8M12 11v6M9 14h6" } },
+        .search => &.{
+            .{ .d = "M17.25 10.5a6.75 6.75 0 1 1-13.5 0 6.75 6.75 0 1 1 13.5 0", .fill = light },
+            .{ .d = "M15.5 15.5l5.5 5.5" },
         },
+        .paste => &.{.{ .d = "M8 5H6.5A1.5 1.5 0 0 0 5 6.5v13A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5v-13A1.5 1.5 0 0 0 17.5 5H16M9.2 3h5.6a1.2 1.2 0 0 1 1.2 1.2v1.6a1.2 1.2 0 0 1-1.2 1.2H9.2A1.2 1.2 0 0 1 8 5.8V4.2A1.2 1.2 0 0 1 9.2 3zM12 11v6M9 14h6" }},
+        .dots => &.{.{ .d = "M5 12h.01M12 12h.01M19 12h.01", .width = 3.6 }},
+        .close => &.{.{ .d = "M6 6l12 12M18 6L6 18" }},
+        .later => &.{
+            .{ .d = "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0", .fill = light },
+            .{ .d = "M12 6.8V12l3.3 2.1" },
+        },
+        .down => &.{.{ .d = "M11.25 3v11.6M6 9.75L11.25 15l5.25-5.25M2.25 15.75V18a2.25 2.25 0 0 0 2.25 2.25H18a2.25 2.25 0 0 0 2.25-2.25v-2.25" }},
         .eye => &.{
-            .{ .path = .{ .d = "M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" } },
-            .{ .circle = .{ .cx = 12, .cy = 12, .r = 3 } },
+            .{ .d = "M2 12Q12-3 22 12 12 27 2 12", .fill = light },
+            .{ .d = "M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0" },
         },
-        .gear => &.{
-            .{ .circle = .{ .cx = 12, .cy = 12, .r = 3 } },
-            .{ .path = .{ .d = "M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" } },
+        .trash => &.{
+            .{ .d = "M5.25 6.75V19.5a2.25 2.25 0 0 0 2.25 2.25h9a2.25 2.25 0 0 0 2.25-2.25V6.75", .fill = light },
+            .{ .d = "M3 6.75h18M8.25 6.75V4.5a2.25 2.25 0 0 1 2.25-2.25h3a2.25 2.25 0 0 1 2.25 2.25v2.25M9.75 11.25v6M14.25 11.25v6" },
         },
-        .back => &.{.{ .path = .{ .d = "M15 18l-6-6 6-6", .width = 2.2 } }},
-        // Centred on the box: x 5.5..18.5, y 6..18.
-        .rewind => &.{.{ .path = .{ .d = "M11.5 6l-6 6 6 6M18.5 6l-6 6 6 6", .width = 2.4 } }},
-        .fast_forward => &.{.{ .path = .{ .d = "M5.5 6l6 6-6 6M12.5 6l6 6-6 6", .width = 2.4 } }},
-        .back10 => &.{.{ .path = .{ .d = "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" } }},
-        .forward10 => &.{.{ .path = .{ .d = "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" } }},
+        .play => &.{.{ .d = "M7 4.8v14.4a.8.8 0 0 0 1.2.7l11.3-7.2a.8.8 0 0 0 0-1.4L8.2 4.1A.8.8 0 0 0 7 4.8Z", .fill = 1 }},
+        .pause => &.{.{ .d = "M7.5 5v14M16.5 5v14", .width = 4 }},
+        .stop => &.{.{ .d = "M7.5 7.5h9v9h-9z", .fill = 1 }},
+        .arrow => &.{.{ .d = "M12 5v14M6.5 13.5L12 19l5.5-5.5" }},
+        .again => &.{.{ .d = "M3.75 5.25v6h6M3.75 11.25a8.3 8.3 0 1 1 2 7" }},
+        .outside => &.{.{ .d = "M13.5 3.75h6.75v6.75M20.25 3.75l-9 9M18.75 14.25V18a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V7.5a2.25 2.25 0 0 1 2.25-2.25h3.75" }},
+        .folder => &.{.{ .d = "M2.25 18V6a2.25 2.25 0 0 1 2.25-2.25h4.3q1.2 0 1.9.9l1.6 2.1h7.2a2.25 2.25 0 0 1 2.25 2.25v9a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25", .fill = light }},
+        .doc => &.{
+            .{ .d = "M12.75 2.25H7.5a2.25 2.25 0 0 0-2.25 2.25v15a2.25 2.25 0 0 0 2.25 2.25h9a2.25 2.25 0 0 0 2.25-2.25V8.25z", .fill = light },
+            .{ .d = "M12.75 2.25v6h6M9.4 12.75h5.2M9.4 17.25h5.2" },
+        },
+        .list => &.{.{ .d = "M8.25 5h12M8.25 12h12M8.25 19h12M3.75 5h.1M3.75 12h.1M3.75 19h.1" }},
+        .grid => &.{.{ .d = "M3.75 3.75h6v6h-6zM14.25 3.75h6v6h-6zM3.75 14.25h6v6h-6zM14.25 14.25h6v6h-6z", .fill = light }},
+        .back => &.{.{ .d = "M15 5l-7 7 7 7" }},
+        .back10 => &.{.{ .d = "M12 4.5a7.5 7.5 0 1 1-7.2 5.4M4.2 4.8v5h5" }},
+        .forward10 => &.{.{ .d = "M12 4.5a7.5 7.5 0 1 0 7.2 5.4M19.8 4.8v5h-5" }},
         .volume => &.{
-            .{ .path = .{ .d = "M11 5L6 9H2v6h4l5 4z", .fill = true } },
-            .{ .path = .{ .d = "M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" } },
+            .{ .d = "M4 9.5v5h3.5L12 18.5v-13L7.5 9.5Z", .fill = light },
+            .{ .d = "M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" },
         },
         .muted => &.{
-            .{ .path = .{ .d = "M11 5L6 9H2v6h4l5 4z", .fill = true } },
-            .{ .path = .{ .d = "M15.5 9.5l5 5M20.5 9.5l-5 5" } },
+            .{ .d = "M4 9.5v5h3.5L12 18.5v-13L7.5 9.5Z", .fill = light },
+            .{ .d = "M16 9.5l5 5M21 9.5l-5 5" },
         },
-        .subtitles => &.{
-            .{ .rect = .{ .x = 3, .y = 5, .w = 18, .h = 14, .rx = 3 } },
-            .{ .path = .{ .d = "M10 10.5a2 2 0 1 0 0 3M17 10.5a2 2 0 1 0 0 3" } },
-        },
-        .fullscreen => &.{.{ .path = .{ .d = "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" } }},
-        .unfullscreen => &.{.{ .path = .{ .d = "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" } }},
-        .search => &.{
-            .{ .circle = .{ .cx = 10.5, .cy = 10.5, .r = 6.5 } },
-            .{ .path = .{ .d = "M15.5 15.5L20 20", .width = 2.2 } },
-        },
-        .close => &.{.{ .path = .{ .d = "M7 7l10 10M17 7L7 17", .width = 2.2 } }},
-        .minimize => &.{.{ .path = .{ .d = "M6 12h12", .width = 2.6 } }},
-        .maximize => &.{.{ .path = .{ .d = "M7.5 6h9a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5h-9a1.5 1.5 0 0 1-1.5-1.5v-9a1.5 1.5 0 0 1 1.5-1.5Z", .width = 2.6 } }},
-        .restore => &.{.{ .path = .{ .d = "M6 9h7.5a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5h-7.5a1.5 1.5 0 0 1-1.5-1.5v-7.5a1.5 1.5 0 0 1 1.5-1.5ZM9 4.5h7.5a3 3 0 0 1 3 3v7.5", .width = 2.6 } }},
-        .shut => &.{.{ .path = .{ .d = "M6 6l12 12M18 6L6 18", .width = 2.6 } }},
-        .folder => &.{.{ .path = .{ .d = "M3.5 7.5A2 2 0 0 1 5.5 5.5h3.6l2 2.2h7.4a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" } }},
+        .subtitles => &.{.{ .d = "M4.5 5h15a2.25 2.25 0 0 1 2.25 2.25v9.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25v-9.5a2.25 2.25 0 0 1 2.25-2.25M10.5 10.2a2.3 2.3 0 1 0 0 3.6M17 10.2a2.3 2.3 0 1 0 0 3.6" }},
+        .fullscreen => &.{.{ .d = "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" }},
+        .unfullscreen => &.{.{ .d = "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" }},
+        .rewind => &.{.{ .d = "M11.5 6l-6 6 6 6M18.5 6l-6 6 6 6", .width = 2.4 }},
+        .fast_forward => &.{.{ .d = "M5.5 6l6 6-6 6M12.5 6l6 6-6 6", .width = 2.4 }},
+        .minimize => &.{.{ .d = "M6 12h12", .width = 2.6 }},
+        .maximize => &.{.{ .d = "M7.5 6h9a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5h-9a1.5 1.5 0 0 1-1.5-1.5v-9a1.5 1.5 0 0 1 1.5-1.5Z", .width = 2.6 }},
+        .restore => &.{.{ .d = "M6 9h7.5a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5h-7.5a1.5 1.5 0 0 1-1.5-1.5v-7.5a1.5 1.5 0 0 1 1.5-1.5ZM9 4.5h7.5a3 3 0 0 1 3 3v7.5", .width = 2.6 }},
+        .shut => &.{.{ .d = "M6 6l12 12M18 6L6 18", .width = 2.6 }},
     };
 }
 
@@ -218,6 +230,22 @@ fn flatten(gpa: std.mem.Allocator, d: []const u8, out: *Outline) !void {
                 last_ctrl = c2;
                 cur = end;
             },
+            // A parabola: one handle for both ends.
+            'Q' => {
+                const c: Vec = .{ .x = base.x + p.number(), .y = base.y + p.number() };
+                const end: Vec = .{ .x = base.x + p.number(), .y = base.y + p.number() };
+                const steps = 16;
+                for (1..steps + 1) |k| {
+                    const t: f32 = @as(f32, @floatFromInt(k)) / steps;
+                    const u = 1 - t;
+                    try out.points.append(gpa, .{
+                        .x = u * u * cur.x + 2 * u * t * c.x + t * t * end.x,
+                        .y = u * u * cur.y + 2 * u * t * c.y + t * t * end.y,
+                    });
+                }
+                last_ctrl = null;
+                cur = end;
+            },
             'A' => {
                 const rx = p.number();
                 const ry = p.number();
@@ -302,45 +330,17 @@ pub fn render(gpa: std.mem.Allocator, icon: Icon, size: u32, out: []u8) !void {
         var o: Outline = .{};
         defer o.points.deinit(gpa);
         defer o.starts.deinit(gpa);
-        var width: f32 = 2;
-        var fill = false;
-        var stroke = true;
-        switch (part) {
-            .path => |pa| {
-                try flatten(gpa, pa.d, &o);
-                width = pa.width;
-                fill = pa.fill;
-                stroke = pa.stroke;
-            },
-            .circle => |c| {
-                var buf: [128]u8 = undefined;
-                const d = try std.fmt.bufPrint(&buf, "M{d} {d}a{d} {d} 0 1 0 {d} 0a{d} {d} 0 1 0 {d} 0z", .{ c.cx - c.r, c.cy, c.r, c.r, 2 * c.r, c.r, c.r, -2 * c.r });
-                try flatten(gpa, d, &o);
-                width = c.width;
-                fill = c.fill;
-                stroke = c.stroke;
-            },
-            .rect => |r| {
-                var buf: [256]u8 = undefined;
-                const d = try std.fmt.bufPrint(&buf, "M{d} {d}h{d}a{d} {d} 0 0 1 {d} {d}v{d}a{d} {d} 0 0 1 {d} {d}h{d}a{d} {d} 0 0 1 {d} {d}v{d}a{d} {d} 0 0 1 {d} {d}z", .{
-                    r.x + r.rx, r.y, r.w - 2 * r.rx, r.rx, r.rx, r.rx, r.rx, r.h - 2 * r.rx, r.rx, r.rx, -r.rx, r.rx, -(r.w - 2 * r.rx), r.rx, r.rx, -r.rx, -r.rx, -(r.h - 2 * r.rx), r.rx, r.rx, r.rx, -r.rx,
-                });
-                try flatten(gpa, d, &o);
-                width = r.width;
-                fill = r.fill;
-                stroke = r.stroke;
-            },
-        }
+        try flatten(gpa, part.d, &o);
         // Into pixels.
         for (o.points.items) |*pt| {
             pt.x *= k;
             pt.y *= k;
         }
-        const half = width * k / 2;
+        const half = part.width * k / 2;
         for (0..size) |py| for (0..size) |px| {
             const centre: Vec = .{ .x = @as(f32, @floatFromInt(px)) + 0.5, .y = @as(f32, @floatFromInt(py)) + 0.5 };
             var cover: f32 = 0;
-            if (stroke) {
+            if (part.width > 0) {
                 var best: f32 = 1e9;
                 for (o.starts.items, 0..) |s, n| {
                     const end = if (n + 1 < o.starts.items.len) o.starts.items[n + 1].at else o.points.items.len;
@@ -351,7 +351,7 @@ pub fn render(gpa: std.mem.Allocator, icon: Icon, size: u32, out: []u8) !void {
                 }
                 cover = std.math.clamp(half - best + 0.5, 0, 1);
             }
-            if (fill) {
+            if (part.fill > 0) {
                 var inside: u32 = 0;
                 for (0..4) |sy| for (0..4) |sx| {
                     const sp: Vec = .{
@@ -360,7 +360,7 @@ pub fn render(gpa: std.mem.Allocator, icon: Icon, size: u32, out: []u8) !void {
                     };
                     if (winding(&o, sp) != 0) inside += 1;
                 };
-                cover = @max(cover, @as(f32, @floatFromInt(inside)) / 16);
+                cover = @max(cover, part.fill * @as(f32, @floatFromInt(inside)) / 16);
             }
             const v: u8 = @intFromFloat(@round(cover * 255));
             const i = py * size + px;

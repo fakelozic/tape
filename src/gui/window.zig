@@ -1,6 +1,5 @@
 //! The window: a Wayland toplevel drawn with EGL, with no title bar (tape draws everything),
-//! frosted by the compositor (ext-background-effect), with its own soft shadow and rounded
-//! corners (`gfx.window_radius`, `gfx.window_exponent`) while it floats. It turns the seat's
+//! with its own soft shadow and rounded corners (`gfx.window_radius`) while it floats. It turns the seat's
 //! pointer, keyboard and clipboard into `Input`s.
 //!
 //! Sizes here are logical pixels unless they say otherwise. The surface is the window plus a
@@ -28,8 +27,8 @@ const grip: i32 = 10;
 /// How far along the sides a corner's grip reaches outside the window, past where the curve is.
 const corner_grip: f32 = 18;
 /// How deep the window's corner cuts in at 45°, from the square corner to the curve:
-/// r·(1 − 2^(−1/e)), 2.53 px for the house corner.
-const corner_depth: f32 = gfx.window_radius * (1 - std.math.pow(f32, 2, -1 / gfx.window_exponent));
+/// r·(1 − 2^(−1/e)).
+const corner_depth: f32 = gfx.window_radius * (1 - std.math.pow(f32, 2, -1 / gfx.exponent));
 comptime {
     // Along the sides the corner's grip covers the whole curve, and across it the edge's grip is
     // thicker than the cut-away corner is deep: a deeper corner can't leave part of it with no
@@ -157,7 +156,6 @@ pub const Window = struct {
     fractional_manager: ?*Proxy = null,
     viewporter: ?*Proxy = null,
     decoration_manager: ?*Proxy = null,
-    effect_manager: ?*Proxy = null,
     content_manager: ?*Proxy = null,
 
     surface: *Proxy = undefined,
@@ -165,7 +163,6 @@ pub const Window = struct {
     toplevel: *Proxy = undefined,
     viewport: ?*Proxy = null,
     fractional: ?*Proxy = null,
-    effect: ?*Proxy = null,
     content: ?*Proxy = null,
     decoration: ?*Proxy = null,
 
@@ -175,8 +172,8 @@ pub const Window = struct {
     wl_egl: *const egl.WlEglApi = undefined,
 
     /// The window's size (without the shadow margin).
-    width: i32 = 860,
-    height: i32 = 660,
+    width: i32 = 960,
+    height: i32 = 640,
     /// From the last toplevel configure, applied on the xdg_surface configure after it.
     pending_width: i32 = 0,
     pending_height: i32 = 0,
@@ -188,20 +185,14 @@ pub const Window = struct {
     /// Physical pixels per logical one.
     scale: f32 = 1,
     /// The same in 120ths, exactly, as fractional-scale-v1 sends it (`scale` is it as a float):
-    /// for the blur region, whose edges are whole device pixels (`Drawn`).
+    /// for the opaque region, whose edges are whole device pixels (`Drawn`).
     per120: u32 = 120,
     /// For compositors without fractional scaling: wl_surface's integer scale.
     int_scale: i32 = 1,
     buffer_w: i32 = 0,
     buffer_h: i32 = 0,
-    /// The blur, opaque and input regions need sending again.
+    /// The opaque and input regions need sending again.
     regions_stale: bool = true,
-    blur_available: bool = false,
-    /// Every pixel of the window is drawn opaque (the player): no blur behind it, and the
-    /// compositor is told so it can skip what is under the window.
-    opaque_now: bool = false,
-    /// The compositor is KWin (it offers its own globals): see sendRegions.
-    kwin: bool = false,
 
     frame_pending: bool = false,
     /// The frame callback asked for with the last frame, until it is done.
@@ -303,9 +294,6 @@ pub const Window = struct {
             if (self.fractional) |f| c.listen(f, p.wp_fractional_scale_v1, self, onFractional);
             self.viewport = p.wp_viewporter.get_viewport(c, vp, self.surface) catch null;
         };
-        if (self.effect_manager) |em| {
-            self.effect = p.ext_background_effect_manager_v1.get_background_effect(c, em, self.surface) catch null;
-        }
         if (self.content_manager) |cm| self.content = p.wp_content_type_manager_v1.get_surface_content_type(c, cm, self.surface) catch null;
         errdefer self.destroyExtras();
         // The first commit has no buffer: the compositor answers with the first configure.
@@ -336,16 +324,14 @@ pub const Window = struct {
         return self;
     }
 
-    /// The surface's add-ons (blur, scaling, decoration), made in `open` after the toplevel.
+    /// The surface's add-ons (scaling, decoration), made in `open` after the toplevel.
     fn destroyExtras(self: *Window) void {
         const c = self.c;
-        if (self.effect) |e| p.ext_background_effect_surface_v1.destroy(c, e);
         if (self.content) |x| p.wp_content_type_v1.destroy(c, x);
         self.content = null;
         if (self.viewport) |v| p.wp_viewport.destroy(c, v);
         if (self.fractional) |f| p.wp_fractional_scale_v1.destroy(c, f);
         if (self.decoration) |d| p.zxdg_toplevel_decoration_v1.destroy(c, d);
-        self.effect = null;
         self.viewport = null;
         self.fractional = null;
         self.decoration = null;
@@ -531,13 +517,6 @@ pub const Window = struct {
         }
     }
 
-    /// The player shows (or no longer does): see `opaque_now`.
-    pub fn setOpaque(self: *Window, on: bool) void {
-        if (on == self.opaque_now) return;
-        self.opaque_now = on;
-        self.regions_stale = true;
-    }
-
     fn sendRegions(self: *Window, radius: f32) void {
         const c = self.c;
         const compositor = self.compositor orelse return;
@@ -549,33 +528,12 @@ pub const Window = struct {
             p.wl_surface.set_input_region(c, self.surface, input);
             p.wl_region.destroy(c, input);
         } else |_| {}
-        // Opaque: the window's shape in surface coordinates (past the shadow margin; only the blur
-        // has KWin's quirk below). None when the list shows: its glass lets the desktop through.
+        // Opaque: the window's shape, so what is under it isn't drawn for nothing.
         var rects: [most_rects]RegionRect = undefined;
-        if (!self.opaque_now) {
-            p.wl_surface.set_opaque_region(c, self.surface, null);
-        } else if (p.wl_compositor.create_region(c, compositor)) |solid| {
-            addRects(c, solid, self.solidRects(radius, &rects), 0);
-            p.wl_surface.set_opaque_region(c, self.surface, solid);
-            p.wl_region.destroy(c, solid);
-        } else |_| {}
-        // Blur: the window's shape, a strip per row where the corners curve. KWin (6.8) reads this
-        // region from the window's own top-left (its window geometry), not the surface's as the
-        // protocol says, and cuts it to the window: given with the shadow margin, the blur moved
-        // down and right by the margin, leaving sharp strips at the top and left and a square
-        // bottom-right corner. tests/window/kwin_blur.py checks it on a real KWin. Elsewhere, as
-        // the protocol says: from the surface's corner, so past the margin.
-        const effect = self.effect orelse return;
-        // Behind the opaque video it would be blurred for nothing, every frame: none.
-        if (self.opaque_now) return p.ext_background_effect_surface_v1.set_blur_region(c, effect, null);
-        const region = p.wl_compositor.create_region(c, compositor) catch return;
-        defer p.wl_region.destroy(c, region);
-        addRects(c, region, self.blurRects(radius, &rects), if (self.kwin) -m else 0);
-        p.ext_background_effect_surface_v1.set_blur_region(c, effect, region);
-    }
-
-    fn addRects(c: wl.Client, region: *Proxy, rects: []const RegionRect, shift: i32) void {
-        for (rects) |r| p.wl_region.add(c, region, r.x + shift, r.y + shift, r.w, r.h);
+        const solid = p.wl_compositor.create_region(c, compositor) catch return;
+        defer p.wl_region.destroy(c, solid);
+        for (self.solidRects(radius, &rects)) |r| p.wl_region.add(c, solid, r.x, r.y, r.w, r.h);
+        p.wl_surface.set_opaque_region(c, self.surface, solid);
     }
 
     /// The opaque region, in surface coordinates: only logical pixels all of whose device pixels
@@ -611,38 +569,6 @@ pub const Window = struct {
                 while (left > 0 and drawn.solid(m + left - 1, y)) left -= 1;
                 var right = r + 1;
                 while (right > 0 and drawn.solid(m + w - right, y)) right -= 1;
-                out[n] = .{ .x = m + left, .y = y, .w = w - left - right, .h = 1 };
-                n += 1;
-            }
-        }
-        return out[0..n];
-    }
-
-    /// The blur region, in surface coordinates: the whole window when it doesn't float, else a
-    /// strip per row where the corners curve. Regions are whole logical pixels, so at 2× and at
-    /// fractional scales a row can't follow the curve: each end of each corner row is the whole
-    /// pixel that best fits what the window draws there (`Drawn.bestEdge`). That depends on the
-    /// scale, so the regions are sent again when it changes.
-    fn blurRects(self: *const Window, radius: f32, out: *[most_rects]RegionRect) []RegionRect {
-        const m = self.marginNow();
-        const w = self.width;
-        const h = self.height;
-        if (!self.framed() or radius <= 0) {
-            out[0] = .{ .x = m, .y = m, .w = w, .h = h };
-            return out[0..1];
-        }
-        const drawn: Drawn = .init(m, w, h, radius, self.per120);
-        const r = drawn.rows;
-        if (h - 2 * r <= 0) return out[0..0];
-        var n: usize = 0;
-        out[n] = .{ .x = m, .y = m + r, .w = w, .h = h - 2 * r };
-        n += 1;
-        var row: i32 = 0;
-        while (row < r) : (row += 1) {
-            for ([_]i32{ m + row, m + h - 1 - row }) |y| {
-                const left = drawn.bestEdge(y, .left);
-                const right = drawn.bestEdge(y, .right);
-                if (w - left - right <= 0) continue;
                 out[n] = .{ .x = m + left, .y = y, .w = w - left - right, .h = 1 };
                 n += 1;
             }
@@ -789,8 +715,6 @@ pub const Window = struct {
         switch (event) {
             .global => |g| {
                 const name = std.mem.span(g.interface);
-                // Only KWin offers these: it reads the blur region differently (sendRegions).
-                if (std.mem.eql(u8, name, "org_kde_kwin_blur_manager") or std.mem.eql(u8, name, "org_kde_plasma_shell")) self.kwin = true;
                 const Want = struct { []const u8, *const wl.Interface, u32 };
                 const wants = [_]Want{
                     .{ "wl_compositor", p.wl_compositor.interface, 6 },
@@ -801,7 +725,6 @@ pub const Window = struct {
                     .{ "wp_fractional_scale_manager_v1", p.wp_fractional_scale_manager_v1.interface, 1 },
                     .{ "wp_viewporter", p.wp_viewporter.interface, 1 },
                     .{ "zxdg_decoration_manager_v1", p.zxdg_decoration_manager_v1.interface, 1 },
-                    .{ "ext_background_effect_manager_v1", p.ext_background_effect_manager_v1.interface, 1 },
                     .{ "wp_content_type_manager_v1", p.wp_content_type_manager_v1.interface, 1 },
                 };
                 for (wants, 0..) |want, i| {
@@ -825,11 +748,7 @@ pub const Window = struct {
                         5 => self.fractional_manager = proxy,
                         6 => self.viewporter = proxy,
                         7 => self.decoration_manager = proxy,
-                        8 => {
-                            self.effect_manager = proxy;
-                            c.listen(proxy, p.ext_background_effect_manager_v1, self, onEffectManager);
-                        },
-                        9 => self.content_manager = proxy,
+                        8 => self.content_manager = proxy,
                         else => {},
                     }
                 }
@@ -847,16 +766,6 @@ pub const Window = struct {
         self.c.listen(self.data_device.?, p.wl_data_device, self, onDataDevice);
     }
 
-    fn onEffectManager(self: *Window, _: *Proxy, event: p.ext_background_effect_manager_v1.Event) void {
-        switch (event) {
-            .capabilities => |e| {
-                const blur = e.flags & p.ext_background_effect_manager_v1.Capability.blur != 0;
-                if (blur != self.blur_available) self.regions_stale = true;
-                self.blur_available = blur;
-            },
-        }
-    }
-
     fn onWmBase(self: *Window, base: *Proxy, event: p.xdg_wm_base.Event) void {
         switch (event) {
             .ping => |e| p.xdg_wm_base.pong(self.c, base, e.serial),
@@ -867,7 +776,7 @@ pub const Window = struct {
         switch (event) {
             .preferred_buffer_scale => |e| if (self.viewport == null and e.factor != self.int_scale and e.factor > 0) {
                 self.int_scale = e.factor;
-                // The blur region's corner rows fit the device pixels (`blurRects`).
+                // The opaque region's corner rows fit the device pixels (`solidRects`).
                 self.regions_stale = true;
                 self.resizeBuffer();
                 self.push(.resized);
@@ -882,7 +791,7 @@ pub const Window = struct {
                 if (e.scale != self.per120 and e.scale > 0) {
                     self.per120 = e.scale;
                     self.scale = @as(f32, @floatFromInt(e.scale)) / 120.0;
-                    // The blur region's corner rows fit the device pixels (`blurRects`).
+                    // The opaque region's corner rows fit the device pixels (`solidRects`).
                     self.regions_stale = true;
                     self.resizeBuffer();
                     self.push(.resized);
@@ -1247,13 +1156,8 @@ comptime {
     std.debug.assert(2 * (@ceil(gfx.window_radius) + 2) + 1 <= most_rects);
 }
 
-/// The window's glass as the shader draws it at one scale, for the blur region: its box on the
-/// device (placed and snapped as `Ui.drawWindow`'s box is), its corner, and how much of each
-/// device pixel it covers. Also where the compositor puts a region's edges on the device: as
-/// KWin 6.8 does (`BlurEffect::blur`), from the window's corner, each edge scaled and rounded
-/// half away from zero (`RectF::rounded`, std::round). Measured on KWin 6.8.4 at 1.5×: an edge
-/// at 376.5 device pixels blurs up to 377, one at 226.5 from 227, so a row of a 661 px window
-/// that ends at 991.5 blurs its last device row too.
+/// The window as the shader draws it at one scale, for the opaque region: its box on the device (placed and snapped as
+/// `Ui.drawWindow`'s box is), its corner, and how much of each device pixel it covers.
 const Drawn = struct {
     /// The scale in 120ths, for the region's edges (whole numbers, exact), and as the renderer's
     /// float, for what it draws.
@@ -1265,17 +1169,12 @@ const Drawn = struct {
     h: i32,
     /// How many logical rows at the top and at the bottom the corners take: `ceil(radius)`.
     rows: i32,
-    /// The box's top-left corner in device pixels: where the window's logical (0, 0) lands.
-    x0: f64,
-    y0: f64,
     // The box in device pixels, as the shader takes it: its centre, half its size, the radius.
     cx: f64,
     cy: f64,
     hw: f64,
     hh: f64,
     r: f64,
-
-    const Side = enum { left, right };
 
     fn init(m: i32, w: i32, h: i32, radius: f32, per120: u32) Drawn {
         // `Window.scale`, as the renderer has it.
@@ -1293,8 +1192,6 @@ const Drawn = struct {
             .w = w,
             .h = h,
             .rows = @intFromFloat(@ceil(radius)),
-            .x0 = b[0],
-            .y0 = b[1],
             .cx = b[0] + hw,
             .cy = b[1] + hh,
             .hw = hw,
@@ -1303,10 +1200,10 @@ const Drawn = struct {
         };
     }
 
-    /// How much of the device pixel centred on (`x`, `y`) the glass covers: the shader's `box`
+    /// How much of the device pixel centred on (`x`, `y`) the window covers: the shader's `box`
     /// distance d and its anti-aliasing, 0.5 − d / fwidth(d), with d's gradient for fwidth.
     fn coverage(self: Drawn, x: f64, y: f64) f64 {
-        const e: f64 = gfx.window_exponent;
+        const e: f64 = gfx.exponent;
         const r = @max(@min(self.r, @min(self.hw, self.hh)), 1e-3);
         const qx = @abs(x - self.cx) - self.hw + r;
         const qy = @abs(y - self.cy) - self.hh + r;
@@ -1325,16 +1222,7 @@ const Drawn = struct {
         return std.math.clamp(0.5 - d / @max(aa, 1e-3), 0, 1);
     }
 
-    /// Where a region's edge `at` logical pixels from the window's left (or top) lands: the
-    /// first device column (or row) past it. `at` × scale rounded, a half up (`at` is never
-    /// negative, so that is away from zero), worked out in 120ths so it is exact at every scale:
-    /// 7/6 is 1.1666666 as a float, and 3 × that would round to 3, not 4.
-    fn device(self: Drawn, at: i32) f64 {
-        std.debug.assert(at >= 0);
-        return @floatFromInt(@divFloor(@as(i64, at) * self.per120 + 60, 120));
-    }
-
-    /// Whether the glass covers wholly every device pixel that logical pixel (`x`, `y`) of the
+    /// Whether the window covers wholly every device pixel that logical pixel (`x`, `y`) of the
     /// surface touches at all: the opaque region may claim it, however the compositor rounds.
     fn solid(self: Drawn, x: i32, y: i32) bool {
         const j0 = @divFloor(@as(i64, x) * self.per120, 120);
@@ -1352,53 +1240,12 @@ const Drawn = struct {
         }
         return true;
     }
-
-    /// What the blur region's logical row `y` (of the surface) costs on its `side` when it
-    /// starts `inset` whole logical pixels in: over the device pixels the row covers,
-    /// Σ (blurred ? 1 − coverage : coverage).
-    fn cost(self: Drawn, y: i32, side: Side, inset: i32) f64 {
-        const left = side == .left;
-        const edge = self.x0 + self.device(if (left) inset else self.w - inset);
-        // Every device column the choice can change, and the corner's: past them the glass
-        // covers all or nothing and every inset blurs the same.
-        const near = @as(f64, @floatFromInt(self.rows + 2)) * self.scale;
-        const side_at = self.x0 + self.device(if (left) 0 else self.w);
-        const j0 = @floor(if (left) side_at - 2 else side_at - near);
-        const j1 = @ceil(if (left) side_at + near else side_at + 2);
-        var total: f64 = 0;
-        var k = self.y0 + self.device(y - self.m);
-        while (k < self.y0 + self.device(y - self.m + 1)) : (k += 1) {
-            var j = j0;
-            while (j < j1) : (j += 1) {
-                const blurred = if (left) j >= edge else j < edge;
-                const covered = self.coverage(j + 0.5, k + 0.5);
-                total += if (blurred) 1 - covered else covered;
-            }
-        }
-        return total;
-    }
-
-    /// The inset of logical row `y` (in a corner) on `side` with the least `cost`; a tie goes
-    /// to the bigger inset, less blur.
-    fn bestEdge(self: Drawn, y: i32, side: Side) i32 {
-        var best: i32 = 0;
-        var least = std.math.inf(f64);
-        var inset: i32 = 0;
-        while (inset <= self.rows) : (inset += 1) {
-            const c = self.cost(y, side, inset);
-            if (c < least - 1e-9) {
-                least = c;
-                best = inset;
-            } else if (c <= least + 1e-9) best = inset;
-        }
-        return best;
-    }
 };
 
 /// Whether (`x`, `y`), inside a `w`×`h` window's box, lies outside its corners of radius `r`
 /// (the shader's curve), where the desktop shows.
 fn outsideCorner(r: f32, x: f32, y: f32, w: f32, h: f32) bool {
-    const n = gfx.window_exponent;
+    const n = gfx.exponent;
     // How far the point is from the corner's centre, across and down.
     const across = r - @min(x, w - x);
     const down = r - @min(y, h - y);
@@ -1407,7 +1254,7 @@ fn outsideCorner(r: f32, x: f32, y: f32, w: f32, h: f32) bool {
 }
 
 test "the cut-away corners resize, and the grips reach past the curve" {
-    try std.testing.expectApproxEqAbs(@as(f32, 2.53), corner_depth, 0.005);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.27), corner_depth, 0.005);
     var w: Window = undefined;
     w.states = .{};
     w.width = 400;
@@ -1441,166 +1288,10 @@ fn testWindow(w: i32, h: i32, per120: u32) Window {
     win.height = h;
     win.per120 = per120;
     win.scale = @as(f32, @floatFromInt(per120)) / 120.0;
-    win.kwin = false;
     return win;
 }
 
-/// Whether device pixel (`j`, `k`) is blurred by `rects` (logical, in surface coordinates), put
-/// on the device as KWin does (see `Drawn`), worked out here on its own.
-fn inRegion(drawn: Drawn, rects: []const RegionRect, j: f64, k: f64) bool {
-    // The exact scale: × per120 / 120 in an f64 is exact enough to round (a half stays a half).
-    const per: f64 = @floatFromInt(drawn.per120);
-    for (rects) |r| {
-        const lx: f64 = @floatFromInt(r.x - drawn.m);
-        const ly: f64 = @floatFromInt(r.y - drawn.m);
-        const w: f64 = @floatFromInt(r.w);
-        const h: f64 = @floatFromInt(r.h);
-        if (j >= drawn.x0 + @round(lx * per / 120) and j < drawn.x0 + @round((lx + w) * per / 120) and
-            k >= drawn.y0 + @round(ly * per / 120) and k < drawn.y0 + @round((ly + h) * per / 120)) return true;
-    }
-    return false;
-}
-
-/// The blur region's cost on the device rows of logical row `y` and the columns `j0`..`j1`:
-/// Σ (blurred ? 1 − coverage : coverage), with every pixel looked up in all of `rects`.
-fn regionCost(drawn: Drawn, rects: []const RegionRect, y: i32, j0: f64, j1: f64) f64 {
-    const per: f64 = @floatFromInt(drawn.per120);
-    const top = drawn.y0 + @round(@as(f64, @floatFromInt(y - drawn.m)) * per / 120);
-    const bottom = drawn.y0 + @round(@as(f64, @floatFromInt(y - drawn.m + 1)) * per / 120);
-    var total: f64 = 0;
-    var k = top;
-    while (k < bottom) : (k += 1) {
-        var j = j0;
-        while (j < j1) : (j += 1) {
-            const covered = drawn.coverage(j + 0.5, k + 0.5);
-            total += if (inRegion(drawn, rects, j, k)) 1 - covered else covered;
-        }
-    }
-    return total;
-}
-
-test "the blur region's corner rows are the best whole pixels at every scale" {
-    const t = std.testing;
-    const sizes = [_][2]i32{ .{ min_width, min_height }, .{ 361, 321 }, .{ 860, 660 }, .{ 777, 501 } };
-    // 140 is 7/6: 1.1666666 as a float, where only the 120ths put a half on the right side.
-    for ([_]u32{ 120, 140, 150, 180, 240, 300 }) |scale| for (sizes) |size| {
-        const win = testWindow(size[0], size[1], scale);
-        var buf: [most_rects]RegionRect = undefined;
-        const rects = win.blurRects(gfx.window_radius, &buf);
-        const drawn: Drawn = .init(margin, size[0], size[1], gfx.window_radius, scale);
-        const s = drawn.scale;
-        const m = margin;
-        const w = size[0];
-        const h = size[1];
-        // Brute force: put every other edge in place of each corner row's chosen one, look each
-        // device pixel up in the whole region, and no edge may cost less; one that costs the
-        // same must blur more (a smaller inset).
-        var row: i32 = 0;
-        while (row < drawn.rows) : (row += 1) for ([_]i32{ m + row, m + h - 1 - row }) |y| {
-            const at = for (rects, 0..) |r, i| {
-                if (r.y == y and r.h == 1) break i;
-            } else return error.TestUnexpectedResult;
-            for ([_]Drawn.Side{ .left, .right }) |side| {
-                const left = side == .left;
-                const near = @as(f64, @floatFromInt(drawn.rows + 3)) * s;
-                const side_at = @as(f64, @floatFromInt(if (left) m else m + w)) * s;
-                const j0 = @floor(if (left) side_at - 3 else side_at - near);
-                const j1 = @ceil(if (left) side_at + near else side_at + 3);
-                const chosen = if (left) rects[at].x - m else m + w - (rects[at].x + rects[at].w);
-                const least = regionCost(drawn, rects, y, j0, j1);
-                var other: [most_rects]RegionRect = undefined;
-                var inset: i32 = 0;
-                while (inset <= drawn.rows + 3) : (inset += 1) {
-                    @memcpy(other[0..rects.len], rects);
-                    const r = &other[at];
-                    const right_end = r.x + r.w;
-                    if (left) r.x = m + inset else r.w = m + w - inset - r.x;
-                    if (left) r.w = right_end - r.x;
-                    const c = regionCost(drawn, other[0..rects.len], y, j0, j1);
-                    if (c < least - 1e-9 or (c <= least + 1e-9 and inset > chosen)) {
-                        std.debug.print("{d}x{d} at {d}/120: row {d} {t}: inset {d} costs {d}, chosen {d} costs {d}\n", .{ w, h, scale, y - m, side, inset, c, chosen, least });
-                        return error.TestUnexpectedResult;
-                    }
-                }
-            }
-        };
-        // Between the corners the sides are straight, and the region's middle can't do better
-        // either: one pixel more blur or less on a side (odd sizes at fractional scales end
-        // between two device pixels) costs no less, and the same only by blurring more.
-        for ([_]Drawn.Side{ .left, .right }) |side| {
-            const left = side == .left;
-            const side_at = @as(f64, @floatFromInt(if (left) m else m + w)) * s;
-            const j0 = @floor(side_at) - 3;
-            // How many logical pixels the side moves out: less blur, as it is, more blur.
-            var costs: [3]f64 = @splat(0);
-            for ([_]i32{ -1, 0, 1 }, &costs) |grow, *c| {
-                var other: [most_rects]RegionRect = undefined;
-                @memcpy(other[0..rects.len], rects);
-                const r = &other[0];
-                if (left) r.x -= grow;
-                r.w += grow;
-                var y = m + drawn.rows;
-                while (y < m + h - drawn.rows) : (y += 1) c.* += regionCost(drawn, other[0..rects.len], y, j0, j0 + 7);
-            }
-            // Where the renderer's float scale puts the side a device pixel off the exact one
-            // (777 px at 7/6: 948.5 lands on 948, the region's edge on 949), no whole logical
-            // pixel fits better, but one less blur fits as well: a tie.
-            const exact = @as(f64, @floatFromInt(@divFloor(@as(i64, if (left) m else m + w) * scale + 60, 120)));
-            const drawn_at = if (left) drawn.x0 else drawn.x0 + 2 * drawn.hw;
-            if (drawn_at == exact) {
-                try t.expect(costs[1] < costs[0] - 1e-9 and costs[1] <= costs[2] + 1e-9);
-            } else {
-                try t.expect(scale == 140 and costs[1] <= costs[0] + 1e-9 and costs[1] <= costs[2] + 1e-9);
-            }
-        }
-        // Every rectangle is inside the window.
-        for (rects) |r| try t.expect(r.x >= m and r.y >= m and r.x + r.w <= m + w and r.y + r.h <= m + h and r.w > 0 and r.h > 0);
-    };
-}
-
-test "the blur region at 1× takes the pixels the glass covers more than half" {
-    const t = std.testing;
-    const win = testWindow(400, 300, 120);
-    var buf: [most_rects]RegionRect = undefined;
-    const rects = win.blurRects(gfx.window_radius, &buf);
-    // The middle, then the rows from the top: each row's left end, from the window's side.
-    try t.expectEqual(RegionRect{ .x = margin, .y = margin + 10, .w = 400, .h = 280 }, rects[0]);
-    const want = [_]i32{ 6, 4, 3, 2, 1, 1, 0, 0, 0, 0 };
-    for (want, 0..) |inset, row| {
-        const top = rects[1 + 2 * row];
-        const bottom = rects[2 + 2 * row];
-        try t.expectEqual(margin + @as(i32, @intCast(row)), top.y);
-        try t.expectEqual(margin + 300 - 1 - @as(i32, @intCast(row)), bottom.y);
-        for ([_]RegionRect{ top, bottom }) |r| {
-            try t.expectEqual(margin + inset, r.x);
-            try t.expectEqual(400 - 2 * inset, r.w);
-        }
-    }
-}
-
-test "a tie between two edges goes to less blur" {
-    // A square box whose left side runs through the middle of device column 36: that pixel is
-    // half covered, so blurring it or not costs the same, 0.5.
-    const drawn: Drawn = .{ .per120 = 120, .scale = 1, .m = 36, .w = 400, .h = 300, .rows = 2, .x0 = 36, .y0 = 30, .cx = 236.5, .cy = 180, .hw = 200, .hh = 150, .r = 0 };
-    try std.testing.expectEqual(@as(f64, 0.5), drawn.coverage(36.5, 36.5));
-    try std.testing.expectEqual(drawn.cost(36, .left, 0), drawn.cost(36, .left, 1));
-    try std.testing.expectEqual(@as(i32, 1), drawn.bestEdge(36, .left));
-}
-
-test "a region edge on a half device pixel takes that pixel, as KWin does" {
-    // Measured on KWin 6.8.4 at 1.5× (a 661 px window, 991.5 device rows): the region's edges at
-    // 376.5, 226.5 and 991.5 blurred up to 377, from 227 and up to 992. A half goes up.
-    const drawn: Drawn = .init(margin, 861, 661, gfx.window_radius, 180);
-    try std.testing.expectEqual(@as(f64, 377), drawn.device(251));
-    try std.testing.expectEqual(@as(f64, 227), drawn.device(151));
-    try std.testing.expectEqual(@as(f64, 992), drawn.device(661));
-    // At 7/6 too, though 3 × 1.1666666 (the float) is a hair under 3.5.
-    const sixths: Drawn = .init(margin, 400, 300, gfx.window_radius, 140);
-    try std.testing.expectEqual(@as(f64, 4), sixths.device(3));
-    try std.testing.expectEqual(@as(f64, 7), sixths.device(6));
-}
-
-test "maximized, tiled and full-screen windows blur and cover the whole rectangle" {
+test "maximized, tiled and full-screen windows cover the whole rectangle" {
     const t = std.testing;
     var win = testWindow(1920, 1080, 150);
     var buf: [most_rects]RegionRect = undefined;
@@ -1612,7 +1303,6 @@ test "maximized, tiled and full-screen windows blur and cover the whole rectangl
             else => win.states.fullscreen = true,
         }
         const full = [_]RegionRect{.{ .x = 0, .y = 0, .w = 1920, .h = 1080 }};
-        try t.expectEqualSlices(RegionRect, &full, win.blurRects(gfx.window_radius, &buf));
         try t.expectEqualSlices(RegionRect, &full, win.solidRects(gfx.window_radius, &buf));
     }
 }
@@ -1624,7 +1314,6 @@ test "on a desktop that rounds every window itself, a floating one reaches into 
     try t.expect(win.floating() and !win.framed());
     var buf: [most_rects]RegionRect = undefined;
     const full = [_]RegionRect{.{ .x = margin, .y = margin, .w = 400, .h = 300 }};
-    try t.expectEqualSlices(RegionRect, &full, win.blurRects(gfx.window_radius, &buf));
     try t.expectEqualSlices(RegionRect, &full, win.solidRects(gfx.window_radius, &buf));
 }
 

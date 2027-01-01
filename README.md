@@ -11,8 +11,7 @@ with that number. If you interrupt the download with Ctrl+C, repeat the command
 to resume it.
 
 Run `tape window` for the thumbnail list and built-in player. Running `tape` alone
-prints the list in the terminal. See the [command reference](#use) or try the
-[original interactive design](design/prototype.html).
+prints the list in the terminal. See the [command reference](#use).
 
 ## What it does
 
@@ -28,44 +27,54 @@ prints the list in the terminal. See the [command reference](#use) or try the
   run without taking the whole connection.
 - Newest first, optionally grouped by channel or by the day you added each video.
 - Watched videos move to **Watched**. Their files are deleted 14 days later; the entry stays. A
-  link removed from the file leaves the list at once and waits in the window's bin for 14 days
+  link removed from the file leaves the list at once and waits in the window's Trash for 14 days
   (its download too), then is deleted.
 - tape only ever deletes files in its own folder whose names carry that video's id.
 
 ## The window
 
-`tape window` (or tape in the app menu) opens the list:
+`tape window` (or Watch Later in the app menu) opens the list:
 
-- Each row has a thumbnail, the title, channel, length and size, and one round button:
-  Download, Stop (with the progress bar and time left), or Play. A right click, or `···`, has
-  the rest: mark as watched, delete the file now, open the YouTube page, remove from the list.
-- The dock at the bottom right: paste a link (or Ctrl+V anywhere), To watch / Watched, the bin,
-  the speed (F full, H half), and the options (grouping, where the videos are, the links file).
-- "Downloaded", top left (or Ctrl+D), shows only the videos whose file is here.
-- Removing a row or marking it watched shows an Undo for a few seconds.
-- The bin lists what was removed in the last 14 days (also lines deleted from `links.jsonc` by
-  hand), with how long each stays. Put one back and it returns where it was, with its file and
-  details; or forget it now, which deletes its file too.
-- Search, bottom left (or Ctrl+F, or `/`): type and the list narrows to the videos whose title,
-  channel or note matches, best first, To watch and Watched together (the bin on its own).
-  Words come in any order, accents don't count, and first letters do: "bbb" finds Big Buck
+- On the left: **Watch later**, **Downloaded** (or Ctrl+D), **Watched** and **Trash**, with how many there are. A button
+  in the title bar hides that list, and a narrow window leaves it out by itself.
+- What you began stands on top, under **Continue watching**, with how much is left. Below it are the others, as a list or as
+  pictures (the two buttons at the bottom right).
+- Each video has its picture, title, channel and size, and one round button: download, stop (with how far it is and
+  the time left), or play. A right click, or `···`, has the rest.
+- The clipboard in the title bar adds the link you copied, with one click. So does Ctrl+V anywhere.
+- The magnifier (or Ctrl+F, or `/`) searches: type, and the list narrows to the videos whose title, channel or note
+  matches, best first. Words come in any order, accents don't count, and first letters do: "bbb" finds Big Buck
   Bunny. When nothing fits, small typing mistakes are forgiven. Escape closes it.
-- The options show yt-dlp's version, with an Update button that updates it the way it was
-  installed: `uv tool upgrade yt-dlp` for uv, `pipx upgrade` for pipx, `yt-dlp -U` for its own
-  build. A copy from the system's packages is left to the system's updater. ffmpeg and libmpv
-  come from the system's packages too.
+- The options (`···` in the title bar): full or half download speed, grouping by day or channel, the videos in the file manager, the
+  file with the links, and an update of yt-dlp. That updates it the way it was installed: `uv tool upgrade yt-dlp` for uv,
+  `pipx upgrade` for pipx, `yt-dlp -U` for its own build. A copy from the system's packages is left to the system's updater, and
+  so are ffmpeg and libmpv.
+- Removing a video or marking it watched shows an Undo for a few seconds. Trash keeps what was removed for 14 days,
+  also lines deleted from `links.jsonc` by hand. Put back, a video returns where it was, with its file and details.
+- It is light or dark with your desktop, and on RyOS it has the desktop's colours.
 - Editing `links.jsonc` in another program updates the window at once.
 
-Play opens the player in the same window: a round, frosted `‹` (back to the list) and the title at the top; at the
-bottom the seek bar (chapters marked, sponsor parts in orange), play, ±10 s, volume, time, the
-chapter's name, speed, subtitles and fullscreen. The controls fade after 0.5 s, paused or not. Space pauses, ← →
-skip 5 s (a badge on that side adds up quick taps), j l skip 10 s, ↑ ↓ volume, m mutes, c subtitles, f fullscreen, t fits the window to the
-video (trims the black bands, at whatever size you dragged it to; t again, or going back, restores that size), 0 or Home starts over at 00:00, Esc goes back. It says
-where it carries on from, with Start over. At the end the video moves to Watched (with Undo)
+Play opens the player in the same window. Back and the title are at the top left, the window's buttons at the top right, and one
+panel near the bottom has the rest: volume, 10 s back and ahead, play, subtitles, speed, full screen, and the line to seek on (chapters
+marked, sponsor parts in orange) with the time played and the time left. All of it fades after 0.5 s without the pointer moving.
+
+| Key | What it does |
+|---|---|
+| Space, k | play or pause |
+| ← →, j l | 5 s, or 10 s, back and ahead |
+| ↑ ↓, m | louder, quieter, mute |
+| [ ] | slower, faster |
+| c | subtitles |
+| f | full screen |
+| t | the window takes the video's shape, without black bands; again, or going back, gives the old size |
+| 0, Home | from the start |
+| Esc | back to the list |
+
+It carries on where you stopped, and offers to start over. At the end the video moves to Watched (with Undo)
 and the list comes back. The volume is remembered from one video, and one day, to the next.
 
-The speed's button (`1×`) opens a slider from 0.25× to 4×. Click a mark, drag for anything between
-(steps of 0.05), or turn the wheel over it; `[` and `]` change it from the keyboard. A double click on the button goes back to 1×. Voices keep
+The speed (`1×`) opens a slider from 0.25× to 4×. Click a mark, drag for anything between
+(steps of 0.05), or turn the wheel over it. A double click on the button goes back to 1×. Voices keep
 their pitch. The speed is for that video only: every video starts at 1×.
 
 Everything tape starts (yt-dlp, and the ffmpeg and node it runs; curl for thumbnails) belongs
@@ -73,13 +82,13 @@ to tape's own systemd unit, so a system monitor shows one application with one m
 Started from the app menu, the desktop gives tape that unit; started from a terminal, tape asks
 systemd for one (`app-tape-PID.scope`) before starting anything.
 
-What it costs, measured with a 1080p AV1 video (hardware decoding, RTX 3060):
+What it costs, measured with a 1080p AV1 video (decoded by an RTX 3060, the window 960 × 640, lower is better):
 
-| | CPU | Memory (RSS) |
+| | Processor | Memory (RSS) |
 |---|---|---|
-| The list | 0 % | 95 MB, of which tape's own about 7 MB; the rest is the GPU driver |
-| Playing | 4 % of one core | about 437 MB, including the decoder and the picture buffers |
-| Back at the list | 0.1 % | 189 MB (what CUDA and the driver keep after decoding) |
+| The list | 0 % | 98 MB, most of it the GPU driver |
+| Playing | 9 % of one core | about 436 MB, including the decoder and the picture buffers |
+| Back at the list | 0.1 % | 195 to 203 MB (what CUDA and the driver keep after decoding) |
 
 Three things keep the list small. With NVIDIA's driver running, `tape window` asks glvnd for
 NVIDIA's EGL alone, so Mesa's (which loads LLVM, ~30 MB) never comes in; if that can't make the
@@ -140,13 +149,13 @@ scripts/install.sh                   # build, then install for this user (--unin
 The window tests (`tests/window/`) run `tape window` in a sandbox (bubblewrap) with its own
 headless Mutter, D-Bus and PipeWire, so nothing shows on your screen and nothing reaches your
 files. They click and type through Mutter's remote-desktop interface and check what is drawn:
-the list (108 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
+the list (132 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
 grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in their
 buttons), the keyboard on a Russian layout (8 checks: shortcuts by the key's Latin letter, typing,
 key repeat) and the player (98 checks, on a generated 30-second clip with chapters, a sponsor part
 and subtitles: resume, seek, pause, speed, volume kept across videos and restarts, subtitles, fullscreen,
-t after a drag, the end moving it to Watched, closing while playing, centred pills). Then the
-buttons of both (29 checks, run on KWin too when it and a GPU are there): the light fading in and
+t after a drag, the end moving it to Watched, closing while playing). Then the
+buttons of both (30 checks, run on KWin too when it and a GPU are there): the light fading in and
 out, a held button showing it is held, dragging off one and back on, letting go somewhere else, Tab
 and Escape, and no frames drawn once nothing moves. tape paints its buttons itself, but how they
 react, their shades and their timing are zui's (`src/gui/controls.zig`). Last, on KWin only, t (84
@@ -155,8 +164,6 @@ smallest window, fullscreen, maximized, snapped, other scales, and the size the 
 
 Some checks need the GPU, so they are run by hand
 (`TAPE_GPU=1 TAPE_MEDIA=~/Videos/tape scripts/window-sandbox.sh OUT /usr/bin/python3 ...`):
-`tests/window/kwin_blur.py` (with `TAPE_COMPOSITOR=kwin`: a headless KWin, checking the frosted
-glass is blurred right to the window's edges and not outside its rounded corners),
 `tests/window/buttons_pace.py` counts the frames and CPU a button's fade costs (`TAPE_HZ=144`: the
 private Mutter's refresh rate; a headless KWin is always 60 Hz),
 `tests/window/measure.py VIDEO_ID` measures CPU and memory (`SMAPS=1`: where, mapping by

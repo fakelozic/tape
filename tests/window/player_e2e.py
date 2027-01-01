@@ -21,7 +21,7 @@ from world import FILM, SONG  # noqa: E402
 
 OUT = "/out"
 HITS = world.ROOT / "hits.jsonl"
-W, H = 860, 660
+W, H = 960, 640
 results = []
 
 
@@ -81,8 +81,8 @@ def origin():
 
 
 def fullscreen():
-    panel = find("player_panel")
-    return bool(panel) and panel["w"] > W
+    shut = find("player_shut")
+    return bool(shut) and shut["x"] > W
 
 
 def click(action, vid="", at=0.5):
@@ -95,7 +95,7 @@ def click(action, vid="", at=0.5):
 
 
 def click_thumb(vid):
-    """Clicks the row's thumbnail where it plays the video (the wide Play hit; the button is 38)."""
+    """Clicks the video's picture, which plays it too (the wide Play hit; the button is 34)."""
     h = wait_for(lambda: next((x for x in hits() if x["action"] == "play" and x["id"] == vid and x["w"] > 60), None), 6)
     if not h:
         return False
@@ -173,7 +173,7 @@ if not os.environ.get("TAPE_LIB_PATH") and not os.path.exists("/usr/lib64/libmpv
     sys.exit(0 if all(ok for _, ok in results) else 1)
 
 # --- Opens where it was left, and plays.
-paste_y = wait_for(lambda: find("paste"))["y"]  # where the list's dock is, for the size later
+paste_y = wait_for(lambda: find("paste"))["y"]  # where the list's bar is
 check("Play opens the player", click("play", SONG) and wait_for(lambda: player() and player()["loaded"], 10))
 st = player() or {}
 check("it carries on from where it was left", st and 11.5 <= st["time"] <= 15, st.get("time"))
@@ -237,6 +237,10 @@ check("the play button pauses", click("player_play") and wait_for(lambda: player
 check("…and plays", click("player_play") and wait_for(lambda: not player()["paused"], 2))
 
 # --- Volume, mute, subtitles.
+wake_controls()
+check("a click on the volume's line sets it", click("player_volume", at=0.5) and wait_for(lambda: 46 <= player()["volume"] <= 54, 2), player()["volume"])
+wake_controls()
+check("…and its end is all of it", click("player_volume", at=0.99) and wait_for(lambda: player()["volume"] == 100, 2), player()["volume"])
 d.key(108)  # Down
 check("Down turns it down", wait_for(lambda: player()["volume"] <= 95.5, 2), player()["volume"])
 wake_controls()
@@ -253,15 +257,14 @@ def on_slider(place):
     """Where `place` (0 to 1 along the slider's line) is on the screen."""
     h = find("player_speed_slider")
     ox, oy = origin()
-    return ox + h["x"] + 20 + (h["w"] - 40) * place, oy + h["y"] + 16
+    return ox + h["x"] + 18 + (h["w"] - 36) * place, oy + h["y"] + 46
 
 
 d.key(57)  # paused: the clip is only 30 s
 wait_for(lambda: player()["paused"], 2)
 wake_controls()
 check("the speed starts at 1×", speed_is(1), player()["speed"])
-check("…on a button as big as the others", [find("player_speed")[k] for k in "wh"] == [find("player_play")[k] for k in "wh"],
-      (find("player_speed"), find("player_play")))
+narrow = find("player_speed")
 wake_controls()
 check("its button opens the slider", click("player_speed") and wait_for(lambda: find("player_speed_slider"), 2))
 d.move(*on_slider(0.9))
@@ -298,11 +301,7 @@ d.key(26)  # [
 d.key(26)
 check("[ goes slower", speed_is(0.95), player()["speed"])
 time.sleep(0.3)
-wide = find("player_speed")["w"]
-check("the button is wider for longer words", 48 < wide < 58, wide)
-d.key(26)  # 0.95 to 0.9, the slider still open
-check("…and narrower again for shorter ones, the slider open", speed_is(0.9)
-      and wait_for(lambda: 34 < find("player_speed")["w"] < wide - 4, 1) and player()["speed_open"], find("player_speed"))
+check("the button stays as it is for longer words: nothing beside it moves", find("player_speed") == narrow, (find("player_speed"), narrow))
 d.key(1)
 check("Esc closes the slider first", wait_for(lambda: not player()["speed_open"], 2) and player() is not None)
 wake_controls()
@@ -385,7 +384,7 @@ def fits():
 wake_controls()
 tall = wait_for(bottom)
 d.key(20)  # t
-check("T fits the window to the video", wait_for(lambda: fits(), 3) and wait_for(lambda: (bottom() or tall) < tall - 100, 3),
+check("T fits the window to the video", wait_for(lambda: fits(), 3) and wait_for(lambda: (bottom() or tall) < tall - 80, 3),
       (fits(), tall, bottom()))
 w, h = fits()[-1].split(" -> ")[1].split(" ")[0].split("x")
 vw, vh = fits()[-1].split("video=")[1].split(" ")[0].split("x")
@@ -429,17 +428,18 @@ seen = len(fits())
 d.key(20)
 wait_for(lambda: len(fits()) == seen + 1, 3)
 fitted = sizes(fits()[-1])[1]
-drag_corner(fitted, 140, 250)
+drag_corner(fitted, 40, 194)
 d.key(20)
 check("dragged bigger after T, T fits that size", wait_for(lambda: len(fits()) == seen + 2, 3)
-      and sizes(fits()[-1]) == [(fitted[0] + 140, fitted[1] + 250), (1000, 563)], fits()[-1])
+      and sizes(fits()[-1]) == [(fitted[0] + 40, fitted[1] + 194), (1000, 563)], fits()[-1])
 
 
-def panel_width():
-    """The controls' panel: as wide as the window, less its margins."""
+def reach():
+    """Where the last of the window's own buttons ends: as far as the window goes, less its margin."""
     d.move(690, 420)
     d.move(700, 425)
-    return wait_for(lambda: find("player_panel"), 3)["w"]
+    h = wait_for(lambda: find("player_shut"), 3)
+    return h["x"] + h["w"]
 
 
 def press(*keys):
@@ -452,11 +452,11 @@ def press(*keys):
 
 
 for name, on, off in (("fullscreen", (33,), (33,)), ("maximized", (125, 103), (125, 108))):  # f; Super+Up, Super+Down
-    narrow = panel_width()
+    narrow = reach()
     press(*on)
-    big = panel_width()
+    big = reach()
     press(*off)
-    check(f"{name} and back", big == narrow + desk.SCREEN_W - 1000 and panel_width() == narrow, (narrow, big, panel_width()))
+    check(f"{name} and back", big == narrow + desk.SCREEN_W - 1000 and reach() == narrow, (narrow, big, reach()))
     before = len(backs())
     d.key(20)
     back = wait_for(lambda: backs()[before:], 3)
@@ -471,7 +471,7 @@ check("dragged back to the size it had", wait_for(lambda: bottom() == tall, 3), 
 d.key(57)
 wait_for(lambda: not player()["paused"], 2)
 d.key(20)
-check("fitted again", wait_for(lambda: (bottom() or tall) < tall - 100, 3))
+check("fitted again", wait_for(lambda: (bottom() or tall) < tall - 80, 3))
 
 # --- Back to the list keeps the place.
 d.key(57)
@@ -513,7 +513,7 @@ click("player_seek", at=0.97)
 check("at the end it goes back to the list by itself", wait_for(lambda: player() is None and find("paste"), 10))
 check("…moved to Watched", wait_for(lambda: video(SONG).get("watched"), 3))
 check("…from the start next time", video(SONG).get("position", 1) == 0, video(SONG).get("position"))
-check("…with an Undo", find("undo"))
+check("…with an Undo", wait_for(lambda: find("undo"), 2))
 desk.save_png(d.shot(), f"{OUT}/14-finished.png")
 check("Undo puts it back in To watch", click("undo") and wait_for(lambda: not video(SONG).get("watched"), 3))
 

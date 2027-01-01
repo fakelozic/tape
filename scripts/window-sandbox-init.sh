@@ -46,7 +46,7 @@ if [ -n "${TAPE_LAYOUT:-}" ]; then
   sleep 1
 fi
 if [ "$TAPE_COMPOSITOR" = kwin ]; then
-  # KWin's blur, for checking the frosted glass. Its screenshot service answers anyone here, and
+  # KWin's screenshot service answers anyone here, and
   # anyone may be its mouse and keyboard (tests/window/kwin_desk.py): this KWin is nobody's desktop.
   export KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1 KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
   kwin_wayland --virtual --socket tape-mutter --width "${TAPE_SCREEN%x*}" --height "${TAPE_SCREEN#*x}" \

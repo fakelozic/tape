@@ -14,7 +14,6 @@ const protocols = [_][]const u8{
     "fractional-scale-v1",
     "cursor-shape-v1",
     "xdg-activation-v1",
-    "ext-background-effect-v1",
 };
 
 pub fn build(b: *std.Build) void {

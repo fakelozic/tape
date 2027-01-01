@@ -19,7 +19,7 @@ import desk  # noqa: E402
 import world  # noqa: E402
 
 HITS = world.ROOT / "hits.jsonl"
-W, H = 860, 660
+W, H = 960, 640
 vid, at = sys.argv[1], float(sys.argv[2])
 decoders = sys.argv[3:] or ["auto-safe", "nvdec", "nvdec-copy", "vaapi", "vaapi-copy", "no"]
 path = next(str(f) for f in sorted(pathlib.Path("/media").rglob(f"*[[]{vid}].mkv")))

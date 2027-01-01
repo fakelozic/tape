@@ -17,9 +17,9 @@ import world  # noqa: E402
 
 OUT = "/out"
 HITS = world.ROOT / "hits.jsonl"
-W, H = 860, 660
+W, H = 960, 640
 OX, OY = (desk.SCREEN_W - W) // 2, (desk.SCREEN_H - H) // 2
-KEY_ESC, KEY_TAB, KEY_SPACE, KEY_HOME, KEY_END = 1, 15, 57, 102, 107
+KEY_ESC, KEY_TAB, KEY_SHIFT, KEY_SPACE, KEY_HOME, KEY_END = 1, 15, 42, 57, 102, 107
 results = []
 
 
@@ -98,9 +98,9 @@ time.sleep(2)
 
 # --- Hover and press show, and go.
 rest()
-gear, eye, speed = find("toggle_settings"), find("toggle_tab"), find("toggle_speed")
+gear, eye, get = find("toggle_settings"), find("go_watched"), next(h for h in hits() if h["action"] == "download" and h["y"] > 200)
 shot = d.shot()
-gear0, eye0, speed0 = light(gear, shot), light(eye, shot), light(speed, shot)
+gear0, eye0, get0 = light(gear, shot), light(eye, shot), light(get, shot)
 on(gear)
 hovered = light(gear)
 check("a button lights up under the pointer", hovered > gear0 + 5, (gear0, hovered))
@@ -115,7 +115,7 @@ check("dragged off, it is at rest again", abs(light(gear, shot) - gear0) < 3, (g
 check("…and the one it is dragged over doesn't light up", abs(light(eye, shot) - eye0) < 3, (eye0, light(eye, shot)))
 d.button(False)
 time.sleep(0.35)
-check("…letting go there does nothing", not find("group") and find("toggle_tab"))
+check("…letting go there does nothing", not find("group_none") and find("go_watched"))
 check("…and then that one lights up", light(eye) > eye0 + 5, (eye0, light(eye)))
 on(gear)
 d.button(True)
@@ -123,25 +123,27 @@ time.sleep(0.05)
 on(eye, 0.1)
 on(gear, 0.1)
 d.button(False)
-check("dragged off and back on, it counts", wait_for(lambda: find("group")))
+check("dragged off and back on, it counts", wait_for(lambda: find("group_none")))
 d.key(KEY_ESC)
-check("Escape closes the options", wait_for(lambda: not find("group")))
+check("Escape closes the options", wait_for(lambda: not find("group_none")))
 rest()
 shot = d.shot()
 check("away from it, all is at rest", abs(light(gear, shot) - gear0) < 2 and abs(light(eye, shot) - eye0) < 2)
 
-# --- The green one: lit, then darker while held; a click still counts once.
-on(speed)
-lit = light(speed)
-check("the green button lights up too", lit > speed0 + 2, (speed0, lit))
+# --- A round one: lit, then darker while held, and a click counts once.
+on(get)
+lit = light(get)
+check("a round button lights up too", lit > get0 + 5, (get0, lit))
 d.button(True)
 time.sleep(0.2)
-check("…and darkens while held", light(speed) < speed0 - 5, (speed0, light(speed)))
+check("…and is darker while held", light(get) < lit - 5, (lit, light(get)))
+rest(0.1)
 d.button(False)
-check("one click, one switch", wait_for(lambda: world.state().get("speed") == "half") and (time.sleep(0.4) or True)
-      and world.state().get("speed") == "half")
-d.click(*middle(speed))
-check("…and back", wait_for(lambda: world.state().get("speed") == "full"))
+d.click(*middle(find("view_grid")))
+check("one click, one switch", wait_for(lambda: world.state().get("view") == "grid") and (time.sleep(0.4) or True)
+      and world.state().get("view") == "grid")
+d.click(*middle(find("view_list")))
+check("…and back", wait_for(lambda: world.state().get("view") == "list"))
 
 # --- The list moves under a still pointer: what comes under it lights up.
 d.key(KEY_END)
@@ -156,7 +158,7 @@ other = next(h for h in hits() if h["action"] == "download" and 60 < h["y"] < H 
 shot = d.shot()
 check("a button that comes under a still pointer lights up", light(under, shot) > light(other, shot) + 5, (light(other, shot), light(under, shot)))
 
-# --- Tape's own keys: Tab is the Watched list, Space a page down; no button takes them.
+# --- Tape's own keys: Tab goes through the places, Space a page down; no button takes them.
 d.key(KEY_HOME)
 time.sleep(0.8)
 d.key(KEY_SPACE)
@@ -164,10 +166,21 @@ time.sleep(1)
 first = {h["id"] for h in hits() if h["action"] == "download"}
 check("Space goes a page down", ids[0] not in first and CLIP not in first, sorted(first)[:3])
 d.key(KEY_HOME)
+
+
+def names():
+    return {h["id"] for h in hits() if h["id"]}
+
+
 d.key(KEY_TAB)
-check("Tab shows Watched", wait_for(lambda: not any(h["id"] for h in hits())))
+check("Tab shows what is downloaded", wait_for(lambda: names() == {CLIP}), names())
 d.key(KEY_TAB)
-check("…and goes back", wait_for(lambda: any(h["id"] for h in hits())))
+check("…then what was watched", wait_for(lambda: not names()), names())
+d.key(KEY_SHIFT, True)
+d.key(KEY_TAB)
+d.key(KEY_TAB)
+d.key(KEY_SHIFT, False)
+check("…and Shift+Tab goes back", wait_for(lambda: len(names()) > 3), names())
 
 # --- Nothing moves, nothing is drawn.
 on(gear, 2)

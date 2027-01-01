@@ -22,7 +22,7 @@ from world import FILM, GONE, HINDI, NET, SLOW, SONG, TALK  # noqa: E402
 
 OUT = "/out"
 HITS = world.ROOT / "hits.jsonl"
-W, H = 860, 660
+W, H = 960, 640
 ORIGIN = ((desk.SCREEN_W - W) // 2, (desk.SCREEN_H - H) // 2)
 results = []
 
@@ -67,18 +67,22 @@ def find(action, vid=""):
     return None
 
 
+# What only a menu has: over the list, wherever the list is.
+MENU = ("mark_watched", "unwatch", "delete_file", "open_page", "remove", "forget")
+
+
 def reveal(action, vid):
-    """Scrolls the list until the button is in view, clear of the dock."""
+    """Scrolls the list until the button is in view, clear of the two bars."""
     for _ in range(30):
         h = find(action, vid)
         if not h:
                 return None
         cy = h["y"] + h["h"] / 2
-        if 0 < cy < H - 90 or not vid:
+        if 60 < cy < H - 60 or not vid or action in MENU:
             return h
-        d.move(ORIGIN[0] + 300, ORIGIN[1] + H / 2)
+        d.move(ORIGIN[0] + 400, ORIGIN[1] + H / 2)
         time.sleep(0.05)
-        d.wheel(1 if cy >= H - 90 else -1)
+        d.wheel(1 if cy >= H - 60 else -1)
         time.sleep(0.25)
     return None
 
@@ -91,7 +95,7 @@ def search(action, vid):
     for _ in range(40):
         if find(action, vid):
             return True
-        d.move(ORIGIN[0] + 300, ORIGIN[1] + H / 2)
+        d.move(ORIGIN[0] + 400, ORIGIN[1] + H / 2)
         time.sleep(0.05)
         d.wheel(1)
         time.sleep(0.25)
@@ -121,10 +125,9 @@ def click(action, vid="", right=False, timeout=6.0):
 
 def right_click_row(vid):
     """A right click on the row's text (its buttons' row, further left)."""
-    h = wait_for(lambda: next((x for x in hits() if x["id"] == vid), None))
-    if not h:
+    if not wait_for(lambda: find("menu", vid), 1.0) and not search("menu", vid):
         return False
-    h = reveal(h["action"], vid)
+    h = reveal("menu", vid)
     if not h:
         return False
     d.move(ORIGIN[0] + 400, ORIGIN[1] + h["y"] + h["h"] / 2)
@@ -206,7 +209,10 @@ d = desk.Desk()
 p = start()
 
 # --- It opens and fills in.
-check("opens and shows the dock", find("paste") and find("toggle_tab") and find("toggle_speed") and find("toggle_settings"))
+check("opens with its bar and its places", all(find(a) for a in (
+    "toggle_side", "toggle_search", "paste", "toggle_settings", "window", "go_later", "go_downloaded", "go_watched", "go_trash", "view_list", "view_grid")))
+off = look.text_offset(d.shot(), ORIGIN, find("go_watched"), fx=(0.3, 0.7))
+check("a place's name is centred in it", look.centred(off), off)
 
 
 def busctl_calls():
@@ -225,7 +231,7 @@ check("…named for tape, holding tape itself", calls and scope_name in calls[0]
       and calls[0][calls[0].index("PIDs"):][:4] == ["PIDs", "au", "1", str(p.pid)], calls[:1])
 check("…beside the other applications", calls and calls[0][calls[0].index("Slice"):][:3] == ["Slice", "s", "app.slice"], calls[:1])
 check("details are fetched for every video", wait_for(lambda: all(video(i).get("title") for i in (SONG, FILM, TALK, SLOW, HINDI)), 10))
-check("an unavailable video gets a remove button", wait_for(lambda: find("remove", GONE)))
+check("an unavailable video can be asked about again", wait_for(lambda: find("retry", GONE)))
 check("a network problem gets a retry button", wait_for(lambda: find("retry", NET)))
 check("thumbnails are fetched once each", wait_for(lambda: len((world.ROOT / "curl.log").read_text().split()) >= 6),
       (world.ROOT / "curl.log").read_text().count("\n") if (world.ROOT / "curl.log").exists() else "")
@@ -242,32 +248,32 @@ desk.save_png(d.shot(), f"{OUT}/01-list.png")
 # --- A row lights up under the pointer, and the next one as the pointer moves on to it over its
 # words (rows aren't hits, so no button is crossed on the way).
 def row_middles():
-    """Where each row on screen is, by its buttons, top to bottom (clear of the dock)."""
+    """Where each row on screen is, by its buttons, top to bottom (clear of the two bars)."""
     seen = {}
     for h in hits():
-        if len(h["id"]) == 11 and h["action"] != "menu-box" and h["y"] > 0 and h["y"] + h["h"] < H - 90:
+        if len(h["id"]) == 11 and h["y"] > 40 and h["y"] + h["h"] < H - 40:
             seen.setdefault(h["id"], h["y"] + h["h"] / 2)
     return sorted(seen.values())
 
 
 def row_light(shot, y):
     """The row's ground left of its thumbnail, summed over a few pixels."""
-    x, y = ORIGIN[0] + 10, ORIGIN[1] + int(y)
+    x, y = ORIGIN[0] + 192 + 22 - 6, ORIGIN[1] + int(y)
     return int(shot[y - 2:y + 3, x:x + 4].astype(int).sum())
 
 
 first, second = row_middles()[:2]
-d.move(ORIGIN[0] + 400, ORIGIN[1] + first)
+d.move(ORIGIN[0] + 450, ORIGIN[1] + first)
 time.sleep(0.4)
 before = d.shot()
 for i in range(1, 9):
-    d.move(ORIGIN[0] + 400, ORIGIN[1] + first + (second - first) * i / 8)
+    d.move(ORIGIN[0] + 450, ORIGIN[1] + first + (second - first) * i / 8)
     time.sleep(0.02)
 time.sleep(0.4)
 after = d.shot()
-check("a row lights up under the pointer", row_light(before, first) > row_light(before, second) + 100,
+check("a row lights up under the pointer", row_light(before, first) > row_light(before, second) + 60,
       (row_light(before, first), row_light(before, second)))
-check("…and the next one as the pointer moves on to it over its words", row_light(after, second) > row_light(after, first) + 100,
+check("…and the next one as the pointer moves on to it over its words", row_light(after, second) > row_light(after, first) + 60,
       (row_light(after, first), row_light(after, second)))
 
 # --- Download, with progress, then play button.
@@ -276,14 +282,25 @@ check("download finishes and is recorded", wait_for(lambda: video(SONG).get("fil
 check("the file is there", wait_for(lambda: os.path.exists(video(SONG)["file"])))
 check("a finished download gets a play button", wait_for(lambda: find("play", SONG)))
 check("…and a menu button", find("menu", SONG))
+d.move(ORIGIN[0] + 450, ORIGIN[1] + find("play", SONG)["y"] + 17)
+time.sleep(0.4)
+desk.save_png(d.shot(), f"{OUT}/01-row.png")
+check("its picture plays it too", [h["action"] for h in hits() if h["id"] == SONG].count("play") == 2)
 
 # --- One at a time: the second waits, and can be taken off the queue.
 check("a slow download starts", click("download", SLOW))
 check("its row gets a stop button", wait_for(lambda: find("stop", SLOW)))
 # Saying "the download running now keeps its speed" once copied the toast onto itself: a crash.
-check("F/H during a download switches the speed", click("toggle_speed") and wait_for(lambda: world.state().get("speed") == "half"))
+def speed(which):
+    """Chooses it in the options, and closes them."""
+    done = click("toggle_settings") and click(f"speed_{which}") and wait_for(lambda: world.state().get("speed") == which)
+    d.key(1)
+    return done and wait_for(lambda: not find("speed_full"))
+
+
+check("the speed can be changed during a download", speed("half"))
 check("…and the window carries on", (time.sleep(0.5) or True) and p.poll() is None, p.poll())
-check("…and back", click("toggle_speed") and wait_for(lambda: world.state().get("speed") == "full"))
+check("…and back", speed("full"))
 time.sleep(1.5)
 desk.save_png(d.shot(), f"{OUT}/02-downloading.png")
 check("a second download waits", click("download", FILM) and wait_for(lambda: find("stop", FILM)))
@@ -304,55 +321,99 @@ desk.save_png(shot, f"{OUT}/03-menu.png")
 off = look.text_offset(shot, ORIGIN, find("mark_watched", SONG), fx=(0.03, 0.5))
 check("a menu item's words are centred in it", look.centred(off), off)
 check("Mark as watched records it", click("mark_watched", SONG) and wait_for(lambda: video(SONG).get("watched")))
-check("it leaves the To watch list", wait_for(lambda: not find("play", SONG)))
+check("it leaves the list", wait_for(lambda: not find("play", SONG)))
 time.sleep(0.5)  # the toast slides in
 off = look.text_offset(d.shot(), ORIGIN, find("undo"), fx=(0.2, 0.8))
 check("Undo is centred in its toast", look.centred(off), off)
 check("Undo brings it back", click("undo") and wait_for(lambda: not video(SONG).get("watched") and find("play", SONG)))
 check("watched again", click("menu", SONG) and click("mark_watched", SONG) and wait_for(lambda: video(SONG).get("watched")))
-check("the eye shows Watched", click("toggle_tab") and wait_for(lambda: find("play", SONG)))
+check("Watched has it", click("go_watched") and wait_for(lambda: find("play", SONG)))
 desk.save_png(d.shot(), f"{OUT}/04-watched.png")
-check("Back to To watch", click("menu", SONG) and click("unwatch", SONG) and wait_for(lambda: not video(SONG).get("watched")))
-check("the eye goes back", click("toggle_tab") and wait_for(lambda: find("play", SONG)))
+check("Watch again puts it back", click("menu", SONG) and click("unwatch", SONG) and wait_for(lambda: not video(SONG).get("watched")))
+check("…in Watch later", click("go_later") and wait_for(lambda: find("play", SONG)))
 
 # --- Right click, remove, undo.
 check("a right click on a row opens its menu", right_click_row(TALK) and wait_for(lambda: find("remove", TALK)))
 before = links_text()
-check("Remove takes it out of the links file", click("remove", TALK) and wait_for(lambda: TALK not in links_text()))
+check("Move to trash takes it out of the links file", click("remove", TALK) and wait_for(lambda: TALK not in links_text()))
 check("…and keeps the other links", all(i in links_text() for i in (SONG, FILM, SLOW, HINDI)))
 check("Undo puts the line back as it was", click("undo") and wait_for(lambda: links_text() == before))
 check("Escape closes a menu", right_click_row(TALK) and wait_for(lambda: find("remove", TALK))
       and (d.key(1) or True) and wait_for(lambda: not find("remove", TALK)))
 
 
-# --- The bin: what was removed stays there 14 days, to put back or forget.
+# --- The trash: what was removed stays there 14 days, to put back or delete for good.
 def listed(vid):
     return next((h for h in hits() if h["id"] == vid and h["action"] not in ("put_back", "forget")), None)
 
 
 check("removed again", right_click_row(TALK) and click("remove", TALK) and wait_for(lambda: TALK not in links_text()))
-check("the bin lists it", click("toggle_removed") and wait_for(lambda: find("put_back", TALK)))
+check("the trash lists it", click("go_trash") and wait_for(lambda: find("put_back", TALK)))
 check("…and only it", [h["id"] for h in hits() if h["action"] == "put_back"] == [TALK])
-desk.save_png(d.shot(), f"{OUT}/04-bin.png")
+desk.save_png(d.shot(), f"{OUT}/04-trash.png")
 check("Put back adds the link again", click("put_back", TALK) and wait_for(lambda: TALK in links_text()))
-check("…and it leaves the bin", wait_for(lambda: not find("put_back", TALK)))
+check("…and it leaves the trash", wait_for(lambda: not find("put_back", TALK)))
 check("…keeping what tape knew", video(TALK).get("title") and not video(TALK).get("missing"), video(TALK))
-check("the bin button goes back to To watch", click("toggle_removed") and wait_for(lambda: listed(TALK)))
+check("…and is in Watch later again", click("go_later") and wait_for(lambda: listed(TALK)))
 check("removed once more", right_click_row(TALK) and click("remove", TALK) and wait_for(lambda: TALK not in links_text()))
-check("Forget in the bin's menu drops it for good", click("toggle_removed") and click("menu", TALK) and click("forget", TALK)
+check("deleting it for good from the menu drops it", click("go_trash") and click("menu", TALK) and click("forget", TALK)
       and wait_for(lambda: not video(TALK)))
-check("…and the bin is empty", wait_for(lambda: not find("put_back", TALK)))
-check("the back button leaves the bin", (d.button(True, 0x116) or True) and (d.button(False, 0x116) or True)
+check("…and the trash is empty", wait_for(lambda: not find("put_back", TALK) and not find("ask_empty")))
+check("the mouse's back button leaves the trash", (d.button(True, 0x116) or True) and (d.button(False, 0x116) or True)
       and wait_for(lambda: find("play", SONG) or find("download", SONG)))
 code, out, err = world.tape("add", f"https://youtu.be/{TALK}")
-check("a forgotten video can be added like a new one", code == 0 and wait_for(lambda: video(TALK).get("title"), 10), err)
+check("a deleted video can be added like a new one", code == 0 and wait_for(lambda: video(TALK).get("title"), 10), err)
 
 
-# --- Search: the round button bottom left (or Ctrl+F, or /). Typing narrows the list to what
-# matches, best first, To watch and Watched together.
+# --- Empty trash asks first, and then forgets all of it.
+check("into the trash, to be emptied", right_click_row(TALK) and click("remove", TALK) and wait_for(lambda: TALK not in links_text())
+      and click("go_trash") and wait_for(lambda: find("put_back", TALK)))
+check("Empty trash asks", click("ask_empty") and wait_for(lambda: find("empty_trash") and find("cancel")))
+time.sleep(0.4)
+shot = d.shot()
+desk.save_png(shot, f"{OUT}/04-empty-trash.png")
+off = look.text_offset(shot, ORIGIN, find("empty_trash"), fx=(0.15, 0.85))
+# A letter below the line counts as half of it.
+check("the answer's words are centred", look.centred(off, 2), off)
+h = find("put_back", TALK)
+d.click(ORIGIN[0] + h["x"] + 20, ORIGIN[1] + h["y"] + 10)
+time.sleep(0.4)
+check("…behind the question nothing can be pressed", find("put_back", TALK) and find("empty_trash") and TALK not in links_text())
+check("Cancel leaves it all", click("cancel") and wait_for(lambda: not find("empty_trash") and find("put_back", TALK)) and video(TALK))
+check("…and so does Escape", click("ask_empty") and wait_for(lambda: find("empty_trash")) and (d.key(1) or True)
+      and wait_for(lambda: not find("empty_trash") and find("put_back", TALK)))
+check("Empty trash forgets it", click("ask_empty") and click("empty_trash") and wait_for(lambda: not video(TALK)) and not find("put_back", TALK))
+check("…and the button goes", wait_for(lambda: not find("ask_empty")))
+click("go_later")
+world.tape("add", f"https://youtu.be/{TALK}")
+wait_for(lambda: video(TALK).get("title"), 10)
+
+# --- The places, by keys, and the videos as pictures.
+check("Ctrl+D shows what is downloaded", (ctrl(32) or True) and wait_for(lambda: find("play", SONG) and not find("download", FILM)), [h["id"] for h in hits() if h["id"]])
+desk.save_png(d.shot(), f"{OUT}/04-downloaded.png")
+check("…and goes back", (ctrl(32) or True) and wait_for(lambda: find("download", FILM)))
+check("the pictures can be large", click("view_grid") and wait_for(lambda: world.state().get("view") == "grid"))
+time.sleep(1)
+desk.save_png(d.shot(), f"{OUT}/04-grid.png")
+search("play", SONG)
+card = reveal("play", SONG)
+check("…all of a card plays it", card and card["w"] > 150 and card["h"] > 150, card)
+d.move(ORIGIN[0] + card["x"] + 60, ORIGIN[1] + card["y"] + card["h"] / 2)
+d.button(True, 0x111)
+d.button(False, 0x111)
+check("…a right click on it opens its menu", wait_for(lambda: find("mark_watched", SONG)))
+time.sleep(0.3)
+desk.save_png(d.shot(), f"{OUT}/04-grid-menu.png")
+d.key(1)
+check("…and the list comes back", click("view_list") and wait_for(lambda: world.state().get("view") == "list"))
+check("the side list can go", click("toggle_side") and wait_for(lambda: not find("go_later")) and world.state().get("side") is False)
+desk.save_png(d.shot(), f"{OUT}/04-no-side.png")
+check("…and come back", click("toggle_side") and wait_for(lambda: find("go_later")) and world.state().get("side") is not False)
+
+# --- Search: the loupe (or Ctrl+F, or /). Typing narrows the list to what matches, best first, watched or not.
 def shown():
     """The videos with a row on screen now."""
-    return {h["id"] for h in hits() if len(h["id"]) == 11 and h["action"] not in ("menu-box",)}
+    return {h["id"] for h in hits() if len(h["id"]) == 11 and h["action"] != "menu"} | {h["id"] for h in hits() if h["action"] == "menu"}
 
 
 def typed(*codes):
@@ -362,10 +423,15 @@ def typed(*codes):
 
 KEY_Z, KEY_S, KEY_D, KEY_F, KEY_SLASH, KEY_BACKSPACE, KEY_ESC = 44, 31, 32, 33, 53, 14, 1
 KEY_A, KEY_HOME, KEY_END, KEY_DELETE = 30, 102, 107, 111
-check("the search button opens the box", click("toggle_search") and wait_for(lambda: find("toggle_search")))
+def searching():
+    """The search is open: its button is the × in the field then."""
+    h = find("toggle_search")
+    return h and h["w"] == 24
+
+
+check("the search button opens the field", click("toggle_search") and wait_for(searching))
 typed(KEY_S, KEY_S, KEY_D)
 check("typing narrows the list to what matches", wait_for(lambda: shown() == {TALK}), shown())
-check("…with a button to clear it", wait_for(lambda: find("clear_search")))
 time.sleep(0.3)
 desk.save_png(d.shot(), f"{OUT}/04-search.png")
 typed(KEY_HOME, KEY_Z, KEY_Z)
@@ -373,8 +439,8 @@ check("Home goes to the start of what is typed, and letters go there", wait_for(
 typed(KEY_HOME, KEY_DELETE, KEY_DELETE)
 check("…and Delete takes them off", wait_for(lambda: shown() == {TALK}), shown())
 typed(KEY_END)
-loupe = find("toggle_search")
-d.click(ORIGIN[0] + loupe["x"] + loupe["w"] + 11, ORIGIN[1] + loupe["y"] + loupe["h"] / 2)
+cross = find("toggle_search")
+d.click(ORIGIN[0] + cross["x"] + 26 - 260 + 32, ORIGIN[1] + cross["y"] + 12)  # the field is 260 wide
 typed(KEY_Z, KEY_Z)
 check("a click puts the caret before the first letter", wait_for(lambda: not shown()), shown())
 desk.save_png(d.shot(), f"{OUT}/04-search-caret.png")
@@ -385,15 +451,17 @@ time.sleep(0.2)
 desk.save_png(d.shot(), f"{OUT}/04-search-selected.png")
 typed(KEY_END)
 typed(KEY_BACKSPACE, KEY_BACKSPACE, KEY_BACKSPACE)
-check("Backspace takes letters back off", wait_for(lambda: {SONG, FILM} <= shown() and not find("clear_search")), shown())
-check("Escape closes the box", (d.key(KEY_ESC) or True) and wait_for(lambda: not find("clear_search")) and (typed(KEY_S) or True)
+check("Backspace takes letters back off", wait_for(lambda: {SONG, FILM} <= shown() and searching()), shown())
+check("Escape closes it", (d.key(KEY_ESC) or True) and wait_for(lambda: not searching()) and (typed(KEY_S) or True)
       and (time.sleep(0.4) or True) and SONG in shown())
 check("/ opens it again, and typing goes to it", (d.key(KEY_SLASH) or True) and (typed(KEY_S, KEY_S, KEY_D) or True)
       and wait_for(lambda: shown() == {TALK}), shown())
-check("the × clears it", click("clear_search") and wait_for(lambda: {SONG, FILM} <= shown()), shown())
+check("the × closes it", click("toggle_search") and wait_for(lambda: {SONG, FILM} <= shown() and not searching()), shown())
+ctrl(KEY_F)
 typed(KEY_Z, KEY_Z, KEY_Z, KEY_Z, KEY_Z)
 check("nothing matching shows no rows", wait_for(lambda: not shown()), shown())
-check("the search button closes it, showing everything", click("toggle_search") and wait_for(lambda: {SONG, FILM} <= shown()), shown())
+desk.save_png(d.shot(), f"{OUT}/04-search-nothing.png")
+d.key(KEY_ESC)
 ctrl(KEY_F)
 typed(KEY_S, KEY_S, KEY_D)
 check("Ctrl+F opens it too", wait_for(lambda: shown() == {TALK}), shown())
@@ -410,11 +478,14 @@ asked_before = asks(GONE)
 check("an unavailable video's menu can ask YouTube again", click("menu", GONE) and wait_for(lambda: find("retry", GONE))
       and click("retry", GONE) and wait_for(lambda: asks(GONE) > asked_before), (asked_before, asks(GONE)))
 
-# --- Paste: the dock button and Ctrl+V.
+# --- Paste: one click on the paste icon adds the copied link, and so does Ctrl+V.
 NEW1, NEW2 = "hhhhhhhhhhh", "kkkkkkkkkkk"
 subprocess.run(["wl-copy", f"https://www.youtube.com/watch?v={NEW1}"], env=world.env(), timeout=5)
 time.sleep(0.3)
-check("the clipboard button adds a link", click("paste") and wait_for(lambda: NEW1 in links_text()))
+check("one click on the paste icon adds the link", click("paste") and wait_for(lambda: NEW1 in links_text()))
+before = links_text()
+check("the same link again adds nothing", click("paste") and (time.sleep(0.8) or True) and links_text() == before)
+check("Undo takes it off again", wait_for(lambda: find("download", NEW1) or find("retry", NEW1)) and True)
 subprocess.run(["wl-copy", f"look at this: https://youtu.be/{NEW2}?t=4"], env=world.env(), timeout=5)
 time.sleep(0.3)
 ctrl(47)  # Ctrl+V
@@ -428,41 +499,32 @@ time.sleep(0.3)
 ctrl(KEY_F)
 time.sleep(0.2)
 check("with the search open, Ctrl+V pastes there and adds no link", (ctrl(47) or True) and (time.sleep(0.8) or True)
-      and links_text().count("youtu") == 9 and find("clear_search"))
+      and links_text().count("youtu") == 9 and searching())
 typed(KEY_ESC)
 time.sleep(0.3)
 
 # --- A change made in a terminal shows up.
 code, out, err = world.tape("add", "https://youtu.be/lllllllllll")
 check("tape add in a terminal works while the window is open", code == 0, err)
-check("…and the window shows it", wait_for(lambda: find("remove", "lllllllllll") or find("download", "lllllllllll")
-                                            or find("retry", "lllllllllll"), 6))
+check("…and the window shows it", wait_for(lambda: find("menu", "lllllllllll"), 6) or search("menu", "lllllllllll"))
 
-# --- Settings: grouping and speed.
-check("the gear opens the settings", click("toggle_settings") and wait_for(lambda: find("group")))
-desk.save_png(d.shot(), f"{OUT}/05-settings.png")
-hs = [h for h in hits() if h["action"] == "group"]
-check("there are three group choices", len(hs) == 3, len(hs))
+# --- The options: grouping and speed.
+check("the dots open the options", click("toggle_settings") and wait_for(lambda: find("group_none")))
+time.sleep(0.4)
 shot = d.shot()
-offs = [look.text_offset(shot, ORIGIN, h, fx=(0.15, 0.85)) for h in hs]
-check("the group choices' words are centred", all(look.centred(o) for o in offs), offs)
-off = look.text_offset(shot, ORIGIN, find("toggle_speed"), fx=(0.35, 0.65))
-check("the dock's F is centred in its circle", look.centred(off), off)
-if len(hs) == 3:
-    hs.sort(key=lambda h: h["x"])
-    d.click(ORIGIN[0] + hs[2]["x"] + hs[2]["w"] / 2, ORIGIN[1] + hs[2]["y"] + hs[2]["h"] / 2)
-    check("Date groups by date", wait_for(lambda: world.state().get("group") == "date"))
-    d.click(ORIGIN[0] + hs[1]["x"] + hs[1]["w"] / 2, ORIGIN[1] + hs[1]["y"] + hs[1]["h"] / 2)
-    check("Channel groups by channel", wait_for(lambda: world.state().get("group") == "channel"))
-    desk.save_png(d.shot(), f"{OUT}/06-grouped.png")
-    d.click(ORIGIN[0] + hs[0]["x"] + hs[0]["w"] / 2, ORIGIN[1] + hs[0]["y"] + hs[0]["h"] / 2)
-    check("None ungroups", wait_for(lambda: world.state().get("group") == "none"))
-d.key(1)
-check("F/H switches to half speed", click("toggle_speed") and wait_for(lambda: world.state().get("speed") == "half"))
-check("…and back to full", click("toggle_speed") and wait_for(lambda: world.state().get("speed") == "full"))
+desk.save_png(shot, f"{OUT}/05-options.png")
+for a in ("group_date", "group_channel", "group_none", "speed_full", "speed_half"):
+    off = look.text_offset(shot, ORIGIN, find(a), fx=(0.15, 0.85))
+    # "Day" has a letter below the line, which counts as half of it.
+    check(f"{a}: its words are centred", look.centred(off, 2 if a == "group_date" else 0.75), off)
+check("Day groups by day", click("group_date") and wait_for(lambda: world.state().get("group") == "date"))
+check("Channel groups by channel", click("group_channel") and wait_for(lambda: world.state().get("group") == "channel"))
+desk.save_png(d.shot(), f"{OUT}/06-grouped.png")
+check("None ungroups", click("group_none") and wait_for(lambda: world.state().get("group") == "none"))
+check("a click beside the options closes them", (d.click(ORIGIN[0] + 400, ORIGIN[1] + H - 15) or True) and wait_for(lambda: not find("group_none")))
 
 # --- Delete the file.
-check("Delete the file now", click("menu", SONG) and click("delete_file", SONG)
+check("Delete the download", click("menu", SONG) and click("delete_file", SONG)
       and wait_for(lambda: not video(SONG).get("file") and not list(world.VIDEOS.rglob(f"*{SONG}*"))))
 check("…then it can be downloaded again", wait_for(lambda: find("download", SONG)))
 

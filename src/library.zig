@@ -100,6 +100,9 @@ fn saneTime(t: ?i64) ?i64 {
 /// everything else.
 pub const Speed = enum { full, half };
 
+/// How the window shows the videos: as rows, or as cards with large pictures.
+pub const View = enum { list, grid };
+
 /// Half speed before tape has measured the connection: 3 MB/s (24 Mbps).
 pub const half_guess: u64 = 3_000_000;
 
@@ -111,6 +114,9 @@ const File = struct {
     group: order.Group = .none,
     /// The player's volume, 0 to 100, as last left.
     volume: f64 = 100,
+    /// The window: how it shows the videos, and whether the list of places shows.
+    view: View = .list,
+    side: bool = true,
     videos: []Video = &.{},
 };
 
@@ -122,6 +128,8 @@ pub const Library = struct {
     line_speed: ?u64 = null,
     group: order.Group = .none,
     volume: f64 = 100,
+    view: View = .list,
+    side: bool = true,
     videos: std.ArrayList(Video) = .empty,
     /// Set when the file on disk was damaged and put aside; the words say where.
     reset: ?[]const u8 = null,
@@ -161,7 +169,7 @@ pub const Library = struct {
 
     /// The file's bytes, made in `a` (a scratch arena, for bytes only compared or written).
     pub fn encodeIn(self: *const Library, a: std.mem.Allocator) ![]u8 {
-        const file: File = .{ .speed = self.speed, .line_speed = self.line_speed, .group = self.group, .volume = self.volume, .videos = self.videos.items };
+        const file: File = .{ .speed = self.speed, .line_speed = self.line_speed, .group = self.group, .volume = self.volume, .view = self.view, .side = self.side, .videos = self.videos.items };
         var out = try std.json.Stringify.valueAlloc(a, file, .{ .whitespace = .indent_1, .emit_null_optional_fields = false });
         out = try a.realloc(out, out.len + 1);
         out[out.len - 1] = '\n';
@@ -174,7 +182,7 @@ pub const Library = struct {
             .allocate = .alloc_always,
         });
         if (file.tape != version) return error.Version;
-        var lib: Library = .{ .arena = arena, .speed = file.speed, .line_speed = file.line_speed, .group = file.group };
+        var lib: Library = .{ .arena = arena, .speed = file.speed, .line_speed = file.line_speed, .group = file.group, .view = file.view, .side = file.side };
         lib.setVolume(file.volume);
         var seen: std.AutoHashMapUnmanaged(youtube.Id, void) = .empty;
         try seen.ensureTotalCapacity(arena, @intCast(file.videos.len));
@@ -604,6 +612,18 @@ test "the player's volume is kept, within 0 to 100" {
     try testing.expectEqual(@as(f64, 0), below.volume);
     lib.setVolume(std.math.nan(f64));
     try testing.expectEqual(@as(f64, 100), lib.volume);
+}
+
+test "how the window shows the videos is kept" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const lib: Library = .{ .arena = arena.allocator(), .view = .grid, .side = false };
+    const back = try Library.decode(arena.allocator(), try lib.encode());
+    try testing.expectEqual(View.grid, back.view);
+    try testing.expect(!back.side);
+    const old = try Library.decode(arena.allocator(), "{\"tape\":1,\"videos\":[]}");
+    try testing.expectEqual(View.list, old.view);
+    try testing.expect(old.side);
 }
 
 test "details are asked again for network failures at once, other problems after a day" {

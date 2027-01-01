@@ -11,7 +11,8 @@
 const std = @import("std");
 const zui = @import("zui");
 const gfx = @import("gfx.zig");
-const theme = @import("ui.zig").theme;
+const palette = @import("palette.zig");
+const Palette = palette.Palette;
 
 const feel = zui.ui.feel;
 const button = zui.ui.button;
@@ -19,7 +20,7 @@ const button = zui.ui.button;
 pub const Holds = feel.Holds;
 pub const Reaction = feel.Reaction;
 pub const Shown = feel.Shown;
-/// A button's fill at rest, hovered and held, its words or icon, and its edge.
+/// A button's fill at rest, hovered and held, and its words or icon.
 pub const Colors = zui.ui.theme.ButtonColors;
 
 /// zui's own times: hover in 90 ms and out 160 ms, release 140 ms.
@@ -31,77 +32,74 @@ const sink: f32 = 0.06;
 // ---------------------------------------------------------------------------------------------
 // Colours.
 
-const text = toZui(theme.text);
-const dim = toZui(theme.dim);
-const accent = toZui(theme.accent);
-const ink = toZui(theme.ink);
-const line = toZui(theme.line);
-const accent_hot = toZui(theme.accent_hot);
-const accent_held = accent.mix(ink, 0.14);
+const Color = gfx.Color;
 const none: zui.draw.Color = .transparent;
 
-pub const colors = struct {
-    /// The round buttons of the rows and the dock.
-    pub const normal: Colors = .{ .fill = white(0.06), .hover = white(0.12), .pressed = white(0.18), .text = text, .border = line };
-    /// The one to press: Play, the tab that shows, full speed.
-    pub const primary: Colors = .{ .fill = accent, .hover = accent_hot, .pressed = accent_held, .text = ink };
-    /// ⋯: its circle only on hover.
-    pub const plain: Colors = .{ .fill = none, .hover = white(0.08), .pressed = white(0.14), .text = text };
-    /// Half speed: the accent, outlined.
-    pub const half: Colors = .{ .fill = tint(0.16), .hover = tint(0.22), .pressed = tint(0.30), .text = accent, .border = tint(0.45) };
-    /// The gear while its options are open.
-    pub const open: Colors = .{ .fill = white(0.12), .hover = white(0.16), .pressed = white(0.22), .text = text };
-    /// × in the search box.
-    pub const clear: Colors = .{ .fill = white(0.05), .hover = white(0.13), .pressed = white(0.19), .text = dim };
-    /// A line of the row menu.
-    pub const menu: Colors = .{ .fill = none, .hover = accent, .pressed = accent_held, .text = text };
-    /// A line of the options that does something.
-    pub const setting: Colors = .{ .fill = none, .hover = white(0.05), .pressed = white(0.09), .text = text };
-    /// One that only shows something.
-    pub const still: Colors = .{ .fill = none, .hover = white(0.05), .pressed = white(0.05), .text = text };
-    /// None · Channel · Date: the ones not chosen.
-    pub const segment: Colors = .{ .fill = none, .hover = white(0.06), .pressed = white(0.12), .text = dim };
-    /// A row of the list: lit under the pointer, not a button.
-    pub const row: Colors = .{ .fill = none, .hover = white(0.045), .pressed = white(0.045), .text = text };
-    /// The player's buttons, on glass over the video.
-    pub const player: Colors = .{ .fill = none, .hover = white(0.10), .pressed = white(0.16), .text = text };
-    /// The player's speed while its slider is open.
-    pub const player_open: Colors = .{ .fill = white(0.10), .hover = white(0.14), .pressed = white(0.20), .text = text };
+/// The colours of every kind of button in the list, made from the palette.
+pub const Sets = struct {
+    /// A sign in a bar: nothing behind it until the pointer comes.
+    plain: Colors,
+    /// The same while what it opens is open, and the way of showing that is chosen.
+    open: Colors,
+    /// A button with words, or a round one.
+    button: Colors,
+    /// Play: the one to press.
+    play: Colors,
+    /// A place in the list at the left, a line of a menu, a video's row.
+    row: Colors,
+    /// The place that shows.
+    chosen: Colors,
+    /// One of a few choices beside each other: the others, and the chosen one.
+    segment: Colors,
+    picked: Colors,
+    /// Undo in a message.
+    link: Colors,
+    /// Deleting for good.
+    danger: Colors,
+
+    pub fn of(p: *const Palette) Sets {
+        const fade = p.fade.toZui();
+        const btn = p.btn.toZui();
+        const on = p.on.toZui();
+        const ink = p.ink.toZui();
+        const hot = p.hot.toZui();
+        const sel = p.sel.toZui();
+        return .{
+            .plain = .{ .fill = none, .hover = fade, .pressed = btn, .text = p.txt.toZui() },
+            .open = .{ .fill = btn, .hover = btn, .pressed = on, .text = ink },
+            .button = .{ .fill = btn, .hover = on, .pressed = btn, .text = ink },
+            .play = .{ .fill = sel, .hover = hot, .pressed = hot.mix(ink, 0.14), .text = hot },
+            .row = .{ .fill = none, .hover = fade, .pressed = fade, .text = p.txt.toZui() },
+            .chosen = .{ .fill = sel, .hover = sel, .pressed = sel, .text = ink },
+            .segment = .{ .fill = none, .hover = fade, .pressed = btn, .text = p.sub.toZui() },
+            .picked = .{ .fill = on, .hover = on, .pressed = on, .text = ink },
+            .link = .{ .fill = none, .hover = fade, .pressed = btn, .text = hot },
+            .danger = .{ .fill = palette.danger.toZui(), .hover = palette.danger.mix(.white(1), 0.12).toZui(), .pressed = palette.danger.mix(.hex(0), 0.12).toZui(), .text = palette.danger_ink.toZui() },
+        };
+    }
 };
 
 fn white(a: f32) zui.draw.Color {
-    return .{ .r = 1, .g = 1, .b = 1, .a = a };
+    return Color.white(a).toZui();
 }
 
-fn tint(a: f32) zui.draw.Color {
-    return accent.withAlpha(a);
-}
-
-fn toZui(c: gfx.Color) zui.draw.Color {
-    return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
-}
+/// The player's buttons, on glass over the film.
+pub const player: Colors = .{ .fill = none, .hover = white(0.10), .pressed = white(0.16), .text = palette.film.text.toZui() };
+/// One of them while what it opens is open.
+pub const player_open: Colors = .{ .fill = white(0.15), .hover = white(0.18), .pressed = white(0.22), .text = palette.film.text.toZui() };
 
 /// What to draw: zui's `Look` in the painter's colours.
 pub const Look = struct {
     fill: gfx.Color,
     text: gfx.Color,
-    border: gfx.Color,
     /// Its size: 1, and a little less while held.
     scale: f32,
-
-    pub fn bordered(l: Look) bool {
-        return l.border.a > 0;
-    }
 };
 
 /// How a button of these colours looks, as far hovered and pressed as `shown` says.
 pub fn look(c: Colors, shown: Shown) Look {
     const l = button.shade(c, shown);
-    return .{ .fill = fromZui(l.fill), .text = fromZui(l.text), .border = fromZui(l.border), .scale = 1 - sink * shown.press };
-}
-
-fn fromZui(c: zui.draw.Color) gfx.Color {
-    return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
+    return .{ .fill = .from(l.fill), .text = .from(l.text), .scale = 1 - sink * shown.press };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -205,12 +203,12 @@ test "a held button sinks at once and comes back over zui's release" {
     defer c.deinit();
     const down = step(&c, .{ .hot = 1, .active = 1 }, 1000 * ms)[0];
     try t.expectEqual(@as(f32, 1), down.press);
-    try t.expectApproxEqAbs(@as(f32, 0.94), look(colors.normal, down).scale, 0.0001);
+    try t.expectApproxEqAbs(@as(f32, 0.94), look(player, down).scale, 0.0001);
     _ = step(&c, .{ .hot = 1 }, 1100 * ms);
-    const going = look(colors.normal, step(&c, .{ .hot = 1 }, 1100 * ms + timing.release / 2)[0]).scale;
+    const going = look(player, step(&c, .{ .hot = 1 }, 1100 * ms + timing.release / 2)[0]).scale;
     try t.expect(going > 0.94 and going < 1);
     const up = step(&c, .{ .hot = 1 }, 1100 * ms + timing.release)[0];
-    try t.expectEqual(@as(f32, 1), look(colors.normal, up).scale);
+    try t.expectEqual(@as(f32, 1), look(player, up).scale);
     try t.expect(!c.moving);
 }
 
@@ -236,17 +234,21 @@ test "without memory a button still shows its state" {
     try t.expect(!c.moving);
 }
 
-test "every button's words and icon stay legible in each state (3:1, WCAG 1.4.11)" {
-    // Over the window's glass and the dock, as solid as without blur.
+test "every button's words and sign stay legible in each state (3:1, WCAG 1.4.11)" {
     const over = zui.ui.theme.over;
-    const grounds = [_]zui.draw.Color{ .hex(0x17191a), .hex(0x202223), .hex(0x1e2021) };
-    for ([_]Colors{ colors.normal, colors.primary, colors.plain, colors.half, colors.open, colors.clear, colors.setting, colors.segment, colors.player }) |c| {
-        for (grounds) |ground| for ([_]zui.draw.Color{ c.fill, c.hover, c.pressed }) |fill| {
-            try std.testing.expect(zui.ui.theme.contrast(c.text, over(fill, ground)) >= 3);
+    const contrast = zui.ui.theme.contrast;
+    for ([_]bool{ true, false }) |dark| for ([_]zui.dbus.look.Look{ .{ .dark = dark }, zui.dbus.look.sample(dark) }) |desk| {
+        const p: Palette = .of(desk);
+        const sets: Sets = .of(&p);
+        for ([_]Color{ p.bg, p.rail, p.pop }) |ground| inline for (@typeInfo(Sets).@"struct".field_names) |name| {
+            const c: Colors = @field(sets, name);
+            // Play turns over: what is on it takes the other colour as the fill comes in (`ui.zig`).
+            const lit = if (comptime std.mem.eql(u8, name, "play")) p.hot_ink.toZui() else c.text;
+            try std.testing.expect(contrast(c.text, over(c.fill, ground.toZui())) >= 3);
+            for ([_]zui.draw.Color{ c.hover, c.pressed }) |fill| try std.testing.expect(contrast(lit, over(fill, ground.toZui())) >= 3);
         };
-    }
-    // The menu's words turn to ink as the accent comes in.
-    for ([_]zui.draw.Color{ colors.menu.hover, colors.menu.pressed }) |fill| {
-        try std.testing.expect(zui.ui.theme.contrast(ink, fill) >= 4.5);
-    }
+    };
+    for ([_]Colors{ player, player_open }) |c| for ([_]zui.draw.Color{ c.fill, c.hover, c.pressed }) |fill| {
+        try std.testing.expect(contrast(c.text, over(fill, .hex(0x15191b))) >= 4.5);
+    };
 }
