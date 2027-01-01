@@ -3,6 +3,30 @@
 **This repo is one app:** a video player. It uses [zui](https://github.com/fakelozic/zui) and runs on any Linux desktop with Wayland. It isn't
 a part of RyOS, on purpose.
 
+## How we work
+
+These hold for every change in every one of these repos, without anyone having to say them again. Who can't keep one says so, and why.
+
+1. **Find the cause.** With a fault, or something slow: write down the way it goes, step by step, measure each step, and find the one that
+   differs from when it goes well. Say the cause in one sentence that explains everything seen. Only then change something. What only hides a fault
+   doesn't mend it. Mend it in the layer where it starts, so everything above gets it too.
+2. **Think from the ground up.** Begin with what has to happen and what today's computers can do. "It is usually done so", "GTK does it" and
+   what an AI remembers are no reasons. Read today's documentation, then try it. Today's computer has many cores, a screen with 120 pictures a second
+   or more, and memory that is slow beside its processor.
+3. **Carry nothing old.** The oldest Linux is 7.0. The PCs we build for have a 10th generation Intel processor (2020) or newer; the oldest that has to work is
+   the 8th (2017), or AMD's of that age. Nothing is written, kept or made slower for what is older. When a decision changes, what was there because of the
+   old one goes in the same change. Nothing in the code is sacred: rewriting and deleting are allowed. Only a person's own files and settings are never lost.
+4. **Take away before you add.** Ask first what can go. One way to do a thing, one place where it is decided, one check where something comes in.
+   Each part has one job, and is connected where it should be and nowhere else.
+5. **Test it before you say it works.** A test for a fault fails without the change. Test the parts joined together, in a real window in the sandbox, and not
+   only that a function given x returns y. Test the bad cases too: too much, too little, broken, slow, gone in the middle.
+6. **Numbers decide, not opinions.** Write down what has to get better, and what must not get worse, before you measure. Before and after take turns in
+   the same run, on a computer in use. Look at speed, memory and processor time: faster but heavier isn't finished. Tell the usual value, the one that
+   95 of 100 stay under, and the worst, with the unit and whether lower or higher is better. What didn't get better comes out again.
+7. **Say what is true.** What was measured, what was only read, and what was not checked. Check the work of a helper or another AI like your own.
+
+Done means: the cause is known, it is tested joined together, the numbers are there, what became useless is gone, and the notes say what is true now.
+
 ## How everything hangs together
 
 Each layer stands on the ones above it in this table, and knows nothing of those below.
@@ -32,4 +56,4 @@ What is still wished for RyOS, its desktop and its apps is in [LIST.md](https://
 split it: zui gets the block, the desktop or the app the rest. Example: pasting with the middle mouse button is in zui, and
 the switch to turn it off is in Settings.
 
-This map is the same in every one of these repos. Change it in all of them.
+From "How we work" on, this file is the same in every one of these repos. Change it in all of them.
