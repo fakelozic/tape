@@ -15,9 +15,12 @@ These hold for every change in every one of these repos, without anyone having t
    or more, and memory that is slow beside its processor.
 3. **Carry nothing old.** The oldest Linux is 7.0. The PCs we build for have a 10th generation Intel processor (2020) or newer; the oldest that has to work is
    the 8th (2017), or AMD's of that age. Nothing is written, kept or made slower for what is older. When a decision changes, what was there because of the
-   old one goes in the same change. Nothing in the code is sacred: rewriting and deleting are allowed. Only a person's own files and settings are never lost.
-4. **Take away before you add.** Ask first what can go. One way to do a thing, one place where it is decided, one check where something comes in.
-   Each part has one job, and is connected where it should be and nowhere else.
+   old one goes too, the way rule 4 says. Nothing in the code is sacred: rewriting and deleting are allowed. Only a person's own files and settings are never lost.
+4. **Take away before you add, and never silently.** Ask first what can go. One way to do a thing, one place where it is decided, one check where
+   something comes in. Each part has one job, and is connected where it should be and nowhere else. What goes needs a reason and proof: who used it,
+   what is better without it in numbers (speed, memory, size, lines), and the tests that show nothing else was lost. **Something a person can
+   notice, or that was agreed on, goes only after whoever decides was told: what goes, why, and what takes its place.** Without an answer it stays.
+   Every removal is named in the message of its commit, and in the changelog where there is one.
 5. **Test it before you say it works.** A test for a fault fails without the change. Test the parts joined together, in a real window in the sandbox, and not
    only that a function given x returns y. Test the bad cases too: too much, too little, broken, slow, gone in the middle.
 6. **Numbers decide, not opinions.** Write down what has to get better, and what must not get worse, before you measure. Before and after take turns in
@@ -25,7 +28,7 @@ These hold for every change in every one of these repos, without anyone having t
    95 of 100 stay under, and the worst, with the unit and whether lower or higher is better. What didn't get better comes out again.
 7. **Say what is true.** What was measured, what was only read, and what was not checked. Check the work of a helper or another AI like your own.
 
-Done means: the cause is known, it is tested joined together, the numbers are there, what became useless is gone, and the notes say what is true now.
+Done means: the cause is known, it is tested joined together, the numbers are there, what became useless is gone and was named, and the notes say what is true now.
 
 ## How everything hangs together
 
