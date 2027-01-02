@@ -83,7 +83,7 @@ fn parts(icon: Icon) []const Part {
             .{ .d = "M3 6.75h18M8.25 6.75V4.5a2.25 2.25 0 0 1 2.25-2.25h3a2.25 2.25 0 0 1 2.25 2.25v2.25M9.75 11.25v6M14.25 11.25v6" },
         },
         .play => &.{.{ .d = "M7 4.8v14.4a.8.8 0 0 0 1.2.7l11.3-7.2a.8.8 0 0 0 0-1.4L8.2 4.1A.8.8 0 0 0 7 4.8Z", .fill = 1 }},
-        .pause => &.{.{ .d = "M7.5 5v14M16.5 5v14", .width = 4 }},
+        .pause => &.{.{ .d = "M7 5h4v14H7zM13 5h4v14h-4z", .width = 0, .fill = 1 }},
         .stop => &.{.{ .d = "M7.5 7.5h9v9h-9z", .fill = 1 }},
         .arrow => &.{.{ .d = "M12 5v14M6.5 13.5L12 19l5.5-5.5" }},
         .again => &.{.{ .d = "M3.75 5.25v6h6M3.75 11.25a8.3 8.3 0 1 1 2 7" }},
@@ -96,19 +96,20 @@ fn parts(icon: Icon) []const Part {
         .list => &.{.{ .d = "M8.25 5h12M8.25 12h12M8.25 19h12M3.75 5h.1M3.75 12h.1M3.75 19h.1" }},
         .grid => &.{.{ .d = "M3.75 3.75h6v6h-6zM14.25 3.75h6v6h-6zM3.75 14.25h6v6h-6zM14.25 14.25h6v6h-6z", .fill = light }},
         .back => &.{.{ .d = "M15 5l-7 7 7 7" }},
-        .back10 => &.{.{ .d = "M12 4.5a7.5 7.5 0 1 1-7.2 5.4M4.2 4.8v5h5" }},
-        .forward10 => &.{.{ .d = "M12 4.5a7.5 7.5 0 1 0 7.2 5.4M19.8 4.8v5h-5" }},
+        // The player's own signs are bolder than the list's: they lie over a moving picture.
+        .back10 => &.{.{ .d = "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5", .width = 2 }},
+        .forward10 => &.{.{ .d = "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5", .width = 2 }},
         .volume => &.{
-            .{ .d = "M4 9.5v5h3.5L12 18.5v-13L7.5 9.5Z", .fill = light },
-            .{ .d = "M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" },
+            .{ .d = "M11 5L6 9H2v6h4l5 4z", .width = 2, .fill = 1 },
+            .{ .d = "M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14", .width = 2 },
         },
         .muted => &.{
-            .{ .d = "M4 9.5v5h3.5L12 18.5v-13L7.5 9.5Z", .fill = light },
-            .{ .d = "M16 9.5l5 5M21 9.5l-5 5" },
+            .{ .d = "M11 5L6 9H2v6h4l5 4z", .width = 2, .fill = 1 },
+            .{ .d = "M15.5 9.5l5 5M20.5 9.5l-5 5", .width = 2 },
         },
-        .subtitles => &.{.{ .d = "M4.5 5h15a2.25 2.25 0 0 1 2.25 2.25v9.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25v-9.5a2.25 2.25 0 0 1 2.25-2.25M10.5 10.2a2.3 2.3 0 1 0 0 3.6M17 10.2a2.3 2.3 0 1 0 0 3.6" }},
-        .fullscreen => &.{.{ .d = "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" }},
-        .unfullscreen => &.{.{ .d = "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" }},
+        .subtitles => &.{.{ .d = "M6 5h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3zM10 10.5a2 2 0 1 0 0 3M17 10.5a2 2 0 1 0 0 3", .width = 2 }},
+        .fullscreen => &.{.{ .d = "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5", .width = 2 }},
+        .unfullscreen => &.{.{ .d = "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5", .width = 2 }},
         .rewind => &.{.{ .d = "M11.5 6l-6 6 6 6M18.5 6l-6 6 6 6", .width = 2.4 }},
         .fast_forward => &.{.{ .d = "M5.5 6l6 6-6 6M12.5 6l6 6-6 6", .width = 2.4 }},
         .minimize => &.{.{ .d = "M6 12h12", .width = 2.6 }},
@@ -407,7 +408,7 @@ pub const Cache = struct {
         };
         const f: f32 = @floatFromInt(px);
         const c = painter.toPhys(cx, cy);
-        const at = [2]f32{ @round(c[0] - f / 2), @round(c[1] - f / 2) };
+        const at = [2]f32{ gfx.whole(c[0] - f / 2), gfx.whole(c[1] - f / 2) };
         const u = painter.use(atlas.texture, .{ .at = at, .picture = .{ .icon = key }, .color = false }, color) orelse return;
         if (slot) |s_| place(atlas, painter, u, s_);
     }

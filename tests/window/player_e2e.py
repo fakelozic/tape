@@ -257,14 +257,16 @@ def on_slider(place):
     """Where `place` (0 to 1 along the slider's line) is on the screen."""
     h = find("player_speed_slider")
     ox, oy = origin()
-    return ox + h["x"] + 18 + (h["w"] - 36) * place, oy + h["y"] + 46
+    return ox + h["x"] + 20 + (h["w"] - 40) * place, oy + h["y"] + 16
 
 
 d.key(57)  # paused: the clip is only 30 s
 wait_for(lambda: player()["paused"], 2)
 wake_controls()
 check("the speed starts at 1×", speed_is(1), player()["speed"])
-narrow = find("player_speed")
+check("…on a button as big as the others", [find("player_speed")[k] for k in "wh"] == [find("player_play")[k] for k in "wh"],
+      (find("player_speed"), find("player_play")))
+beside = find("player_volume")
 wake_controls()
 check("its button opens the slider", click("player_speed") and wait_for(lambda: find("player_speed_slider"), 2))
 d.move(*on_slider(0.9))
@@ -301,7 +303,12 @@ d.key(26)  # [
 d.key(26)
 check("[ goes slower", speed_is(0.95), player()["speed"])
 time.sleep(0.3)
-check("the button stays as it is for longer words: nothing beside it moves", find("player_speed") == narrow, (find("player_speed"), narrow))
+wide = find("player_speed")["w"]
+check("the button is wider for longer words", 48 < wide < 58, wide)
+d.key(26)  # 0.95 to 0.9, the slider still open
+check("…and narrower again for shorter ones, the slider open", speed_is(0.9)
+      and wait_for(lambda: 34 < find("player_speed")["w"] < wide - 4, 1) and player()["speed_open"], find("player_speed"))
+check("…and nothing beside it moved", find("player_volume") == beside, (find("player_volume"), beside))
 d.key(1)
 check("Esc closes the slider first", wait_for(lambda: not player()["speed_open"], 2) and player() is not None)
 wake_controls()

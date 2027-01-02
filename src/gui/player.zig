@@ -112,22 +112,25 @@ const edge: f32 = 10;
 const top_h: f32 = 36;
 const top_pad: f32 = 3;
 const glass_radius: f32 = 11;
-/// The panel floats: never wider than this, and this far from the bottom.
+/// The panel: never wider than this, and this far from the bottom where it floats. Its seek bar is on top, its buttons under it.
 const panel_w: f32 = 520;
 const panel_h: f32 = 80;
-const panel_pad: f32 = 14;
-const panel_up: f32 = 22;
-/// Its buttons are in a row this high, the seek bar in one under it.
-const buttons_h: f32 = 42;
-const button: f32 = 30;
-const button_radius: f32 = 5;
-/// Play, and the ten seconds either way.
-const big: f32 = 40;
-const big_gap: f32 = 10;
-const volume_w: f32 = 80;
+const panel_up: f32 = 14;
+const panel_radius: f32 = 16;
+/// How far its seek bar stays from its sides, and its buttons.
+const panel_pad: f32 = 16;
+const buttons_pad: f32 = 10;
+const button: f32 = 34;
+const button_radius: f32 = 9;
+const button_gap: f32 = 6;
+const volume_w: f32 = 70;
+/// The button at the top, in its glass.
+const top_button: f32 = 30;
+const top_radius: f32 = 5;
+const top_text: f32 = 14;
 /// Below this width the panel goes from side to side, without the volume's line and the ten
-/// seconds (the keys still do both): together they need more than that.
-const roomy_from: f32 = 440;
+/// seconds (the keys still do both).
+const roomy_from: f32 = 520;
 const fade_after_ns: u64 = 500 * std.time.ns_per_ms;
 const fade_ns: f32 = 150 * std.time.ns_per_ms;
 /// Two clicks this close together are a double click.
@@ -143,22 +146,24 @@ const nudge_join_ns: u64 = 750 * std.time.ns_per_ms;
 const nudge_hold_ns: u64 = 400 * std.time.ns_per_ms;
 const nudge_fade_ns: u64 = 250 * std.time.ns_per_ms;
 const nudge_h: f32 = 72;
-/// Wide enough for the longest speed: nothing beside it moves.
-const speed_button_w: f32 = 46;
-/// The slider over the panel, how far in from its sides the line starts, and how far down it is.
-const speed_w: f32 = 280;
-const speed_h: f32 = 84;
-const speed_pad: f32 = 18;
-const speed_line: f32 = 46;
-const speed_gap: f32 = 8;
+/// Round the speed's words in its button: as much as round the other buttons' icons.
+const speed_words_pad: f32 = 7;
+/// How fast that button grows and shrinks with its words, in logical pixels a second.
+const speed_grow: f32 = 120;
+/// The slider over the panel, and how far in from its sides the line starts.
+const speed_w: f32 = 308;
+const speed_h: f32 = 44;
+const speed_radius: f32 = 12;
+const speed_pad: f32 = 20;
+const speed_gap: f32 = 6;
 const speed_fade_ns: f32 = 140 * std.time.ns_per_ms;
 const white = Color.hex(0xffffff);
 
 const title_style: Style = .{ .size = 14, .weight = .semibold };
 const text_style: Style = .{ .size = 14 };
-const time_style: Style = .{ .size = 12, .tabular = true };
-const speed_style: Style = .{ .size = 13, .weight = .semibold, .tabular = true };
-const mark_style: Style = .{ .size = 12, .tabular = true };
+const time_style: Style = .{ .size = 14, .tabular = true };
+const speed_style: Style = .{ .size = 13.5, .weight = .semibold, .tabular = true };
+const mark_style: Style = .{ .size = 11, .weight = .medium, .tabular = true };
 const tip_style: Style = .{ .size = 12, .tabular = true };
 const message_style: Style = .{ .size = 14 };
 const nudge_style: Style = .{ .size = 15, .weight = .semibold, .tabular = true };
@@ -250,6 +255,8 @@ pub const Player = struct {
     started_at: f64,
 
     // The controls.
+    /// The app's colour, for what has played (the app sets it from the desktop's look).
+    accent: Color = .hex(0x7db3e0),
     w: f32 = 0,
     h: f32 = 0,
     hits: std.ArrayList(Hit) = .empty,
@@ -266,8 +273,8 @@ pub const Player = struct {
     /// and the wheel's turn that hasn't made a whole step.
     speed_open: bool = false,
     speed_shown: f32 = 0,
-    /// The seek bar as last drawn: how wide it is depends on the times beside it.
-    seek_line: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// How wide the speed's button is now (0: not drawn yet).
+    speed_button: f32 = 0,
     speed_dragged: bool = false,
     speed_wheel: f32 = 0,
     pressed: ?What = null,
@@ -1006,12 +1013,16 @@ pub const Player = struct {
 
     /// Frosted glass over the video in `r`.
     fn glass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32, corner: gfx.Corner) void {
+        self.tintedGlass(p, r, radius, corner, film.glass);
+    }
+
+    fn tintedGlass(self: *Player, p: *gfx.Painter, r: Rect, radius: f32, corner: gfx.Corner, shade: Color) void {
         if (self.texture != 0 and self.w > 0 and self.h > 0) {
             self.glass_used = true;
             const uv = [4]f32{ r.x / self.w, r.y / self.h, (r.x + r.w) / self.w, (r.y + r.h) / self.h };
             p.blur(self.texture, r, radius, corner, uv, 4 + std.math.log2(@max(p.scale, 1)));
         }
-        p.boxBorder(r, radius, corner, if (self.texture != 0) film.glass else film.glass_solid, film.edge, 1);
+        p.boxBorder(r, radius, corner, if (self.texture != 0) shade else film.glass_solid, film.edge, 1);
     }
 
     pub fn draw(self: *Player, p: *gfx.Painter, ic: *icons.Cache, w: f32, h: f32, now: u64, floating: bool) void {
@@ -1113,13 +1124,13 @@ pub const Player = struct {
                 const words = std.fmt.bufPrint(&buf, "Continuing from {s}", .{progress.clock(&cb, @intFromFloat(self.started_at))}) catch "";
                 const a = self.fonts.width(words, text_style, p.scale);
                 const b = self.fonts.width("Start over", title_style, p.scale);
-                const pw = panel_pad + a + 8 + b + 20 + top_pad;
+                const pw = top_text + a + 8 + b + 20 + top_pad;
                 const r: Rect = .{ .x = @round((w - pw) / 2), .y = edge + top_h + 8, .w = pw, .h = top_h };
                 self.glass(p, r, glass_radius, .square);
                 const cy = r.y + r.h / 2;
-                _ = self.fonts.drawText(p, words, text_style, r.x + panel_pad, centred(cy, text_style.size), film.text, null);
-                const over: Rect = .{ .x = r.right() - top_pad - b - 20, .y = cy - button / 2, .w = b + 20, .h = button };
-                const look = self.plate(p, over, controls_mod.player, .start_over);
+                _ = self.fonts.drawText(p, words, text_style, r.x + top_text, centred(cy, text_style.size), film.text, null);
+                const over: Rect = .{ .x = r.right() - top_pad - b - 20, .y = cy - top_button / 2, .w = b + 20, .h = top_button };
+                const look = self.plate(p, over, top_radius, controls_mod.player, .start_over);
                 _ = self.fonts.drawText(p, "Start over", title_style, over.x + 10, centred(cy, title_style.size), look.text, null);
                 self.hit(over, .start_over);
             }
@@ -1129,6 +1140,7 @@ pub const Player = struct {
         if (self.shown <= 0) {
             self.speed_open = false;
             self.speed_shown = 0;
+            self.speed_button = 0;
             return;
         }
         const speed_want: f32 = if (self.speed_open) 1 else 0;
@@ -1143,41 +1155,17 @@ pub const Player = struct {
         self.drawTop(p, ic, w);
 
         const panel = panelRect(w, h);
-        self.glass(p, panel, glass_radius, .square);
+        self.tintedGlass(p, panel, panel_radius, .square, film.panel);
         self.hit(panel, .panel);
-        self.drawButtons(p, ic, panel, w >= roomy_from);
-
-        // The time, the seek bar and what is left. The bar's ends stay where they are as it plays:
-        // room for the times at their longest.
-        const total = if (self.duration > 0) self.duration else 1;
-        const seek_y = panel.y + 8 + buttons_h + 2 + 9;
-        {
-            var ab: [16]u8 = undefined;
-            var bb: [16]u8 = undefined;
-            var lb: [24]u8 = undefined;
-            const longest = self.fonts.width(progress.clock(&ab, @intFromFloat(@max(self.duration, 0))), time_style, p.scale);
-            const minus = self.fonts.width("\u{2212}", time_style, p.scale);
-            const left = panel.x + panel_pad;
-            const right = panel.right() - panel_pad;
-            const from = left + @max(longest, 34) + 10;
-            const to = right - @max(longest + minus, 34) - 10;
-            self.seek_line = .{ .x = from, .y = seek_y - 2, .w = @max(to - from, 1), .h = 4 };
-            const at = progress.clock(&ab, @intFromFloat(@max(shown_time, 0)));
-            _ = self.fonts.drawText(p, at, time_style, left, centred(seek_y, time_style.size), film.dim, null);
-            if (self.duration > 0) {
-                // As many whole seconds as the time beside it leaves: the two always add up.
-                const rest = @floor(self.duration) - @floor(@max(shown_time, 0));
-                const words = std.fmt.bufPrint(&lb, "\u{2212}{s}", .{progress.clock(&bb, @intFromFloat(@max(rest, 0)))}) catch "";
-                const tw = self.fonts.width(words, time_style, p.scale);
-                _ = self.fonts.drawText(p, words, time_style, right - tw, centred(seek_y, time_style.size), film.dim, null);
-            }
-        }
 
         // The seek bar, in chapters.
-        self.hit(.{ .x = self.seek_line.x - 6, .y = seek_y - 12, .w = self.seek_line.w + 12, .h = 24 }, .seek);
+        const line = seekLine(panel);
+        const seek_y = line.y + line.h / 2;
+        self.hit(.{ .x = line.x - 6, .y = seek_y - 12, .w = line.w + 12, .h = 24 }, .seek);
         const hot_seek = self.reaction(.seek).hovered or self.drag == .seek;
-        const th: f32 = if (hot_seek) 6 else 4;
-        const track: Rect = .{ .x = self.seek_line.x, .y = seek_y - th / 2, .w = self.seek_line.w, .h = th };
+        const th: f32 = if (hot_seek) 7 else line.h;
+        const track: Rect = .{ .x = line.x, .y = seek_y - th / 2, .w = line.w, .h = th };
+        const total = if (self.duration > 0) self.duration else 1;
         const xOf = struct {
             fn f(t: Rect, d: f64, s: f64) f32 {
                 return t.x + @as(f32, @floatCast(std.math.clamp(s / d, 0, 1))) * t.w;
@@ -1195,10 +1183,9 @@ pub const Player = struct {
                 if (x1 - x0 < 1) continue;
                 const seg: Rect = .{ .x = x0, .y = track.y, .w = x1 - x0, .h = th };
                 p.box(seg, th / 2, .round, if (c.sponsor) film.sponsor else film.track);
-                // A sponsor's part stays orange, played or not.
-                if (now_x > x0 and !c.sponsor) {
+                if (now_x > x0) {
                     p.pushClip(.{ .x = x0, .y = track.y - 1, .w = @min(now_x, x1) - x0, .h = th + 2 });
-                    p.box(seg, th / 2, .round, white);
+                    p.box(seg, th / 2, .round, self.accent);
                     p.popClip();
                 }
             }
@@ -1206,11 +1193,13 @@ pub const Player = struct {
             p.box(track, th / 2, .round, film.track);
             if (now_x > track.x) {
                 p.pushClip(.{ .x = track.x, .y = track.y - 1, .w = now_x - track.x, .h = th + 2 });
-                p.box(track, th / 2, .round, white);
+                p.box(track, th / 2, .round, self.accent);
                 p.popClip();
             }
         }
         knob(p, now_x, seek_y);
+
+        self.drawButtons(p, ic, panel, w >= roomy_from, shown_time, dt);
 
         if (self.speed_shown > 0) {
             p.opacity = self.shown * self.speed_shown;
@@ -1268,8 +1257,8 @@ pub const Player = struct {
 
         const title = self.title;
         const gap: f32 = 6;
-        const text_x = edge + top_pad + button + gap;
-        const room = right - panel_pad - text_x;
+        const text_x = edge + top_pad + top_button + gap;
+        const room = right - top_text - text_x;
         const tw = if (title.len == 0 or room < 40) 0 else @min(self.fonts.width(title, title_style, p.scale), room);
         // The chapter only beside the whole title, and only if enough of its name can be read.
         var chapter: []const u8 = "";
@@ -1278,58 +1267,66 @@ pub const Player = struct {
         if (tw == 0 or chapter_room < 60) chapter = "";
         const cw = if (chapter.len == 0) 0 else @min(self.fonts.width(chapter, text_style, p.scale), chapter_room);
 
-        const r: Rect = .{ .x = edge, .y = edge, .w = if (tw == 0) button + 2 * top_pad else text_x - edge + tw + (if (cw > 0) 12 + cw else 0) + panel_pad, .h = top_h };
+        const r: Rect = .{ .x = edge, .y = edge, .w = if (tw == 0) top_button + 2 * top_pad else text_x - edge + tw + (if (cw > 0) 12 + cw else 0) + top_text, .h = top_h };
         self.glass(p, r, glass_radius, .square);
         self.hit(r, .top);
-        const back: Rect = .{ .x = edge + top_pad, .y = cy - button / 2, .w = button, .h = button };
-        self.drawButton(p, ic, back, .back, 18, .back, false);
+        const back: Rect = .{ .x = edge + top_pad, .y = cy - top_button / 2, .w = top_button, .h = top_button };
+        const look = self.plate(p, back, top_radius, controls_mod.player, .back);
+        ic.draw(&self.fonts.alpha, p, .back, back.x + back.w / 2, back.y + back.h / 2, 18, look.text);
+        self.hit(back, .back);
         if (tw > 0) _ = self.fonts.drawText(p, title, title_style, text_x, centred(cy, title_style.size), film.text, tw);
         if (cw > 0) _ = self.fonts.drawText(p, chapter, text_style, text_x + tw + 12, centred(cy, text_style.size), film.dim, cw);
     }
 
-    /// The panel's buttons: the sound at the left, play in the middle, the rest at the right.
-    fn drawButtons(self: *Player, p: *gfx.Painter, ic: *icons.Cache, panel: Rect, roomy: bool) void {
-        const cy = panel.y + 8 + buttons_h / 2;
-        const left = panel.x + panel_pad - 6;
-        const right = panel.right() - panel_pad + 6;
-        self.drawButton(p, ic, .{ .x = left, .y = cy - button / 2, .w = button, .h = button }, if (self.muted or self.volume == 0) .muted else .volume, 18, .mute, false);
+    /// Under the seek bar: at the left play, ten seconds either way, the sound and the time; at the right the speed, the
+    /// subtitles and fullscreen.
+    fn drawButtons(self: *Player, p: *gfx.Painter, ic: *icons.Cache, panel: Rect, roomy: bool, shown_time: f64, dt: f32) void {
+        const cy = panel.y + 36 + button / 2;
+        var x = panel.x + buttons_pad;
+        x = self.fromLeft(p, ic, x, cy, if (self.paused) .play else .pause, .play);
         if (roomy) {
-            const line: Rect = .{ .x = left + button + 8, .y = cy - 2, .w = volume_w, .h = 4 };
-            // As wide as the line and the knob's half at either end: `volumeAt` counts on it.
-            self.hit(.{ .x = line.x - knob_r, .y = cy - 12, .w = line.w + 2 * knob_r, .h = 24 }, .volume);
+            x = self.fromLeft(p, ic, x, cy, .back10, .back10);
+            x = self.fromLeft(p, ic, x, cy, .forward10, .forward10);
+        }
+        x = self.fromLeft(p, ic, x, cy, if (self.muted or self.volume == 0) .muted else .volume, .mute);
+        if (roomy) {
+            const line: Rect = .{ .x = x + 6, .y = cy - 2, .w = volume_w, .h = 4 };
+            // As much more than the line at either end as `volumeAt` takes off again.
+            self.hit(.{ .x = line.x - volume_more, .y = cy - 12, .w = line.w + 2 * volume_more, .h = 24 }, .volume);
             const level: f32 = if (self.muted) 0 else @floatCast(self.volume / 100);
             p.box(line, 2, .round, film.track);
-            if (level > 0) p.box(.{ .x = line.x, .y = line.y, .w = line.w * level, .h = line.h }, 2, .round, white);
-            knob(p, line.x + line.w * level, cy);
+            if (level > 0) p.box(.{ .x = line.x, .y = line.y, .w = line.w * level, .h = line.h }, 2, .round, film.text);
+            if (self.reaction(.volume).hovered or self.drag == .volume) p.circle(line.x + line.w * level, cy, 5.5, film.text);
+            x = line.right() + 6;
         }
 
-        const mid = panel.x + panel.w / 2;
-        const aside = big + big_gap;
-        if (roomy) self.drawButton(p, ic, round(mid - aside, cy), .back10, 22, .back10, false);
-        self.drawButton(p, ic, round(mid, cy), if (self.paused) .play else .pause, 24, .play, false);
-        if (roomy) self.drawButton(p, ic, round(mid + aside, cy), .forward10, 22, .forward10, false);
+        var right = panel.right() - buttons_pad;
+        right = self.fromRight(p, ic, right, cy, if (self.window.states.fullscreen) .unfullscreen else .fullscreen, .fullscreen, false);
+        if (self.sub_tracks > 0) right = self.fromRight(p, ic, right, cy, .subtitles, .subtitles, self.subs_on);
+        right = self.drawSpeedButton(p, right, cy, dt);
 
-        var x = right - button;
-        self.drawButton(p, ic, .{ .x = x, .y = cy - button / 2, .w = button, .h = button }, if (self.window.states.fullscreen) .unfullscreen else .fullscreen, 18, .fullscreen, false);
-        if (self.sub_tracks > 0) {
-            x -= 2 + button;
-            self.drawButton(p, ic, .{ .x = x, .y = cy - button / 2, .w = button, .h = button }, .subtitles, 18, .subtitles, self.subs_on);
-        }
-        x -= 2 + speed_button_w;
-        const r: Rect = .{ .x = x, .y = cy - button / 2, .w = speed_button_w, .h = button };
-        const look = self.plate(p, r, if (self.speed_open) controls_mod.player_open else controls_mod.player, .speed);
-        var buf: [16]u8 = undefined;
-        const words = speed_mod.words(&buf, self.speed);
-        const tw = self.fonts.width(words, speed_style, p.scale);
-        _ = self.fonts.drawText(p, words, speed_style, r.x + (r.w - tw) / 2, centred(cy, speed_style.size), look.text, null);
-        self.hit(r, .speed);
+        var now_buf: [16]u8 = undefined;
+        var all_buf: [16]u8 = undefined;
+        var buf: [24]u8 = undefined;
+        const at = progress.clock(&now_buf, @intFromFloat(@max(shown_time, 0)));
+        const whole = std.fmt.bufPrint(&buf, " / {s}", .{progress.clock(&all_buf, @intFromFloat(@max(self.duration, 0)))}) catch "";
+        const text_x = x + 6;
+        const aw = self.fonts.drawText(p, at, time_style, text_x, centred(cy, time_style.size), film.text, null);
+        // A small window has no room for how long it is. Measured with the time at its widest (as wide as the end's),
+        // so it doesn't come and go as the video plays.
+        const ww = self.fonts.width(whole, time_style, p.scale);
+        if (text_x + 2 * ww - self.fonts.width(" / ", time_style, p.scale) <= right)
+            _ = self.fonts.drawText(p, whole, time_style, text_x + aw, centred(cy, time_style.size), film.dim, null);
     }
 
     /// The controls' panel, low in the middle of a `w`×`h` window; in a narrow one from side to side.
     fn panelRect(w: f32, h: f32) Rect {
-        const roomy = w >= roomy_from;
         const wide = @min(panel_w, w - 2 * edge);
-        return .{ .x = @round((w - wide) / 2), .y = h - (if (roomy) panel_up else edge) - panel_h, .w = wide, .h = panel_h };
+        return .{ .x = @round((w - wide) / 2), .y = h - (if (w >= roomy_from) panel_up else edge) - panel_h, .w = wide, .h = panel_h };
+    }
+
+    fn seekLine(panel: Rect) Rect {
+        return .{ .x = panel.x + panel_pad, .y = panel.y + 20 - 2.5, .w = panel.w - 2 * panel_pad, .h = 5 };
     }
 
     /// The speed's slider, over the panel's right end.
@@ -1338,32 +1335,51 @@ pub const Player = struct {
         return .{ .x = panel.right() - w, .y = panel.y - speed_gap - speed_h, .w = w, .h = speed_h };
     }
 
+    /// The speed's button: the speed itself, in the app's colour when it isn't 1×, lit while its slider is open. A square
+    /// like the others for "1×", wider for longer words. Returns the next right edge, which leaves room for the longest:
+    /// nothing beside it moves.
+    fn drawSpeedButton(self: *Player, p: *gfx.Painter, right: f32, cy: f32, dt: f32) f32 {
+        var buf: [16]u8 = undefined;
+        const words = speed_mod.words(&buf, self.speed);
+        const tw = self.fonts.width(words, speed_style, p.scale);
+        const longest = self.fonts.width("0.25×", speed_style, p.scale);
+        const want = speedButtonWidth(tw);
+        if (self.speed_button == 0) self.speed_button = want;
+        if (self.speed_button != want) {
+            const step = speed_grow * dt / std.time.ns_per_s;
+            self.speed_button = if (want > self.speed_button) @min(want, self.speed_button + step) else @max(want, self.speed_button - step);
+            if (self.speed_button != want) self.animating = true;
+        }
+        const r: Rect = .{ .x = right - self.speed_button, .y = cy - button / 2, .w = self.speed_button, .h = button };
+        const look = self.plate(p, r, button_radius, if (self.speed_open) controls_mod.player_open else controls_mod.player, .speed);
+        _ = self.fonts.drawText(p, words, speed_style, r.x + (r.w - tw) / 2, centred(cy, speed_style.size), if (self.speed != 1) self.accent else look.text, null);
+        self.hit(r, .speed);
+        return right - speedButtonWidth(longest) - button_gap;
+    }
+
     fn drawSpeedSlider(self: *Player, p: *gfx.Painter, r: Rect) void {
-        self.glass(p, r, glass_radius, .square);
+        self.tintedGlass(p, r, speed_radius, .square, film.slider);
         // Fading out it is gone already: a click there is the video's.
         if (self.speed_open) self.hit(r, .speed_slider);
         const left = r.x + speed_pad;
         const width = r.w - 2 * speed_pad;
-        var buf: [16]u8 = undefined;
-        const speed = speed_mod.words(&buf, self.speed);
-        _ = self.fonts.drawText(p, "Speed", text_style, left, centred(r.y + 22, text_style.size), film.text, null);
-        _ = self.fonts.drawText(p, speed, title_style, r.right() - speed_pad - self.fonts.width(speed, title_style, p.scale), centred(r.y + 22, title_style.size), film.text, null);
-        const line_y = r.y + speed_line;
+        const line_y = r.y + 16;
         const knob_x = left + speed_mod.place(self.speed) * width;
         const one = left + speed_mod.place(1) * width;
         p.box(.{ .x = left, .y = line_y - 2, .w = width, .h = 4 }, 2, .round, film.track);
         // Filled from 1×: how much slower or faster than that.
-        if (self.speed != 1) p.box(.{ .x = @min(one, knob_x), .y = line_y - 2, .w = @abs(knob_x - one), .h = 4 }, 2, .round, white);
+        if (self.speed != 1) p.box(.{ .x = @min(one, knob_x), .y = line_y - 2, .w = @abs(knob_x - one), .h = 4 }, 2, .round, self.accent);
         for (speed_mod.marks) |m| {
             const mx = left + speed_mod.place(m.speed) * width;
-            const words = m.words orelse {
-                p.box(.{ .x = mx - 1, .y = line_y - 2, .w = 2, .h = 4 }, 1, .round, film.dim.alpha(0.5));
-                continue;
-            };
-            p.box(.{ .x = mx - 1, .y = line_y - 4, .w = 2, .h = 8 }, 1, .round, film.dim);
+            const h: f32 = if (m.words != null) 8 else 4;
+            p.box(.{ .x = mx - 1, .y = line_y - h / 2, .w = 2, .h = h }, 1, .round, film.dim.alpha(if (m.words != null) 1 else 0.69));
+            const words = m.words orelse continue;
             const tw = self.fonts.width(words, mark_style, p.scale);
-            _ = self.fonts.drawText(p, words, mark_style, mx - tw / 2, centred(line_y + 21, mark_style.size), if (self.speed == m.speed) white else film.dim, null);
+            _ = self.fonts.drawText(p, words, mark_style, mx - tw / 2, centred(r.y + 31, mark_style.size), if (self.speed == m.speed) white else film.dim, null);
         }
+        const near = self.react(.speed_slider);
+        const ring = @max(near.hover, near.press);
+        if (ring > 0) p.circle(knob_x, line_y, knob_r + 4 * ring, Color.white(0.14 * ring));
         knob(p, knob_x, line_y);
     }
 
@@ -1401,33 +1417,41 @@ pub const Player = struct {
     }
 
     /// A button's fill, as the pointer leaves it; what it is drawn with comes back.
-    fn plate(self: *Player, p: *gfx.Painter, r: Rect, colors: controls_mod.Colors, what: What) controls_mod.Look {
+    fn plate(self: *Player, p: *gfx.Painter, r: Rect, radius: f32, colors: controls_mod.Colors, what: What) controls_mod.Look {
         const look = controls_mod.look(colors, self.react(what));
-        const isRound = r.w == big;
-        if (look.fill.a > 0) p.box(r, if (isRound) big / 2 else button_radius, if (isRound) .round else .square, look.fill);
+        if (look.fill.a > 0) p.box(r, radius, .square, look.fill);
         return look;
     }
 
-    fn drawButton(self: *Player, p: *gfx.Painter, ic: *icons.Cache, r: Rect, icon: icons.Icon, size: f32, what: What, on: bool) void {
-        const look = self.plate(p, r, if (on) controls_mod.player_open else controls_mod.player, what);
-        ic.draw(&self.fonts.alpha, p, icon, r.x + r.w / 2, r.y + r.h / 2, size, look.text);
-        self.hit(r, what);
+    /// One of the panel's buttons with its left edge at `x`; returns where the next one starts.
+    fn fromLeft(self: *Player, p: *gfx.Painter, ic: *icons.Cache, x: f32, cy: f32, icon: icons.Icon, what: What) f32 {
+        self.drawButton(p, ic, .{ .x = x, .y = cy - button / 2, .w = button, .h = button }, icon, what, false);
+        return x + button + button_gap;
     }
 
-    fn round(cx: f32, cy: f32) Rect {
-        return .{ .x = cx - big / 2, .y = cy - big / 2, .w = big, .h = big };
+    /// The same, with its right edge at `right`; returns the next right edge.
+    fn fromRight(self: *Player, p: *gfx.Painter, ic: *icons.Cache, right: f32, cy: f32, icon: icons.Icon, what: What, on: bool) f32 {
+        self.drawButton(p, ic, .{ .x = right - button, .y = cy - button / 2, .w = button, .h = button }, icon, what, on);
+        return right - button - button_gap;
+    }
+
+    fn drawButton(self: *Player, p: *gfx.Painter, ic: *icons.Cache, r: Rect, icon: icons.Icon, what: What, on: bool) void {
+        const look = self.plate(p, r, button_radius, controls_mod.player, what);
+        ic.draw(&self.fonts.alpha, p, icon, r.x + r.w / 2, r.y + r.h / 2, 20, if (on) self.accent else look.text);
+        self.hit(r, what);
     }
 
     // -----------------------------------------------------------------------------------------
     // Input.
 
     fn seekFraction(self: *const Player, x: f32) f64 {
-        return std.math.clamp((x - self.seek_line.x) / @max(self.seek_line.w, 1), 0, 1);
+        const line = seekLine(panelRect(self.w, self.h));
+        return std.math.clamp((x - line.x) / @max(line.w, 1), 0, 1);
     }
 
     fn volumeAt(self: *const Player, x: f32) f64 {
         for (self.hits.items) |h| if (h.what == .volume) {
-            return std.math.clamp((x - (h.rect.x + knob_r)) / (h.rect.w - 2 * knob_r), 0, 1) * 100;
+            return std.math.clamp((x - (h.rect.x + volume_more)) / (h.rect.w - 2 * volume_more), 0, 1) * 100;
         };
         return self.volume;
     }
@@ -1716,9 +1740,16 @@ fn subMargin(covered: ?f32, h: f32) u32 {
     return @intFromFloat(std.math.clamp(@round(margin), 1, 720));
 }
 
-const knob_r: f32 = 6;
+/// How wide the speed's button should be, for words `words` wide: never narrower than the other buttons.
+fn speedButtonWidth(words: f32) f32 {
+    return @max(button, words + 2 * speed_words_pad);
+}
 
-/// The round handle on a line: where the sound, the time or the speed is.
+/// How far past its line a press on the volume counts.
+const volume_more: f32 = 4;
+const knob_r: f32 = 6.5;
+
+/// The round handle on a line: where the time or the speed is.
 fn knob(p: *gfx.Painter, x: f32, y: f32) void {
     p.shadow(.{ .x = x - knob_r, .y = y - knob_r, .w = 2 * knob_r, .h = 2 * knob_r }, knob_r, .round, 2, 1, Color.rgba(0x000000, 0.4));
     p.circle(x, y, knob_r, white);
@@ -1848,12 +1879,19 @@ test "the panel is in the middle, whole, and holds its buttons beside each other
         const r = Player.panelRect(w, 320);
         try t.expect(r.x >= edge and r.right() <= w - edge and r.y > edge + top_h);
         try t.expectApproxEqAbs(w / 2, r.x + r.w / 2, 0.5);
-        const side = @max(button + 8 + volume_w + knob_r, speed_button_w + 2 * (2 + button)) - 6;
-        const middle = if (w >= roomy_from) 3 * big + 2 * big_gap else big;
-        const sides = if (w >= roomy_from) side else speed_button_w + 2 * (2 + button) - 6;
-        try t.expect(2 * (sides + panel_pad) + middle <= r.w);
+        // Play, the sound, room for a time like 1:02:34, and on the other side the longest speed, subtitles and fullscreen.
+        const each = button + button_gap;
+        const left = buttons_pad + if (w >= roomy_from) 4 * each + 6 + volume_w + 6 else 2 * each;
+        const right = buttons_pad + 2 * each + speedButtonWidth(38);
+        try t.expect(left + 6 + 56 + button_gap + right <= r.w);
         try t.expect(Player.speedRect(r).x >= r.x);
     }
+}
+
+test "the speed's button is a square like the others, wider only for longer words" {
+    const t = std.testing;
+    try t.expectEqual(button, speedButtonWidth(18));
+    try t.expectEqual(@as(f32, 52), speedButtonWidth(38));
 }
 
 test "SponsorBlock chapter titles" {

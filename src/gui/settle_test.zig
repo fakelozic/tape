@@ -102,8 +102,12 @@ const Rig = struct {
     }
 
     fn frame(self: *Rig, screen: *const ui_mod.Screen) void {
+        self.frameAt(screen, 1);
+    }
+
+    fn frameAt(self: *Rig, screen: *const ui_mod.Screen, scale: f32) void {
         self.fonts.nextFrame();
-        self.painter.reset(1);
+        self.painter.reset(scale);
         ui_mod.Ui.drawWindow(&self.painter, width, height, true, self.ui.pal.bg);
         self.ui.draw(&self.painter, screen, width, height, self.now);
         self.now += 16 * std.time.ns_per_ms;
@@ -189,7 +193,7 @@ const Pair = struct {
         try t.expectEqual(y.hits.items.len, x.hits.items.len);
         for (y.hits.items, x.hits.items) |h, g| try t.expect(h.id == g.id and std.meta.eql(h.rect, g.rect));
         try t.expectEqual(y.row_rects.items.len, x.row_rects.items.len);
-        try t.expectEqual(y.scroll, x.scroll);
+        try t.expectEqual(y.scroll.exact, x.scroll.exact);
         try t.expectEqual(y.animating, x.animating);
         try t.expectEqual(y.hot, x.hot);
         try t.expectEqual(y.tip_shown, x.tip_shown);
@@ -253,7 +257,7 @@ test "scrolling past a full atlas, every frame is right the first time" {
         for ([_]*ui_mod.Ui{ &p.small.ui, &p.big.ui }) |ui| {
             if (n % 70 == 5) _ = ui.motion(width - 30, 40 + @as(f32, @floatFromInt(n % 3)) * 30);
             // Down the list and back, and down again.
-            if (n % 20 < 12) _ = ui.wheel(if (n % 160 < 80) 30 else -30, true);
+            if (n % 20 < 12) _ = ui.wheel(if (n % 160 < 80) 30 else -30, true, p.small.now);
         }
         const before = p.small.fonts.alpha.generation;
         p.frame(&screen);
@@ -267,6 +271,58 @@ test "scrolling past a full atlas, every frame is right the first time" {
     try t.expect(emptied > 5 and quiet > 100);
     // What each frame shows does fit, so the atlas never grew.
     try t.expectEqual(@as(u32, 224), p.small.fonts.alpha.size);
+}
+
+test "while the list glides, all of it moves by the same: no line hops a moment after the picture beside it" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const screen = screenOf(try makeRows(arena_state.allocator(), 40, false));
+    defer Fake.forget();
+    var rig: Rig = undefined;
+    try rig.init(roomy);
+    defer rig.deinit();
+    for ([_]f32{ 1, 1.25, 1.5 }) |scale| {
+        var before: std.ArrayList([4]f32) = .empty;
+        defer before.deinit(t.allocator);
+        var moved: usize = 0;
+        for (0..60) |n| {
+            if (n == 1 or n == 4 or n == 30) _ = rig.ui.wheel(15, true, rig.now);
+            rig.frameAt(&screen, scale);
+            // What is drawn among the videos, without the scroll bar.
+            var now: std.ArrayList([4]f32) = .empty;
+            const list = rig.ui.list_rect;
+            for (rig.painter.instances.items) |inst| {
+                const r = inst.rect;
+                if (inst.clip[1] == @round(list.y * scale) and r[0] + r[2] < (width - 12) * scale) try now.append(t.allocator, r);
+            }
+            defer {
+                before.deinit(t.allocator);
+                before = now;
+            }
+            if (n == 0) continue;
+            // One distance for everything that was there and still is.
+            const by = for (0..300) |d| {
+                if (allMoved(before.items, now.items, @floatFromInt(d), (list.y + 90) * scale)) break d;
+            } else {
+                return error.SomethingMovedOnItsOwn;
+            };
+            if (by > 0) moved += 1;
+        }
+        try t.expect(moved > 15);
+        rig.ui.scroll.jump(0);
+    }
+}
+
+/// Whether each box of `before` that is still below `top` after moving up by `d` is in `now`.
+fn allMoved(before: []const [4]f32, now: []const [4]f32, d: f32, top: f32) bool {
+    for (before) |b| {
+        if (b[1] - d < top) continue;
+        for (now) |r| {
+            // Circles lie between pixels: a float's last digits don't count.
+            if (@abs(r[0] - b[0]) + @abs(r[1] - b[1] + d) + @abs(r[2] - b[2]) + @abs(r[3] - b[3]) < 0.01) break;
+        } else return false;
+    }
+    return true;
 }
 
 test "a frame that fits uploads only what is new, and keeps nothing it doesn't use" {
@@ -315,7 +371,7 @@ test "a frame too big for the atlas makes it grow before it is shown, and only t
     try p.same();
     try t.expectEqual(generation, p.small.fonts.alpha.generation);
     for (0..80) |_| {
-        for ([_]*ui_mod.Ui{ &p.small.ui, &p.big.ui }) |ui| _ = ui.wheel(60, true);
+        for ([_]*ui_mod.Ui{ &p.small.ui, &p.big.ui }) |ui| _ = ui.wheel(60, true, p.small.now);
         p.frame(&screen);
         try p.same();
     }
@@ -421,7 +477,7 @@ test "emoji: the colour atlas is emptied, grows and runs out the same way, along
         var grown: usize = 0;
         for (0..160) |n| {
             if (n > 5) for ([_]*ui_mod.Ui{ &p.small.ui, &p.big.ui }) |ui| {
-                _ = ui.wheel(50, true);
+                _ = ui.wheel(50, true, p.small.now);
             };
             const before = [_]u32{ p.small.fonts.alpha.generation, p.small.fonts.colour.generation, p.small.fonts.colour.size };
             p.frame(&screen);

@@ -685,7 +685,7 @@ pub const Fonts = struct {
     /// Draws a shaped line with its baseline at (`x`, `baseline`), logical pixels.
     pub fn drawLine(self: *Fonts, painter: *gfx.Painter, line: Line, x: f32, baseline: f32, color: gfx.Color) void {
         const o = painter.toPhys(x, baseline);
-        const oy = @round(o[1]);
+        const oy = gfx.whole(o[1]);
         for (line.glyphs) |p| self.drawGlyph(painter, p, line.px64, o[0] + p.x, oy + p.y, color);
     }
 
@@ -810,7 +810,7 @@ pub const Fonts = struct {
             in_color = got.color;
         }
         const atlas = if (in_color) &self.colour else &self.alpha;
-        const u = painter.use(atlas.texture, .{ .at = .{ whole, @round(py) }, .picture = .{ .glyph = key }, .color = in_color }, color) orelse return;
+        const u = painter.use(atlas.texture, .{ .at = .{ whole, gfx.whole(py) }, .picture = .{ .glyph = key }, .color = in_color }, color) orelse return;
         if (g) |got| placeGlyph(atlas, painter, u, got);
     }
 };

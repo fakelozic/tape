@@ -210,7 +210,7 @@ p = start()
 
 # --- It opens and fills in.
 check("opens with its bar and its places", all(find(a) for a in (
-    "toggle_side", "toggle_search", "paste", "toggle_settings", "window", "go_later", "go_downloaded", "go_watched", "go_trash", "view_list", "view_grid")))
+    "toggle_side", "toggle_here", "toggle_search", "paste", "toggle_settings", "window", "go_later", "go_downloaded", "go_watched", "go_trash", "view_list", "view_grid")))
 off = look.text_offset(d.shot(), ORIGIN, find("go_watched"), fx=(0.3, 0.7))
 check("a place's name is centred in it", look.centred(off), off)
 
@@ -392,6 +392,12 @@ wait_for(lambda: video(TALK).get("title"), 10)
 check("Ctrl+D shows what is downloaded", (ctrl(32) or True) and wait_for(lambda: find("play", SONG) and not find("download", FILM)), [h["id"] for h in hits() if h["id"]])
 desk.save_png(d.shot(), f"{OUT}/04-downloaded.png")
 check("…and goes back", (ctrl(32) or True) and wait_for(lambda: find("download", FILM)))
+check("Downloaded in Watch later leaves only what is here", click("toggle_here") and wait_for(lambda: find("play", SONG) and not find("download", FILM)))
+desk.save_png(d.shot(), f"{OUT}/04-here.png")
+check("…pressed again, all of it is back", click("toggle_here") and wait_for(lambda: find("download", FILM)))
+click("toggle_here")
+wait_for(lambda: not find("download", FILM))
+check("…and another place and back shows all of it too", click("go_watched") and click("go_later") and wait_for(lambda: find("download", FILM)))
 check("the pictures can be large", click("view_grid") and wait_for(lambda: world.state().get("view") == "grid"))
 time.sleep(1)
 desk.save_png(d.shot(), f"{OUT}/04-grid.png")

@@ -44,7 +44,7 @@ const r_picture: f32 = 7;
 const r_card: f32 = 9;
 const r_menu: f32 = 11;
 
-const foot_h: f32 = 34;
+const foot_h: f32 = 42;
 /// The list of places: with names, and only its signs in a narrow window.
 const side_w: f32 = 192;
 const signs_w: f32 = 48;
@@ -105,6 +105,8 @@ pub const Action = union(enum) {
     view: View,
     toggle_side,
     toggle_search,
+    /// Watch later: only what is downloaded, or all of it.
+    toggle_here,
     /// A press on the words of the search: where, from the left of the window.
     point_search: f32,
     update_ytdlp,
@@ -198,6 +200,8 @@ pub const Screen = struct {
     /// Above all of it: "3 found".
     words: []const u8 = "",
     tab: Tab,
+    /// Watch later shows only what is downloaded.
+    here: bool = false,
     /// The title bar's words.
     name: []const u8,
     /// How many there are in each place.
@@ -255,8 +259,9 @@ pub const Ui = struct {
     /// Logical size of the window.
     w: f32 = 0,
     h: f32 = 0,
-    scroll: f32 = 0,
-    scroll_target: f32 = 0,
+    /// How far the list is scrolled: zui's, so it glides as in our other apps, and always by whole pixels of the screen.
+    /// All of the list moves by the same then: a line of text never hops a moment after the picture beside it.
+    scroll: zui.ui.Scroll = .{ .notch = 66 },
     content_h: f32 = 0,
     list_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     /// The search box's words, as the last frame drew them: from where on the screen, and from which byte.
@@ -410,8 +415,7 @@ pub const Ui = struct {
             const track = view - 16;
             const thumb = @max(36, track * view / @max(self.content_h, 1));
             const per_px = (self.content_h - view) / @max(1, track - thumb);
-            self.scroll_target = self.clampScroll(d.scroll + (y - d.pointer_y) * per_px);
-            self.scroll = self.scroll_target;
+            self.scroll.jump(d.scroll + (y - d.pointer_y) * per_px);
             r.redraw = true;
             return r;
         }
@@ -484,7 +488,7 @@ pub const Ui = struct {
                 self.pressed = if (right) 0 else hh.id;
                 self.press_on_nothing = false;
                 if (hh.id == search_id and !right) r.action = .{ .point_search = x };
-                if (hh.id == bar_id and !right) self.dragging_bar = .{ .pointer_y = y, .scroll = self.scroll };
+                if (hh.id == bar_id and !right) self.dragging_bar = .{ .pointer_y = y, .scroll = self.scroll.offset };
             } else {
                 self.pressed = 0;
                 // A click outside closes what is open, and does nothing else.
@@ -566,29 +570,16 @@ pub const Ui = struct {
         return std.mem.eql(u8, &a.?, &b.?);
     }
 
-    pub fn wheel(self: *Ui, dy: f32, discrete: bool) Response {
+    /// At `at` (monotonic ns) the wheel turned, or fingers moved on the touchpad: those the list follows at once.
+    pub fn wheel(self: *Ui, dy: f32, discrete: bool, at: u64) Response {
         if (self.menu_for != null) self.menu_for = null;
-        // A wheel click is 15 in Wayland's units; make it about four fifths of a row.
-        const step = if (discrete) dy * 4.4 else dy;
-        self.scroll_target = self.clampScroll(self.scroll_target + step);
-        if (!discrete) self.scroll = self.scroll_target;
+        // A wheel click is 15 in Wayland's units.
+        if (discrete) self.scroll.by(dy / 15 * self.scroll.notch, at) else self.scroll.jump(self.scroll.heading() + dy);
         return .{ .redraw = true };
-    }
-
-    pub fn scrollBy(self: *Ui, dy: f32) void {
-        self.scroll_target = self.clampScroll(self.scroll_target + dy);
-    }
-
-    pub fn scrollTo(self: *Ui, y: f32) void {
-        self.scroll_target = self.clampScroll(y);
     }
 
     pub fn pageHeight(self: *const Ui) f32 {
         return @max(40, self.list_rect.h - 60);
-    }
-
-    fn clampScroll(self: *const Ui, v: f32) f32 {
-        return std.math.clamp(v, 0, @max(0, self.content_h - self.list_rect.h));
     }
 
     /// Escape: closes the question, the menu or the options. True if something closed.
@@ -752,6 +743,7 @@ pub const Ui = struct {
         if (screen.search == null) {
             x -= 30;
             self.barButton(p, x, cy, .search, 18, false, .toggle_search, "Search (Ctrl+F or /)");
+            if (screen.tab == .later) x = self.drawHere(p, screen.here, x, cy, from + 14 + self.fonts.width(screen.name, name_style, p.scale) + 20);
         } else {
             x -= 4;
             const w = @min(260, x - from);
@@ -763,6 +755,23 @@ pub const Ui = struct {
         self.rule(p, from);
         from += 14;
         _ = self.write(p, screen.name, name_style, from, cy, pal.ink, x - 10 - from);
+    }
+
+    /// "Downloaded" in Watch later, its right end at `right`: pressed, only what is downloaded shows. Only the sign where its
+    /// words would come nearer than `from`. Returns where it begins.
+    fn drawHere(self: *Ui, p: *gfx.Painter, on: bool, right: f32, cy: f32, from: f32) f32 {
+        const words = "Downloaded";
+        const tip = if (on) "Show all of them" else "Show only what is downloaded";
+        const w = 32 + @ceil(self.fonts.width(words, body_style, p.scale)) + 11;
+        const wide = right - 6 - w >= from;
+        const r: Rect = if (wide) .{ .x = right - 6 - w, .y = cy - 14, .w = w, .h = 28 } else .{ .x = right - 32, .y = cy - 15, .w = 30, .h = 30 };
+        const id = idOf("here", "");
+        const look = controls_mod.look(if (on) self.sets.chosen else if (wide) self.sets.button else self.sets.plain, self.react(id));
+        if (look.fill.a > 0) p.box(r, r_button, .square, look.fill);
+        self.mark(p, .down, r.x + if (wide) @as(f32, 18) else 15, cy, if (wide) 16 else 18, if (on) self.pal.hot else look.text);
+        if (wide) _ = self.write(p, words, body_style, r.x + 32, cy, look.text, null);
+        self.hit(.{ .rect = r, .id = id, .action = .toggle_here, .tip = tip });
+        return r.x;
     }
 
     /// The search field. Typing goes to it while it is open (the app sends the keys).
@@ -917,10 +926,10 @@ pub const Ui = struct {
         const top = self.h - foot_h;
         const cy = top + 1 + (foot_h - 1) / 2;
         p.box(.{ .x = left, .y = top, .w = self.w - left, .h = 1 }, 0, .square, self.pal.line);
-        self.barButton(p, self.w - 40, cy, .grid, 17, screen.view == .grid, .{ .view = .grid }, "Show them as pictures");
-        self.barButton(p, self.w - 72, cy, .list, 17, screen.view == .list, .{ .view = .list }, "Show them as a list");
+        self.barButton(p, self.w - 46, cy, .grid, 17, screen.view == .grid, .{ .view = .grid }, "Show them as pictures");
+        self.barButton(p, self.w - 80, cy, .list, 17, screen.view == .list, .{ .view = .list }, "Show them as a list");
         const x = left + self.pad();
-        _ = self.write(p, screen.foot, small_style, x, cy, self.pal.dim, self.w - 84 - x);
+        _ = self.write(p, screen.foot, small_style, x, cy, self.pal.dim, self.w - 92 - x);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -947,19 +956,15 @@ pub const Ui = struct {
         const list = self.list_rect;
         if (screen.rows.len == 0 and screen.shelf.len == 0) {
             self.content_h = 0;
-            self.scroll = 0;
-            self.scroll_target = 0;
+            self.scroll.limit(0);
+            self.scroll.jump(0);
             return self.drawNothing(p, screen);
         }
         // How long it is first, for scrolling.
         self.content_h = self.flow(null, screen, false) + 24 + (if (screen.tab == .trash) @as(f32, 44) else 0);
-        self.scroll_target = self.clampScroll(self.scroll_target);
-        // Ease toward the target (wheel clicks glide; touchpads set it directly). The time since
-        // the last frame is capped: after a pause it is no measure of a frame, and the first
-        // step would jump all the way.
-        const dt_ms = @min(@as(f32, @floatFromInt(self.now -| self.last_frame)) / std.time.ns_per_ms, 34);
-        self.scroll += (self.scroll_target - self.scroll) * @min(1, 1 - @exp(-dt_ms / 55));
-        if (@abs(self.scroll - self.scroll_target) < 0.3) self.scroll = self.scroll_target else self.animating = true;
+        self.scroll.limit(self.content_h - list.h);
+        const gliding = self.scroll.frame(self.now, .{ .per120 = @intFromFloat(@round(p.scale * 120)) }) != .rest;
+        if (gliding) self.animating = true;
 
         p.pushClip(list);
         defer p.popClip();
@@ -969,11 +974,11 @@ pub const Ui = struct {
             const track = list.h - 16;
             const thumb = @max(36, track * list.h / self.content_h);
             const room = track - thumb;
-            const at = list.y + 8 + room * (self.scroll / @max(1, self.content_h - list.h));
+            const at = list.y + 8 + room * (self.scroll.offset / @max(1, self.scroll.most));
             const bar: Rect = .{ .x = self.w - 9, .y = at, .w = 6, .h = thumb };
             const bar_on = self.react(bar_id);
             // Only for scrolling: a button's fade elsewhere doesn't light it.
-            const busy = self.hot == bar_id or self.dragging_bar != null or self.scroll != self.scroll_target;
+            const busy = self.hot == bar_id or self.dragging_bar != null or gliding;
             self.bar.set(if (busy) 1 else bar_rest, self.now, if (busy) bar_in_ns else bar_out_ns);
             if (self.bar.moving(self.now)) self.animating = true;
             p.box(bar, 3, .round, self.pal.track.mix(self.pal.dim, 0.4 * bar_on.hover).alpha(self.bar.value(self.now)));
@@ -992,7 +997,7 @@ pub const Ui = struct {
         const nf: f32 = @floatFromInt(n);
         const card_w = (w - card_gap * (nf - 1)) / nf;
         const card_h = @round(card_w * 9 / 16) + card_words;
-        const up = list.y - self.scroll;
+        const up = list.y - self.scroll.offset;
         var f: Flow = .{ .y = 14 };
         var first = true;
         if (screen.words.len > 0) self.heading(painter, &f, screen.words, x, w, up, &first);

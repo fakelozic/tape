@@ -149,6 +149,8 @@ pub const App = struct {
     search_cache: SearchCache,
     problem: ?[]const u8 = null,
     tab: ui_mod.Tab = .later,
+    /// Watch later shows only what is downloaded, until one goes to another place.
+    here: bool = false,
     /// The desktop: dark or light, and RyOS's own colours.
     desk: zui.dbus.look.Follow = .{},
     /// The search box is open; what is typed in it.
@@ -777,6 +779,11 @@ pub const App = struct {
             .toggle_side => self.setLayout(.{ .side = if (self.view) |v| !v.lib.side else true }),
             .put_back => |id| self.putBack(id),
             .forget => |id| self.forget(id),
+            .toggle_here => {
+                self.here = !self.here;
+                self.ui.scroll.jump(0);
+                self.dirty = true;
+            },
             .toggle_search => if (self.search_open) self.closeSearch() else self.openSearch(),
             .point_search => |x| self.search.place(self.ui.searchByte(self.search.text(), x), false),
             .update_ytdlp => self.startTools(.update),
@@ -822,8 +829,7 @@ pub const App = struct {
 
     fn searchChanged(self: *App) void {
         // The best match is at the top: show it.
-        self.ui.scrollTo(0);
-        self.ui.scroll = 0;
+        self.ui.scroll.jump(0);
         self.dirty = true;
     }
 
@@ -963,8 +969,8 @@ pub const App = struct {
 
     fn go(self: *App, tab: ui_mod.Tab) void {
         self.tab = tab;
-        self.ui.scrollTo(0);
-        self.ui.scroll = 0;
+        self.here = false;
+        self.ui.scroll.jump(0);
         self.dirty = true;
     }
 
@@ -983,7 +989,7 @@ pub const App = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         _ = model.changeSettings(scratch.allocator(), &self.paths, &ch, Change.apply) catch return self.sayError();
-        if (new.view != null) self.ui.scrollTo(0);
+        if (new.view != null) self.ui.scroll.to(0, sys.monoNs());
         self.refresh();
     }
 
@@ -1418,7 +1424,7 @@ pub const App = struct {
         self.snapshot_lock.unlock();
         for (self.listOf(&view)) |*row| {
             const v = view.videoOf(row) orelse continue;
-            if (self.tab == .downloaded and !searching and v.file == null) continue;
+            if ((self.tab == .downloaded or self.here) and !searching and v.file == null) continue;
             if (self.tab == .trash) {
                 out.append(arena, self.trashRow(arena, row, v, now)) catch {};
                 continue;
@@ -1601,6 +1607,7 @@ pub const App = struct {
             .rows = lists.others,
             .words = if (q.len > 0 and n > 0) std.fmt.allocPrint(arena, "{d} found", .{n}) catch "" else "",
             .tab = self.tab,
+            .here = self.here,
             .name = if (!self.search_open) self.tab.name() else if (self.tab == .trash) "Search the trash" else "Search",
             .counts = counts,
             .search = if (self.search_open) .{ .text = self.search.text(), .caret = self.search.caret, .picked = self.search.range() } else null,
@@ -1608,7 +1615,7 @@ pub const App = struct {
                 .title = "Nothing found",
                 .words = std.fmt.allocPrint(arena, "No video has “{s}” in its title, channel or note.", .{q}) catch "",
             } else switch (self.tab) {
-                .later => .{ .title = "Nothing to watch yet", .words = "Copy a YouTube link, then click the paste icon or press Ctrl+V." },
+                .later => if (self.here) .{ .title = "Nothing downloaded" } else .{ .title = "Nothing to watch yet", .words = "Copy a YouTube link, then click the paste icon or press Ctrl+V." },
                 .downloaded => .{ .title = "Nothing downloaded" },
                 .watched => .{ .title = "Nothing watched yet" },
                 .trash => .{ .title = "The trash is empty" },
@@ -1682,6 +1689,7 @@ pub const App = struct {
         const w: f32 = @floatFromInt(self.window.width);
         const h: f32 = @floatFromInt(self.window.height);
         if (self.player) |p| {
+            p.accent = self.ui.pal.film_hot;
             p.draw(&self.painter, &self.ui.icons, w, h, now, self.window.framed());
             if (hits_file) |path| self.dumpPlayerHits(arena, path, p);
         } else {
@@ -1792,7 +1800,7 @@ pub const App = struct {
                 const r = self.ui.button(b.x, b.y, b.pressed, right);
                 self.respond(r);
             },
-            .scroll => |s| self.respond(self.ui.wheel(s.dy, s.wheel)),
+            .scroll => |s| self.respond(self.ui.wheel(s.dy, s.wheel, sys.monoNs())),
             .key => |k| if (k.pressed) self.key(k),
             .focus, .resized => self.dirty = true,
             .text => |t| self.pasted(t.bytes, t.dropped),
@@ -1834,12 +1842,12 @@ pub const App = struct {
         }
         switch (k.sym) {
             xk.Escape => if (!self.ui.escape() and self.search_open) self.closeSearch(),
-            xk.Page_Down, ' ' => self.ui.scrollBy(self.ui.pageHeight()),
-            xk.Page_Up => self.ui.scrollBy(-self.ui.pageHeight()),
-            xk.Down => self.ui.scrollBy(60),
-            xk.Up => self.ui.scrollBy(-60),
-            xk.Home => self.ui.scrollTo(0),
-            xk.End => self.ui.scrollTo(1e9),
+            xk.Page_Down, ' ' => self.ui.scroll.by(self.ui.pageHeight(), sys.monoNs()),
+            xk.Page_Up => self.ui.scroll.by(-self.ui.pageHeight(), sys.monoNs()),
+            xk.Down => self.ui.scroll.by(60, sys.monoNs()),
+            xk.Up => self.ui.scroll.by(-60, sys.monoNs()),
+            xk.Home => self.ui.scroll.to(0, sys.monoNs()),
+            xk.End => self.ui.scroll.to(1e9, sys.monoNs()),
             // The next place, and with Shift the one before.
             xk.Tab, xk.ISO_Left_Tab => {
                 const n = std.enums.values(ui_mod.Tab).len;
@@ -2375,11 +2383,12 @@ test "keys while the search is open and while it isn't" {
     app.gpa = t.allocator;
     app.ui = .init(t.allocator, &app.fonts);
     defer app.ui.deinit();
-    app.ui.content_h = 5000;
+    app.ui.scroll.limit(5000);
     app.search = .{};
     defer app.search.deinit(t.allocator);
     app.search_open = false;
     app.tab = .later;
+    app.here = false;
     app.running = true;
     const press = struct {
         fn it(a: *App, sym: u32, mods: struct { ctrl: bool = false, shift: bool = false }) void {
@@ -2395,26 +2404,26 @@ test "keys while the search is open and while it isn't" {
     for ([_]u32{ ' ', xk.Home, xk.End, xk.Home, xk.Left, xk.Delete, 's' }) |s| press(&app, s, .{});
     try t.expectEqualStrings("", app.search.text());
     press(&app, ' ', .{});
-    const down = app.ui.scroll_target;
+    const down = app.ui.scroll.heading();
     try t.expect(down > 0);
     // Opened, the letters go into it, "/" and Space too; the best match shows from the top.
     press(&app, '/', .{});
     try t.expect(app.search_open and app.search.text().len == 0);
     for ("slow tv/x") |c| press(&app, c, .{});
     try t.expectEqualStrings("slow tv/x", app.search.text());
-    try t.expectEqual(0, app.ui.scroll_target);
+    try t.expectEqual(0, app.ui.scroll.heading());
     // The caret moves and nothing else does; Up and Down are still the list's.
     press(&app, xk.Down, .{});
-    const at = app.ui.scroll_target;
+    const at = app.ui.scroll.heading();
     try t.expect(at > 0);
     press(&app, xk.Left, .{});
     press(&app, xk.End, .{});
     press(&app, xk.Home, .{});
     try t.expectEqual(0, app.search.caret);
-    try t.expectEqual(at, app.ui.scroll_target);
+    try t.expectEqual(at, app.ui.scroll.heading());
     press(&app, xk.Delete, .{});
     try t.expectEqualStrings("low tv/x", app.search.text());
-    try t.expectEqual(0, app.ui.scroll_target);
+    try t.expectEqual(0, app.ui.scroll.heading());
     press(&app, xk.Right, .{ .shift = true });
     try t.expectEqualStrings("l", app.search.picked());
     press(&app, 'g', .{});

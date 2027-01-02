@@ -740,12 +740,19 @@ pub const Painter = struct {
     }
 };
 
+/// The whole device pixel `v` is nearest to. At a scale like 1.25 much lies exactly between two, give or take what a
+/// float can't hold: that always goes the same way here, or a line would hop a pixel against the one beside it as both
+/// scroll.
+pub fn whole(v: f32) f32 {
+    return @floor(v + 0.5 + 1.0 / 128.0);
+}
+
 /// Device-pixel box `r` (x, y, w, h) with its edges rounded to whole pixels, at least 1 wide.
 pub fn snap(r: [4]f32) [4]f32 {
-    const x0 = @round(r[0]);
-    const y0 = @round(r[1]);
-    const x1 = @max(@round(r[0] + r[2]), x0 + 1);
-    const y1 = @max(@round(r[1] + r[3]), y0 + 1);
+    const x0 = whole(r[0]);
+    const y0 = whole(r[1]);
+    const x1 = @max(whole(r[0] + r[2]), x0 + 1);
+    const y1 = @max(whole(r[1] + r[3]), y0 + 1);
     return .{ x0, y0, x1 - x0, y1 - y0 };
 }
 

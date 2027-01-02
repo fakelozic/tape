@@ -34,12 +34,15 @@ pub const Palette = struct {
     hot: Color,
     hot_ink: Color,
     sel: Color,
+    /// What is chosen, over a film: bright, as it is always dark there.
+    film_hot: Color,
     /// Words about something that went wrong.
     warn: Color,
 
     pub fn of(look: Look) Palette {
         const dark = look.dark;
-        const c = glow.with(dark, if (look.colors) |own| glow.Accent.from(own) else glow.softBlue(dark));
+        const own = if (look.colors) |o| glow.Accent.from(o) else glow.softBlue(dark);
+        const c = glow.with(dark, own);
         const over: u24 = if (dark) 0xffffff else 0x14181a;
         return .{
             .dark = dark,
@@ -60,6 +63,7 @@ pub const Palette = struct {
             .hot = .from(c.hot),
             .hot_ink = .from(c.hot_ink),
             .sel = Color.from(c.hot).alpha(0.11),
+            .film_hot = .hex(if (dark) own.hot else own.blue),
             .warn = .hex(if (dark) 0xeba673 else 0x8f4410),
         };
     }
@@ -74,11 +78,14 @@ pub const film = struct {
     pub const text: Color = .hex(0xf3f5f6);
     pub const dim: Color = .hex(0xd3d8db);
     pub const glass: Color = .rgba(0x15191b, 0.77);
+    /// The panel at the bottom lets more of the film through; the speed's slider less than that, as its numbers are small.
+    pub const panel: Color = .rgba(0x17191a, 0.5);
+    pub const slider: Color = .rgba(0x17191a, 0.62);
     /// Where nothing is blurred behind it.
     pub const glass_solid: Color = .rgba(0x15191b, 0.97);
     pub const edge: Color = .white(0.11);
     pub const track: Color = .white(0.22);
-    pub const sponsor: Color = danger;
+    pub const sponsor: Color = .rgba(0xd68c6e, 0.45);
     pub const warn: Color = .hex(0xeba673);
 };
 
@@ -100,6 +107,7 @@ test "every word can be read on what it lies on, dark and light, on RyOS and els
             try std.testing.expect(contrast(p.hot.toZui(), over(p.sel.toZui(), g)) >= 4);
         }
         try std.testing.expect(contrast(p.hot_ink.toZui(), p.hot.toZui()) >= 4.5);
+        try std.testing.expect(contrast(p.film_hot.toZui(), film.glass_solid.toZui()) >= 4.5);
     };
     try std.testing.expect(contrast(danger_ink.toZui(), danger.toZui()) >= 4.5);
 }

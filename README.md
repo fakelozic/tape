@@ -38,7 +38,7 @@ prints the list in the terminal. See the [command reference](#use).
 - On the left: **Watch later**, **Downloaded** (or Ctrl+D), **Watched** and **Trash**, with how many there are. A button
   in the title bar hides that list, and a narrow window leaves it out by itself.
 - What you began stands on top, under **Continue watching**, with how much is left. Below it are the others, as a list or as
-  pictures (the two buttons at the bottom right).
+  pictures (the two buttons at the bottom right). **Downloaded** in the title bar leaves only those that are on this PC.
 - Each video has its picture, title, channel and size, and one round button: download, stop (with how far it is and
   the time left), or play. A right click, or `···`, has the rest.
 - The clipboard in the title bar adds the link you copied, with one click. So does Ctrl+V anywhere.
@@ -55,8 +55,8 @@ prints the list in the terminal. See the [command reference](#use).
 - Editing `links.jsonc` in another program updates the window at once.
 
 Play opens the player in the same window. Back and the title are at the top left, the window's buttons at the top right, and one
-panel near the bottom has the rest: volume, 10 s back and ahead, play, subtitles, speed, full screen, and the line to seek on (chapters
-marked, sponsor parts in orange) with the time played and the time left. All of it fades after 0.5 s without the pointer moving.
+panel near the bottom has the rest: the line to seek on (chapters marked, sponsor parts in orange), and under it play, 10 s back and
+ahead, volume, the time and the whole length, speed, subtitles and full screen. All of it fades after 0.5 s without the pointer moving.
 
 | Key | What it does |
 |---|---|
@@ -149,10 +149,10 @@ scripts/install.sh                   # build, then install for this user (--unin
 The window tests (`tests/window/`) run `tape window` in a sandbox (bubblewrap) with its own
 headless Mutter, D-Bus and PipeWire, so nothing shows on your screen and nothing reaches your
 files. They click and type through Mutter's remote-desktop interface and check what is drawn:
-the list (132 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
+the list (135 checks: downloading, stopping, changing the speed mid-download, paste, undo, menus,
 grouping, scrolling, a links file edited outside, asking systemd for a unit, words centred in their
 buttons), the keyboard on a Russian layout (8 checks: shortcuts by the key's Latin letter, typing,
-key repeat) and the player (98 checks, on a generated 30-second clip with chapters, a sponsor part
+key repeat) and the player (101 checks, on a generated 30-second clip with chapters, a sponsor part
 and subtitles: resume, seek, pause, speed, volume kept across videos and restarts, subtitles, fullscreen,
 t after a drag, the end moving it to Watched, closing while playing). Then the
 buttons of both (30 checks, run on KWin too when it and a GPU are there): the light fading in and

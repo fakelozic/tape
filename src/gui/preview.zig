@@ -15,7 +15,7 @@ const why = @import("../why.zig");
 const sys = @import("zui").os.sys;
 const private_file = @import("zui").os.private_file;
 
-pub const Scene = enum { list, grid, grouped, watched, trash, search, settings, menu, asking, empty };
+pub const Scene = enum { list, here, grid, grouped, watched, trash, search, settings, menu, asking, empty };
 
 fn id(s: *const [11]u8) [11]u8 {
     return s.*;
@@ -95,17 +95,19 @@ pub fn run(gpa: std.mem.Allocator, out: []const u8, w: u32, h: u32, scale: f32, 
             .trash, .asking => &trash,
             .search => later[1..2],
             .empty => &.{},
+            .here => later[0..1],
             else => &later,
         },
         .words = if (scene == .search) "1 found" else "",
         .tab = tab,
+        .here = scene == .here,
         .name = if (scene == .search) "Search" else tab.name(),
         .counts = .{ 8, 3, 2, 2 },
         .search = if (scene == .search) .{ .text = "ssd", .caret = 3, .picked = .{ 3, 3 } } else null,
         .empty = .{ .title = "Nothing to watch yet", .words = "Copy a YouTube link, then click the paste icon or press Ctrl+V." },
         .view = if (scene == .grid) .grid else .list,
         .now = .{ .heading = "Downloading", .title = "Writing a tiny Wayland client from scratch", .part = 0.37, .left = "4 min left" },
-        .foot = "8 videos · 1.3 GB on this PC",
+        .foot = if (scene == .here) "3 videos · 1.3 GB on this PC" else "8 videos · 1.3 GB on this PC",
         .group = if (grouped) .date else .none,
         .ytdlp_words = "Version 2026.11.23",
         .toast = if (scene == .grouped) .{ .words = "Marked as watched.", .undo = true, .since = 1 } else null,
