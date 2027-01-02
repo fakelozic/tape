@@ -27,7 +27,8 @@ think it through to the end before the first line.
    person's own files and settings are never lost.
 4. **Take away before you add, and never silently.** Ask first what can go. One way to do a thing, one place where it is decided, one check where
    something comes in. Each part has one job, and is connected where it should be and nowhere else. Words too: before one text goes into several files or
-   repos, ask for each of them whether it belongs there. What goes needs a reason and proof: who used it,
+   repos, ask for each of them whether it belongs there. **No number is written in passing:** a size, a place, a colour or a time
+   comes from the layout, the theme or the font, or is an option with a default. One that has to be fixed gets a name, and its reason beside it. What goes needs a reason and proof: who used it,
    what is better without it in numbers (speed, memory, size, lines), and the tests that show nothing else was lost. **Something a person can
    notice, or that was agreed on, goes only after whoever decides was told: what goes, why, and what takes its place.** Without an answer it stays.
    Every removal is named in the message of its commit, and in the changelog where there is one.
