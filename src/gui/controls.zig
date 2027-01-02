@@ -43,6 +43,8 @@ pub const Sets = struct {
     open: Colors,
     /// A button with words, or a round one.
     button: Colors,
+    /// A button that stays on: one has to see from afar that it is.
+    lit: Colors,
     /// Play: the one to press.
     play: Colors,
     /// A place in the list at the left, a line of a menu, a video's row.
@@ -68,6 +70,7 @@ pub const Sets = struct {
             .plain = .{ .fill = none, .hover = fade, .pressed = btn, .text = p.txt.toZui() },
             .open = .{ .fill = btn, .hover = btn, .pressed = on, .text = ink },
             .button = .{ .fill = btn, .hover = on, .pressed = btn, .text = ink },
+            .lit = .{ .fill = hot, .hover = hot.mix(ink, 0.1), .pressed = hot.mix(ink, 0.18), .text = p.hot_ink.toZui() },
             .play = .{ .fill = sel, .hover = hot, .pressed = hot.mix(ink, 0.14), .text = hot },
             .row = .{ .fill = none, .hover = fade, .pressed = fade, .text = p.txt.toZui() },
             .chosen = .{ .fill = sel, .hover = sel, .pressed = sel, .text = ink },
@@ -250,5 +253,15 @@ test "every button's words and sign stay legible in each state (3:1, WCAG 1.4.11
     };
     for ([_]Colors{ player, player_open }) |c| for ([_]zui.draw.Color{ c.fill, c.hover, c.pressed }) |fill| {
         try std.testing.expect(contrast(c.text, over(fill, .hex(0x15191b))) >= 4.5);
+    };
+}
+
+test "a button that stays on is told from one that is off at a glance (3:1, WCAG 1.4.11)" {
+    const over = zui.ui.theme.over;
+    for ([_]bool{ true, false }) |dark| for ([_]zui.dbus.look.Look{ .{ .dark = dark }, zui.dbus.look.sample(dark) }) |desk| {
+        const p: Palette = .of(desk);
+        const sets: Sets = .of(&p);
+        const ground = p.bg.toZui();
+        try std.testing.expect(zui.ui.theme.contrast(over(sets.lit.fill, ground), over(sets.button.fill, ground)) >= 3);
     };
 }

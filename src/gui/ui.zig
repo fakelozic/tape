@@ -757,7 +757,8 @@ pub const Ui = struct {
         _ = self.write(p, screen.name, name_style, from, cy, pal.ink, x - 10 - from);
     }
 
-    /// "Downloaded" in Watch later, its right end at `right`: pressed, only what is downloaded shows. Only the sign where its
+    /// "Downloaded" in Watch later, its right end at `right`: pressed, only what is downloaded shows, and it
+    /// is filled with the one colour, so that on and off can't be mistaken. Only the sign where its
     /// words would come nearer than `from`. Returns where it begins.
     fn drawHere(self: *Ui, p: *gfx.Painter, on: bool, right: f32, cy: f32, from: f32) f32 {
         const words = "Downloaded";
@@ -766,9 +767,9 @@ pub const Ui = struct {
         const wide = right - 6 - w >= from;
         const r: Rect = if (wide) .{ .x = right - 6 - w, .y = cy - 14, .w = w, .h = 28 } else .{ .x = right - 32, .y = cy - 15, .w = 30, .h = 30 };
         const id = idOf("here", "");
-        const look = controls_mod.look(if (on) self.sets.chosen else if (wide) self.sets.button else self.sets.plain, self.react(id));
+        const look = controls_mod.look(if (on) self.sets.lit else if (wide) self.sets.button else self.sets.plain, self.react(id));
         if (look.fill.a > 0) p.box(r, r_button, .square, look.fill);
-        self.mark(p, .down, r.x + if (wide) @as(f32, 18) else 15, cy, if (wide) 16 else 18, if (on) self.pal.hot else look.text);
+        self.mark(p, .down, r.x + if (wide) @as(f32, 18) else 15, cy, if (wide) 16 else 18, look.text);
         if (wide) _ = self.write(p, words, body_style, r.x + 32, cy, look.text, null);
         self.hit(.{ .rect = r, .id = id, .action = .toggle_here, .tip = tip });
         return r.x;
